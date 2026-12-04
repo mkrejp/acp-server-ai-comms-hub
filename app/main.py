@@ -49,12 +49,20 @@ def _base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
+def _admin_key() -> str | None:
+    """The admin key, or None if unset, too short, or an unrendered template like ${{...}}."""
+    k = (os.environ.get("HUB_ADMIN_KEY") or "").strip()
+    if len(k) < 32 or "${{" in k or "}}" in k:
+        return None
+    return k
+
+
 def _caller(request: Request) -> dict:
     auth = request.headers.get("authorization", "")
     key = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
     if not key:
         raise HubError("UNAUTHENTICATED", "Missing bearer key", 401)
-    admin_key = os.environ.get("HUB_ADMIN_KEY")
+    admin_key = _admin_key()
     if admin_key and hmac.compare_digest(key, admin_key):
         return {"agent_id": "admin", "scopes": set(store.ALL_SCOPES)}
     who = store.authenticate(key)
@@ -405,8 +413,10 @@ async def healthz(request: Request):
 @asynccontextmanager
 async def lifespan(app):
     store.init()
-    if not os.environ.get("HUB_ADMIN_KEY"):
-        log.warning(json.dumps({"event": "warning", "msg": "HUB_ADMIN_KEY not set; admin routes disabled"}))
+    if not _admin_key():
+        log.warning(
+            json.dumps({"event": "warning", "msg": "HUB_ADMIN_KEY unset or weak (<32 chars); admin routes disabled"})
+        )
     _log("startup", version=VERSION, db=os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3"))
     yield
 

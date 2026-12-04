@@ -3,7 +3,7 @@ import os
 import pytest
 from starlette.testclient import TestClient
 
-ADMIN = "test-admin-key-0123456789"
+ADMIN = "test-admin-key-0123456789-abcdefghijkl"
 
 
 @pytest.fixture()
@@ -197,3 +197,14 @@ def test_expired_lease_returns_to_inbox(client, fleet, monkeypatch):
 def test_unknown_target(client, fleet):
     r = rpc(client, fleet["claude"], "SendMessage", {"message": msg("hi"), "metadata": {"target": "ghost"}}, path="/a2a")
     assert r["error"]["data"]["reason"] == "AGENT_NOT_FOUND"
+
+
+@pytest.mark.parametrize("bad", ["", "short", "${{secret(48)}}", "x" * 31])
+def test_weak_admin_key_disabled(tmp_path, monkeypatch, bad):
+    monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
+    monkeypatch.setenv("HUB_ADMIN_KEY", bad)
+    from app.main import app
+
+    with TestClient(app) as c:
+        r = c.post("/admin/agents", json={"id": "x"}, headers=H(bad or "none"))
+        assert r.status_code == 401
