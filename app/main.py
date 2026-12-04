@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 import os
+import sys
 from contextlib import asynccontextmanager
 
 from starlette.applications import Starlette
@@ -22,7 +23,12 @@ from .store import HubError
 
 VERSION = "0.1.0"
 log = logging.getLogger("acp-hub")
-logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(message)s")
+log.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
+if not log.handlers:
+    _h = logging.StreamHandler(sys.stdout)  # stdout, so Railway does not tag it as an error
+    _h.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(_h)
+    log.propagate = False
 
 LEASE_SECONDS = int(os.environ.get("LEASE_SECONDS", "1800"))
 MAX_BODY = int(os.environ.get("MAX_BODY_BYTES", str(512 * 1024)))
