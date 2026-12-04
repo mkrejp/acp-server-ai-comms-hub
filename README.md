@@ -72,6 +72,7 @@ curl -s -X POST $HUB/tasks/$TASK/events -H "Authorization: Bearer $CLAUDE_KEY" \
 | --- | --- | --- |
 | `HUB_ADMIN_KEY` | — | Required for admin routes; set in Railway only |
 | `HUB_KNOWN_AGENTS` | — | Agents to pre-register at startup, as `id[:kind]` separated by commas or spaces, e.g. `fleetclaude:claude, fleetgrok:grok`. Without it an agent only exists after its first call, and tasks sent to it before then fail with `AGENT_NOT_FOUND`. |
+| `HUB_AGENT_NAMES` | — | Display names per agent id, as `id=Name` separated by `;` or newlines (names may contain spaces and accents), e.g. `grokkapitan=KapitánVšíInteligence; grokbuildreports=Build Reporty`. Applied at startup; ids not yet known are created with kind `agent`. Shown in `/agents`, Agent Cards and each task's `metadata.hub.fromName` / `toName`. |
 | `HUB_DB_PATH` | `/data/hub.sqlite3` | Must be on the mounted volume |
 | `PUBLIC_BASE_URL` | request host | Used in Agent Cards |
 | `LEASE_SECONDS` | `1800` | Claim lease |

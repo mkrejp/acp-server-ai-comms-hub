@@ -253,6 +253,31 @@ def seed_agents(roster: list[tuple[str, str]]) -> int:
     return created
 
 
+def set_display_names(names: dict[str, str]) -> dict[str, int]:
+    """Apply HUB_AGENT_NAMES: set display_name per id, creating missing agents (kind 'agent').
+
+    Returns counts {"created": n, "renamed": m}.
+    """
+    created = renamed = 0
+    if not names:
+        return {"created": 0, "renamed": 0}
+    ts = now()
+    with tx() as conn:
+        for agent_id, name in names.items():
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO agents(id, display_name, kind, created_at) VALUES (?,?,?,?)",
+                (agent_id, name, "agent", ts),
+            )
+            if cur.rowcount:
+                created += 1
+                continue
+            cur = conn.execute(
+                "UPDATE agents SET display_name=? WHERE id=? AND display_name IS NOT ?", (name, agent_id, name)
+            )
+            renamed += cur.rowcount
+    return {"created": created, "renamed": renamed}
+
+
 def revoke_keys(agent_id: str) -> int:
     with tx() as conn:
         cur = conn.execute(
@@ -312,6 +337,11 @@ def _message_dict(row: sqlite3.Row, task: sqlite3.Row) -> dict:
     }
 
 
+def _display_name(conn: sqlite3.Connection, agent_id: str) -> str:
+    row = conn.execute("SELECT display_name FROM agents WHERE id=?", (agent_id,)).fetchone()
+    return row["display_name"] if row and row["display_name"] else agent_id
+
+
 def _task_dict(conn: sqlite3.Connection, t: sqlite3.Row, history_length: int | None = None) -> dict:
     msgs = conn.execute("SELECT * FROM messages WHERE task_id=? ORDER BY seq", (t["id"],)).fetchall()
     if history_length is not None:
@@ -329,7 +359,9 @@ def _task_dict(conn: sqlite3.Connection, t: sqlite3.Row, history_length: int | N
             **json.loads(t["metadata_json"]),
             "hub": {
                 "from": t["from_agent"],
+                "fromName": _display_name(conn, t["from_agent"]),
                 "to": t["to_agent"],
+                "toName": _display_name(conn, t["to_agent"]),
                 "skill": t["skill"],
                 "gate": t["gate"],
                 "leaseOwner": t["lease_owner"],
