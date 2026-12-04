@@ -23,7 +23,8 @@ SECRET_PATTERNS = [
         r"xai-[A-Za-z0-9]{20,}",  # xAI
         r"AKIA[0-9A-Z]{16}",  # AWS access key id
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
-        r"(?i)\b(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[^\s'\"]{8,}",
+        # same line only: "token: <value>", not "...your own token:\n<next sentence>"
+        r"(?i)\b(?:password|passwd|secret|api[_-]?key|token)[ \t]*[:=][ \t]*['\"]?[^\s'\"]{8,}",
         r"(?i)postgres(?:ql)?://[^\s:@/]+:[^\s@/]+@",  # DSN with password
     )
 ]

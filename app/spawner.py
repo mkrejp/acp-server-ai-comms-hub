@@ -143,7 +143,8 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
         updated = store.finish_spawn(
             seq, task["id"], ok=ok, detail=detail, session_url=session_url if ok else None, session_id=session_id
         )
-        log.info(json.dumps({"event": "spawn." + ("fired" if ok else "failed"), "role": role, "task": task["id"], "detail": detail}))
+        event = "spawn." + ("fired" if ok else "failed")
+        log.info(json.dumps({"message": f"{event} role={role} task={task['id']} {detail}", "event": event, "role": role, "task": task["id"], "detail": detail}))
         return updated, "spawned" if ok else "failed"
     except Exception:  # pragma: no cover - a spawn problem must never break task delivery
         log.exception("spawn error")
