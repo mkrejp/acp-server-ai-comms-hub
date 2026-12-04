@@ -234,6 +234,25 @@ def ensure_agent(agent_id: str, kind: str = "agent") -> None:
         conn.execute("UPDATE agents SET last_seen_at=? WHERE id=?", (now(), agent_id))
 
 
+def seed_agents(roster: list[tuple[str, str]]) -> int:
+    """Pre-register agents (id, kind) so tasks can be sent to them before their first call.
+
+    Existing agents are left untouched. Returns how many were newly created.
+    """
+    if not roster:
+        return 0
+    ts = now()
+    created = 0
+    with tx() as conn:
+        for agent_id, kind in roster:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO agents(id, display_name, kind, created_at) VALUES (?,?,?,?)",
+                (agent_id, agent_id, kind, ts),
+            )
+            created += cur.rowcount
+    return created
+
+
 def revoke_keys(agent_id: str) -> int:
     with tx() as conn:
         cur = conn.execute(
@@ -365,7 +384,12 @@ def create_task(
     state = AUTH_REQUIRED if gate else SUBMITTED
     with tx() as conn:
         if not conn.execute("SELECT 1 FROM agents WHERE id=?", (to_agent,)).fetchone():
-            raise HubError("AGENT_NOT_FOUND", f"Unknown agent '{to_agent}'", 404)
+            known = [r[0] for r in conn.execute("SELECT id FROM agents ORDER BY id")]
+            raise HubError(
+                "AGENT_NOT_FOUND",
+                f"Unknown agent '{to_agent}'. Known agents: {', '.join(known) or 'none'}",
+                404,
+            )
         conn.execute(
             """INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
                                  created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
