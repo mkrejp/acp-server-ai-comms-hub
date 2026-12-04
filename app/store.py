@@ -1,0 +1,585 @@
+"""Persistence for the hub: one SQLite file on the service's volume.
+
+Design constraints (Railway serverless / app sleep):
+- No connection pool and no background threads. Every operation opens the
+  file, does its work and closes it, so an idle hub sends no packets and can
+  sleep.
+- Lease expiry is evaluated lazily at query time instead of by a timer.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+# --- A2A v1.0 task states (wire values) ------------------------------------
+SUBMITTED = "TASK_STATE_SUBMITTED"
+WORKING = "TASK_STATE_WORKING"
+INPUT_REQUIRED = "TASK_STATE_INPUT_REQUIRED"
+AUTH_REQUIRED = "TASK_STATE_AUTH_REQUIRED"
+COMPLETED = "TASK_STATE_COMPLETED"
+FAILED = "TASK_STATE_FAILED"
+CANCELED = "TASK_STATE_CANCELED"
+REJECTED = "TASK_STATE_REJECTED"
+
+TERMINAL = {COMPLETED, FAILED, CANCELED, REJECTED}
+WORKER_SETTABLE = {WORKING, INPUT_REQUIRED, AUTH_REQUIRED, COMPLETED, FAILED, REJECTED}
+GATES = {"merge", "deploy", "secret"}
+
+ROLE_USER = "ROLE_USER"
+ROLE_AGENT = "ROLE_AGENT"
+
+DEFAULT_SCOPES = ["tasks:send", "tasks:receive", "agents:read"]
+ALL_SCOPES = DEFAULT_SCOPES + ["approvals:decide", "admin"]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agents (
+    id            TEXT PRIMARY KEY,
+    display_name  TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'agent',
+    description   TEXT NOT NULL DEFAULT '',
+    skills_json   TEXT NOT NULL DEFAULT '[]',
+    direct_url    TEXT,
+    created_at    TEXT NOT NULL,
+    last_seen_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS agent_keys (
+    key_hash    TEXT PRIMARY KEY,
+    agent_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    scopes      TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    revoked_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id            TEXT PRIMARY KEY,
+    context_id    TEXT NOT NULL,
+    from_agent    TEXT NOT NULL,
+    to_agent      TEXT NOT NULL,
+    skill         TEXT,
+    state         TEXT NOT NULL,
+    gate          TEXT,
+    lease_owner   TEXT,
+    lease_until   TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_to_state ON tasks(to_agent, state);
+CREATE INDEX IF NOT EXISTS tasks_from_state ON tasks(from_agent, state);
+CREATE INDEX IF NOT EXISTS tasks_context ON tasks(context_id);
+CREATE INDEX IF NOT EXISTS tasks_updated ON tasks(updated_at);
+CREATE TABLE IF NOT EXISTS messages (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id    TEXT NOT NULL,
+    task_id       TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    role          TEXT NOT NULL,
+    author_agent  TEXT NOT NULL,
+    parts_json    TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_task ON messages(task_id, seq);
+CREATE TABLE IF NOT EXISTS artifacts (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_id  TEXT NOT NULL,
+    task_id      TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    name         TEXT,
+    parts_json   TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS artifacts_task ON artifacts(task_id, seq);
+CREATE TABLE IF NOT EXISTS approvals (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    gate        TEXT NOT NULL,
+    decision    TEXT NOT NULL,
+    decided_by  TEXT NOT NULL,
+    reason      TEXT,
+    decided_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    actor        TEXT NOT NULL,
+    type         TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_task ON events(task_id, seq);
+"""
+
+
+class HubError(Exception):
+    """Domain error with an A2A-ish code and an HTTP status."""
+
+    def __init__(self, code: str, message: str, status: int = 400):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def _db_path() -> str:
+    return os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3")
+
+
+def now() -> str:
+    # Fixed width so string comparison == time comparison.
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _later(seconds: int) -> str:
+    t = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+@contextmanager
+def connect() -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(_db_path(), timeout=10, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def tx() -> Iterator[sqlite3.Connection]:
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        else:
+            conn.execute("COMMIT")
+
+
+def init() -> None:
+    Path(_db_path()).parent.mkdir(parents=True, exist_ok=True)
+    with connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SCHEMA)
+
+
+def _event(conn: sqlite3.Connection, task_id: str, actor: str, type_: str, payload: dict | None = None) -> None:
+    conn.execute(
+        "INSERT INTO events(task_id, actor, type, payload_json, created_at) VALUES (?,?,?,?,?)",
+        (task_id, actor, type_, json.dumps(payload or {}), now()),
+    )
+
+
+# --- keys & agents -----------------------------------------------------------
+
+def hash_key(key: str) -> str:
+    # Keys are 256-bit random tokens, so a plain SHA-256 is sufficient.
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _new_key() -> str:
+    return "acph_" + secrets.token_urlsafe(32)
+
+
+def upsert_agent(
+    agent_id: str,
+    display_name: str,
+    kind: str = "agent",
+    description: str = "",
+    skills: list | None = None,
+    direct_url: str | None = None,
+    scopes: list[str] | None = None,
+    issue_key: bool = True,
+) -> dict:
+    scopes = scopes or DEFAULT_SCOPES
+    bad = set(scopes) - set(ALL_SCOPES)
+    if bad:
+        raise HubError("INVALID_PARAMS", f"unknown scopes: {sorted(bad)}")
+    ts = now()
+    key = _new_key() if issue_key else None
+    with tx() as conn:
+        conn.execute(
+            """INSERT INTO agents(id, display_name, kind, description, skills_json, direct_url, created_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name, kind=excluded.kind,
+                 description=excluded.description, skills_json=excluded.skills_json,
+                 direct_url=excluded.direct_url""",
+            (agent_id, display_name, kind, description, json.dumps(skills or []), direct_url, ts),
+        )
+        if key:
+            conn.execute(
+                "INSERT INTO agent_keys(key_hash, agent_id, scopes, created_at) VALUES (?,?,?,?)",
+                (hash_key(key), agent_id, ",".join(scopes), ts),
+            )
+    return {"agent": get_agent(agent_id), "key": key}
+
+
+def revoke_keys(agent_id: str) -> int:
+    with tx() as conn:
+        cur = conn.execute(
+            "UPDATE agent_keys SET revoked_at=? WHERE agent_id=? AND revoked_at IS NULL", (now(), agent_id)
+        )
+        return cur.rowcount
+
+
+def authenticate(key: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT agent_id, scopes FROM agent_keys WHERE key_hash=? AND revoked_at IS NULL",
+            (hash_key(key),),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute("UPDATE agents SET last_seen_at=? WHERE id=?", (now(), row["agent_id"]))
+        return {"agent_id": row["agent_id"], "scopes": set(row["scopes"].split(","))}
+
+
+def _agent_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "displayName": row["display_name"],
+        "kind": row["kind"],
+        "description": row["description"],
+        "skills": json.loads(row["skills_json"]),
+        "directUrl": row["direct_url"],
+        "createdAt": row["created_at"],
+        "lastSeenAt": row["last_seen_at"],
+    }
+
+
+def get_agent(agent_id: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+        return _agent_dict(row) if row else None
+
+
+def list_agents() -> list[dict]:
+    with connect() as conn:
+        return [_agent_dict(r) for r in conn.execute("SELECT * FROM agents ORDER BY id")]
+
+
+# --- tasks -------------------------------------------------------------------
+
+def _message_dict(row: sqlite3.Row, task: sqlite3.Row) -> dict:
+    meta = json.loads(row["metadata_json"])
+    meta["author"] = row["author_agent"]
+    return {
+        "messageId": row["message_id"],
+        "role": row["role"],
+        "parts": json.loads(row["parts_json"]),
+        "contextId": task["context_id"],
+        "taskId": task["id"],
+        "metadata": meta,
+    }
+
+
+def _task_dict(conn: sqlite3.Connection, t: sqlite3.Row, history_length: int | None = None) -> dict:
+    msgs = conn.execute("SELECT * FROM messages WHERE task_id=? ORDER BY seq", (t["id"],)).fetchall()
+    if history_length is not None:
+        msgs = msgs[-history_length:] if history_length > 0 else []
+    arts = conn.execute("SELECT * FROM artifacts WHERE task_id=? ORDER BY seq", (t["id"],)).fetchall()
+    return {
+        "id": t["id"],
+        "contextId": t["context_id"],
+        "status": {"state": t["state"], "timestamp": t["updated_at"]},
+        "artifacts": [
+            {"artifactId": a["artifact_id"], "name": a["name"], "parts": json.loads(a["parts_json"])} for a in arts
+        ],
+        "history": [_message_dict(m, t) for m in msgs],
+        "metadata": {
+            **json.loads(t["metadata_json"]),
+            "hub": {
+                "from": t["from_agent"],
+                "to": t["to_agent"],
+                "skill": t["skill"],
+                "gate": t["gate"],
+                "leaseOwner": t["lease_owner"],
+                "leaseUntil": t["lease_until"],
+                "createdAt": t["created_at"],
+            },
+        },
+    }
+
+
+def _load(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
+    t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not t:
+        raise HubError("TASK_NOT_FOUND", "Task not found", 404)
+    return t
+
+
+def _visible(t: sqlite3.Row, caller: str, admin: bool) -> bool:
+    return admin or caller in (t["from_agent"], t["to_agent"])
+
+
+def _insert_message(conn, task_id: str, author: str, role: str, message: dict) -> None:
+    conn.execute(
+        """INSERT INTO messages(message_id, task_id, role, author_agent, parts_json, metadata_json, created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        (
+            message.get("messageId") or str(uuid.uuid4()),
+            task_id,
+            role,
+            author,
+            json.dumps(message.get("parts") or []),
+            json.dumps(message.get("metadata") or {}),
+            now(),
+        ),
+    )
+
+
+def create_task(
+    caller: str,
+    to_agent: str,
+    message: dict,
+    context_id: str | None = None,
+    skill: str | None = None,
+    gate: str | None = None,
+    metadata: dict | None = None,
+) -> dict:
+    if gate and gate not in GATES:
+        raise HubError("INVALID_PARAMS", f"unknown gate {gate}")
+    ts = now()
+    task_id = str(uuid.uuid4())
+    context_id = context_id or str(uuid.uuid4())
+    state = AUTH_REQUIRED if gate else SUBMITTED
+    with tx() as conn:
+        if not conn.execute("SELECT 1 FROM agents WHERE id=?", (to_agent,)).fetchone():
+            raise HubError("AGENT_NOT_FOUND", f"Unknown agent '{to_agent}'", 404)
+        conn.execute(
+            """INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
+                                 created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (task_id, context_id, caller, to_agent, skill, state, gate, json.dumps(metadata or {}), ts, ts),
+        )
+        _insert_message(conn, task_id, caller, ROLE_USER, message)
+        _event(conn, task_id, caller, "created", {"to": to_agent, "state": state, "gate": gate})
+        return _task_dict(conn, _load(conn, task_id))
+
+
+def get_task(task_id: str, caller: str, admin: bool = False, history_length: int | None = None) -> dict:
+    with connect() as conn:
+        t = _load(conn, task_id)
+        if not _visible(t, caller, admin):
+            raise HubError("TASK_NOT_FOUND", "Task not found", 404)
+        return _task_dict(conn, t, history_length)
+
+
+def list_tasks(
+    caller: str,
+    admin: bool = False,
+    agent: str | None = None,
+    context_id: str | None = None,
+    state: str | None = None,
+    page_size: int = 50,
+    page_token: str | None = None,
+    history_length: int = 0,
+) -> dict:
+    page_size = max(1, min(int(page_size or 50), 200))
+    offset = int(page_token) if page_token and str(page_token).isdigit() else 0
+    where, args = [], []
+    if not admin:
+        where.append("(from_agent=? OR to_agent=?)")
+        args += [caller, caller]
+    if agent:
+        where.append("(from_agent=? OR to_agent=?)")
+        args += [agent, agent]
+    if context_id:
+        where.append("context_id=?")
+        args.append(context_id)
+    if state:
+        where.append("state=?")
+        args.append(state)
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    with connect() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM tasks {clause}", args).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * FROM tasks {clause} ORDER BY updated_at DESC LIMIT ? OFFSET ?", args + [page_size, offset]
+        ).fetchall()
+        tasks = [_task_dict(conn, r, history_length) for r in rows]
+    nxt = offset + len(tasks)
+    return {
+        "tasks": tasks,
+        "nextPageToken": str(nxt) if nxt < total else "",
+        "pageSize": page_size,
+        "totalSize": total,
+    }
+
+
+def mailbox(caller: str, can_approve: bool = False, since: str | None = None) -> dict:
+    ts = now()
+    with connect() as conn:
+        def q(sql, args):
+            return [_task_dict(conn, r, history_length=3) for r in conn.execute(sql, args)]
+
+        out = {
+            "now": ts,
+            "inbox": q(
+                """SELECT * FROM tasks WHERE to_agent=? AND
+                   (state=? OR (state=? AND (lease_until IS NULL OR lease_until < ?)))
+                   ORDER BY created_at""",
+                (caller, SUBMITTED, WORKING, ts),
+            ),
+            "needsInput": q(
+                "SELECT * FROM tasks WHERE from_agent=? AND state=? ORDER BY updated_at",
+                (caller, INPUT_REQUIRED),
+            ),
+            "updates": q(
+                "SELECT * FROM tasks WHERE from_agent=? AND updated_at > ? ORDER BY updated_at",
+                (caller, since),
+            )
+            if since
+            else [],
+        }
+        if can_approve:
+            out["awaitingApproval"] = q("SELECT * FROM tasks WHERE state=? ORDER BY updated_at", (AUTH_REQUIRED,))
+        return out
+
+
+def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
+    ts = now()
+    with tx() as conn:
+        t = _load(conn, task_id)
+        if t["to_agent"] != caller:
+            raise HubError("FORBIDDEN", "Only the recipient can claim a task", 403)
+        lease_free = t["lease_until"] is None or t["lease_until"] < ts or t["lease_owner"] == caller
+        if not (t["state"] == SUBMITTED or (t["state"] == WORKING and lease_free)):
+            raise HubError("TASK_NOT_CLAIMABLE", f"Task is {t['state']}", 409)
+        conn.execute(
+            "UPDATE tasks SET state=?, lease_owner=?, lease_until=?, updated_at=? WHERE id=?",
+            (WORKING, caller, _later(lease_seconds), ts, task_id),
+        )
+        _event(conn, task_id, caller, "claimed", {"leaseSeconds": lease_seconds})
+        return _task_dict(conn, _load(conn, task_id))
+
+
+def post_event(
+    task_id: str,
+    caller: str,
+    admin: bool = False,
+    state: str | None = None,
+    message: dict | None = None,
+    artifact: dict | None = None,
+    gate: str | None = None,
+    secret_found: bool = False,
+) -> dict:
+    """Progress from the worker, or a reply from the requester."""
+    ts = now()
+    with tx() as conn:
+        t = _load(conn, task_id)
+        if not _visible(t, caller, admin):
+            raise HubError("TASK_NOT_FOUND", "Task not found", 404)
+        if t["state"] in TERMINAL:
+            raise HubError("TASK_TERMINAL", f"Task is already {t['state']}", 409)
+        is_worker = caller == t["to_agent"] or admin
+        is_requester = caller == t["from_agent"]
+        new_state = t["state"]
+        new_gate = t["gate"]
+        clear_lease = False
+
+        if state:
+            if not is_worker:
+                raise HubError("FORBIDDEN", "Only the recipient can change task state", 403)
+            if state not in WORKER_SETTABLE:
+                raise HubError("INVALID_PARAMS", f"State {state} cannot be set here")
+            if t["state"] == AUTH_REQUIRED and not admin:
+                raise HubError("TASK_GATED", "Task is waiting for approval", 409)
+            if state == AUTH_REQUIRED:
+                if gate not in GATES:
+                    raise HubError("INVALID_PARAMS", "AUTH_REQUIRED needs gate: merge | deploy | secret")
+                new_gate = gate
+                clear_lease = True
+            if state == INPUT_REQUIRED or state in TERMINAL:
+                clear_lease = True
+            new_state = state
+
+        if message:
+            role = ROLE_AGENT if caller == t["to_agent"] else ROLE_USER
+            _insert_message(conn, task_id, caller, role, message)
+            if is_requester and not state and t["state"] == INPUT_REQUIRED:
+                new_state = SUBMITTED  # answer goes back to the worker's inbox
+                clear_lease = True
+
+        if secret_found:
+            # The API layer redacted a secret from this post: hold the task for a human.
+            new_state, new_gate, clear_lease = AUTH_REQUIRED, "secret", True
+
+        if artifact:
+            if not is_worker:
+                raise HubError("FORBIDDEN", "Only the recipient can add artifacts", 403)
+            conn.execute(
+                "INSERT INTO artifacts(artifact_id, task_id, name, parts_json, created_at) VALUES (?,?,?,?,?)",
+                (
+                    artifact.get("artifactId") or str(uuid.uuid4()),
+                    task_id,
+                    artifact.get("name"),
+                    json.dumps(artifact.get("parts") or []),
+                    ts,
+                ),
+            )
+
+        if not (state or message or artifact):
+            raise HubError("INVALID_PARAMS", "Nothing to post: give state, message or artifact")
+
+        conn.execute(
+            """UPDATE tasks SET state=?, gate=?, updated_at=?,
+                 lease_owner=CASE WHEN ? THEN NULL ELSE lease_owner END,
+                 lease_until=CASE WHEN ? THEN NULL ELSE lease_until END
+               WHERE id=?""",
+            (new_state, new_gate, ts, clear_lease, clear_lease, task_id),
+        )
+        _event(
+            conn,
+            task_id,
+            caller,
+            "update",
+            {"state": new_state, "gate": new_gate, "message": bool(message), "artifact": bool(artifact)},
+        )
+        return _task_dict(conn, _load(conn, task_id))
+
+
+def cancel(task_id: str, caller: str, admin: bool = False) -> dict:
+    with tx() as conn:
+        t = _load(conn, task_id)
+        if not _visible(t, caller, admin):
+            raise HubError("TASK_NOT_FOUND", "Task not found", 404)
+        if not (admin or caller == t["from_agent"]):
+            raise HubError("FORBIDDEN", "Only the requester can cancel", 403)
+        if t["state"] in TERMINAL:
+            raise HubError("TASK_NOT_CANCELABLE", f"Task is already {t['state']}", 409)
+        conn.execute(
+            "UPDATE tasks SET state=?, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE id=?",
+            (CANCELED, now(), task_id),
+        )
+        _event(conn, task_id, caller, "canceled")
+        return _task_dict(conn, _load(conn, task_id))
+
+
+def decide(task_id: str, decider: str, decision: str, reason: str | None = None) -> dict:
+    if decision not in ("approve", "reject"):
+        raise HubError("INVALID_PARAMS", "decision must be approve or reject")
+    ts = now()
+    with tx() as conn:
+        t = _load(conn, task_id)
+        if t["state"] != AUTH_REQUIRED:
+            raise HubError("TASK_NOT_GATED", f"Task is {t['state']}, not waiting for approval", 409)
+        conn.execute(
+            "INSERT INTO approvals(task_id, gate, decision, decided_by, reason, decided_at) VALUES (?,?,?,?,?,?)",
+            (task_id, t["gate"] or "unknown", decision, decider, reason, ts),
+        )
+        new_state = SUBMITTED if decision == "approve" else REJECTED
+        conn.execute(
+            "UPDATE tasks SET state=?, gate=NULL, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE id=?",
+            (new_state, ts, task_id),
+        )
+        _event(conn, task_id, decider, "approval", {"decision": decision, "gate": t["gate"], "reason": reason})
+        return _task_dict(conn, _load(conn, task_id))

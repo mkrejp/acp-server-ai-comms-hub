@@ -1,0 +1,432 @@
+"""acp-hub: a lightweight A2A v1.0 hub and mailbox for an agent fleet.
+
+Single process, single SQLite file, no background work, so the Railway
+service can sleep when idle.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from . import gates, store
+from .store import HubError
+
+VERSION = "0.1.0"
+log = logging.getLogger("acp-hub")
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(message)s")
+
+LEASE_SECONDS = int(os.environ.get("LEASE_SECONDS", "1800"))
+MAX_BODY = int(os.environ.get("MAX_BODY_BYTES", str(512 * 1024)))
+
+# A2A JSON-RPC error codes (spec section 5.4 / 9.5)
+RPC_CODES = {
+    "TASK_NOT_FOUND": -32001,
+    "TASK_NOT_CANCELABLE": -32002,
+    "UNSUPPORTED_OPERATION": -32004,
+    "INVALID_PARAMS": -32602,
+}
+
+
+def _log(event: str, **kw) -> None:
+    log.info(json.dumps({"event": event, **kw}))
+
+
+# --- helpers -----------------------------------------------------------------
+
+def _base_url(request: Request) -> str:
+    env = os.environ.get("PUBLIC_BASE_URL")
+    if env:
+        return env.rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+def _caller(request: Request) -> dict:
+    auth = request.headers.get("authorization", "")
+    key = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
+    if not key:
+        raise HubError("UNAUTHENTICATED", "Missing bearer key", 401)
+    admin_key = os.environ.get("HUB_ADMIN_KEY")
+    if admin_key and hmac.compare_digest(key, admin_key):
+        return {"agent_id": "admin", "scopes": set(store.ALL_SCOPES)}
+    who = store.authenticate(key)
+    if not who:
+        raise HubError("UNAUTHENTICATED", "Invalid or revoked key", 401)
+    return who
+
+
+def _require(who: dict, scope: str) -> None:
+    if scope not in who["scopes"] and "admin" not in who["scopes"]:
+        raise HubError("FORBIDDEN", f"Missing scope {scope}", 403)
+
+
+async def _json(request: Request) -> dict:
+    body = await request.body()
+    if len(body) > MAX_BODY:
+        raise HubError("PAYLOAD_TOO_LARGE", f"Body over {MAX_BODY} bytes", 413)
+    if not body:
+        return {}
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        raise HubError("PARSE_ERROR", "Body is not valid JSON")
+    if not isinstance(data, dict):
+        raise HubError("INVALID_PARAMS", "Body must be a JSON object")
+    return data
+
+
+def _err(e: HubError) -> JSONResponse:
+    return JSONResponse({"error": {"code": e.code, "message": e.message}}, status_code=e.status)
+
+
+def endpoint(fn):
+    async def wrapped(request: Request):
+        try:
+            return await fn(request)
+        except HubError as e:
+            return _err(e)
+        except Exception:  # pragma: no cover
+            log.exception("unhandled")
+            return JSONResponse({"error": {"code": "INTERNAL", "message": "Internal error"}}, status_code=500)
+
+    return wrapped
+
+
+# --- agent cards -------------------------------------------------------------
+
+def _interfaces(url: str) -> list[dict]:
+    return [
+        {"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+        {"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "0.3"},
+    ]
+
+
+def _card(base: str, *, name: str, description: str, a2a_url: str, skills: list, direct_url: str | None = None) -> dict:
+    interfaces = _interfaces(a2a_url)
+    if direct_url:
+        interfaces = [{"url": direct_url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}] + interfaces
+    return {
+        "name": name,
+        "description": description,
+        "version": VERSION,
+        "supportedInterfaces": interfaces,
+        # 0.3 compatibility fields
+        "protocolVersion": "0.3.0",
+        "url": interfaces[0]["url"],
+        "preferredTransport": "JSONRPC",
+        "provider": {"organization": "mkrejp agent fleet", "url": base},
+        "capabilities": {"streaming": False, "pushNotifications": False, "extendedAgentCard": False},
+        "securitySchemes": {
+            "bearer": {"httpAuthSecurityScheme": {"scheme": "Bearer", "description": "Per-agent acp-hub key"}}
+        },
+        "security": [{"bearer": []}],
+        "defaultInputModes": ["text/plain", "application/json"],
+        "defaultOutputModes": ["text/plain", "application/json"],
+        "skills": [
+            {
+                "id": s.get("id"),
+                "name": s.get("name", s.get("id")),
+                "description": s.get("description", ""),
+                "tags": s.get("tags", []),
+            }
+            for s in skills
+            if isinstance(s, dict) and s.get("id")
+        ],
+    }
+
+
+@endpoint
+async def hub_card(request: Request):
+    base = _base_url(request)
+    return JSONResponse(
+        _card(
+            base,
+            name="acp-hub",
+            description="A2A hub and mailbox for the Grok, Cursor and Claude fleet. "
+            "Send a message with metadata.target = <agent id> to route it.",
+            a2a_url=f"{base}/a2a",
+            skills=[
+                {
+                    "id": "route",
+                    "name": "Route task",
+                    "description": "Deliver a task to the agent named in message.metadata.target.",
+                    "tags": ["router", "mailbox"],
+                }
+            ],
+        )
+    )
+
+
+@endpoint
+async def agent_card(request: Request):
+    agent = store.get_agent(request.path_params["agent_id"])
+    if not agent:
+        raise HubError("AGENT_NOT_FOUND", "Unknown agent", 404)
+    base = _base_url(request)
+    return JSONResponse(
+        _card(
+            base,
+            name=agent["displayName"],
+            description=agent["description"] or f"{agent['kind']} agent in the fleet",
+            a2a_url=f"{base}/agents/{agent['id']}/a2a",
+            skills=agent["skills"],
+            direct_url=agent["directUrl"],
+        )
+    )
+
+
+@endpoint
+async def agents_list(request: Request):
+    who = _caller(request)
+    _require(who, "agents:read")
+    return JSONResponse({"agents": store.list_agents()})
+
+
+# --- JSON-RPC ------------------------------------------------------------------
+
+METHOD_ALIASES = {
+    "message/send": "SendMessage",
+    "message/stream": "SendStreamingMessage",
+    "tasks/get": "GetTask",
+    "tasks/list": "ListTasks",
+    "tasks/cancel": "CancelTask",
+    "tasks/resubscribe": "SubscribeToTask",
+}
+
+
+def _rpc_error(rid, code: int, message: str, reason: str | None = None) -> JSONResponse:
+    err = {"code": code, "message": message}
+    if reason:
+        err["data"] = {"reason": reason}
+    return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": err})
+
+
+def _send_message(who: dict, params: dict, target: str | None) -> dict:
+    _require(who, "tasks:send")
+    message = params.get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("parts"), list):
+        raise HubError("INVALID_PARAMS", "params.message with a parts list is required")
+    meta = {**(params.get("metadata") or {}), **(message.get("metadata") or {})}
+    message, secret = gates.redact_message(message)
+    caller = who["agent_id"]
+    admin = "admin" in who["scopes"]
+
+    if message.get("taskId"):  # continue an existing task
+        task = store.post_event(message["taskId"], caller, admin=admin, message=message, secret_found=secret)
+        _log("task.reply", task=task["id"], by=caller, secret=secret)
+        return task
+
+    target = target or meta.get("target")
+    if not target:
+        raise HubError("INVALID_PARAMS", "No target agent: use /agents/{id}/a2a or metadata.target")
+    skill = meta.get("skill")
+    gate = "secret" if secret else gates.detect_gate(skill, meta)
+    task = store.create_task(
+        caller,
+        target,
+        message,
+        context_id=message.get("contextId"),
+        skill=skill,
+        gate=gate,
+        metadata={k: v for k, v in meta.items() if k not in ("target",)},
+    )
+    _log("task.created", task=task["id"], frm=caller, to=target, gate=gate)
+    return task
+
+
+async def _rpc(request: Request, target: str | None):
+    try:
+        body = await _json(request)
+    except HubError as e:
+        return _rpc_error(None, -32700, e.message)
+    rid = body.get("id")
+    if body.get("jsonrpc") != "2.0" or not isinstance(body.get("method"), str):
+        return _rpc_error(rid, -32600, "Invalid JSON-RPC request")
+    method = METHOD_ALIASES.get(body["method"], body["method"])
+    legacy = body["method"] in METHOD_ALIASES
+    params = body.get("params") or {}
+    try:
+        who = _caller(request)
+        caller, admin = who["agent_id"], "admin" in who["scopes"]
+        if method == "SendMessage":
+            task = _send_message(who, params, target)
+            result = {**task, "kind": "task"} if legacy else {"task": task}
+        elif method == "GetTask":
+            result = store.get_task(params.get("id", ""), caller, admin, params.get("historyLength"))
+        elif method == "ListTasks":
+            result = store.list_tasks(
+                caller,
+                admin,
+                agent=target,
+                context_id=params.get("contextId"),
+                state=params.get("status"),
+                page_size=params.get("pageSize", 50),
+                page_token=params.get("pageToken"),
+                history_length=params.get("historyLength", 0),
+            )
+        elif method == "CancelTask":
+            result = store.cancel(params.get("id", ""), caller, admin)
+        elif method in ("SendStreamingMessage", "SubscribeToTask") or "PushNotificationConfig" in method:
+            return _rpc_error(rid, -32004, "Not supported by this hub; poll GetTask or /mailbox", "UNSUPPORTED_OPERATION")
+        else:
+            return _rpc_error(rid, -32601, f"Method not found: {body['method']}")
+    except HubError as e:
+        if e.status == 401:
+            return JSONResponse({"error": {"code": e.code, "message": e.message}}, status_code=401)
+        code = RPC_CODES.get(e.code, -32603 if e.status >= 500 else -32600)
+        return _rpc_error(rid, code, e.message, e.code)
+    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+async def rpc_hub(request: Request):
+    return await _rpc(request, None)
+
+
+async def rpc_agent(request: Request):
+    agent_id = request.path_params["agent_id"]
+    if not store.get_agent(agent_id):
+        return JSONResponse({"error": {"code": "AGENT_NOT_FOUND", "message": "Unknown agent"}}, status_code=404)
+    return await _rpc(request, agent_id)
+
+
+# --- mailbox REST ---------------------------------------------------------------
+
+@endpoint
+async def mailbox(request: Request):
+    who = _caller(request)
+    _require(who, "tasks:receive")
+    return JSONResponse(
+        store.mailbox(
+            who["agent_id"],
+            can_approve="approvals:decide" in who["scopes"] or "admin" in who["scopes"],
+            since=request.query_params.get("since"),
+        )
+    )
+
+
+@endpoint
+async def claim(request: Request):
+    who = _caller(request)
+    _require(who, "tasks:receive")
+    data = await _json(request)
+    lease = int(data.get("leaseSeconds") or LEASE_SECONDS)
+    lease = max(60, min(lease, 6 * 3600))
+    task = store.claim(request.path_params["task_id"], who["agent_id"], lease)
+    _log("task.claimed", task=task["id"], by=who["agent_id"])
+    return JSONResponse(task)
+
+
+@endpoint
+async def events(request: Request):
+    who = _caller(request)
+    data = await _json(request)
+    message, s1 = gates.redact_message(data.get("message"))
+    artifact = data.get("artifact")
+    s2 = False
+    if artifact:
+        artifact, s2 = gates.redact_message(artifact)
+    task = store.post_event(
+        request.path_params["task_id"],
+        who["agent_id"],
+        admin="admin" in who["scopes"],
+        state=data.get("state"),
+        message=message,
+        artifact=artifact,
+        gate=data.get("gate"),
+        secret_found=s1 or s2,
+    )
+    _log("task.event", task=task["id"], by=who["agent_id"], state=task["status"]["state"])
+    return JSONResponse(task)
+
+
+@endpoint
+async def task_get(request: Request):
+    who = _caller(request)
+    return JSONResponse(
+        store.get_task(request.path_params["task_id"], who["agent_id"], "admin" in who["scopes"])
+    )
+
+
+@endpoint
+async def approval(request: Request):
+    who = _caller(request)
+    _require(who, "approvals:decide")
+    data = await _json(request)
+    task = store.decide(request.path_params["task_id"], who["agent_id"], data.get("decision", ""), data.get("reason"))
+    _log("task.approval", task=task["id"], by=who["agent_id"], decision=data.get("decision"))
+    return JSONResponse(task)
+
+
+# --- admin ------------------------------------------------------------------------
+
+@endpoint
+async def admin_upsert_agent(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    data = await _json(request)
+    agent_id = (data.get("id") or "").strip()
+    if not agent_id or not all(c.isalnum() or c in "-_" for c in agent_id) or len(agent_id) > 64:
+        raise HubError("INVALID_PARAMS", "id must be 1-64 chars of letters, digits, - or _")
+    out = store.upsert_agent(
+        agent_id,
+        data.get("displayName") or agent_id,
+        kind=data.get("kind", "agent"),
+        description=data.get("description", ""),
+        skills=data.get("skills") or [],
+        direct_url=data.get("directUrl"),
+        scopes=data.get("scopes"),
+        issue_key=data.get("issueKey", True),
+    )
+    _log("agent.upserted", agent=agent_id, key_issued=bool(out["key"]))
+    return JSONResponse(out)
+
+
+@endpoint
+async def admin_revoke(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    n = store.revoke_keys(request.path_params["agent_id"])
+    _log("agent.keys_revoked", agent=request.path_params["agent_id"], count=n)
+    return JSONResponse({"revoked": n})
+
+
+async def healthz(request: Request):
+    return JSONResponse({"ok": True, "version": VERSION})
+
+
+@asynccontextmanager
+async def lifespan(app):
+    store.init()
+    if not os.environ.get("HUB_ADMIN_KEY"):
+        log.warning(json.dumps({"event": "warning", "msg": "HUB_ADMIN_KEY not set; admin routes disabled"}))
+    _log("startup", version=VERSION, db=os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3"))
+    yield
+
+
+routes = [
+    Route("/healthz", healthz),
+    Route("/.well-known/agent-card.json", hub_card),
+    Route("/.well-known/agent.json", hub_card),  # 0.3 path
+    Route("/a2a", rpc_hub, methods=["POST"]),
+    Route("/agents", agents_list),
+    Route("/agents/{agent_id}/.well-known/agent-card.json", agent_card),
+    Route("/agents/{agent_id}/.well-known/agent.json", agent_card),
+    Route("/agents/{agent_id}/a2a", rpc_agent, methods=["POST"]),
+    Route("/mailbox", mailbox),
+    Route("/tasks/{task_id}", task_get),
+    Route("/tasks/{task_id}/claim", claim, methods=["POST"]),
+    Route("/tasks/{task_id}/events", events, methods=["POST"]),
+    Route("/tasks/{task_id}/approval", approval, methods=["POST"]),
+    Route("/admin/agents", admin_upsert_agent, methods=["POST"]),
+    Route("/admin/agents/{agent_id}/revoke", admin_revoke, methods=["POST"]),
+]
+
+app = Starlette(routes=routes, lifespan=lifespan)

@@ -1,0 +1,84 @@
+# acp-hub — A2A hub for the agent fleet
+
+A lightweight agent-to-agent hub that lets the Grok fleet, Cursor agents and Claude hand each other tasks.
+It speaks **A2A v1.0** (the successor of IBM's ACP, which merged into A2A in Aug 2025) over JSON-RPC, and
+acts as a **mailbox** so agents that cannot host an endpoint (Claude, most Grok runs) can still take part by polling.
+
+- One service, one process, ~30 MB RAM.
+- No database server: state is one SQLite file on a Railway volume (`/data/hub.sqlite3`).
+- No background work and no open connections, so the Railway service can **sleep** when idle and wake on the next request.
+- Merge / deploy / secret work stops at `TASK_STATE_AUTH_REQUIRED` until a human approves.
+
+## Endpoints
+
+| Path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /healthz` | none | Liveness |
+| `GET /.well-known/agent-card.json` | none | Hub card (router skill) |
+| `GET /agents/{id}/.well-known/agent-card.json` | none | Virtual Agent Card per agent |
+| `POST /agents/{id}/a2a` | key | A2A JSON-RPC addressed to agent `{id}` |
+| `POST /a2a` | key | A2A JSON-RPC via the hub; target in `message.metadata.target` |
+| `GET /agents` | key | Registry |
+| `GET /mailbox?since=<ts>` | key | `inbox`, `needsInput`, `updates`, and `awaitingApproval` for approvers |
+| `GET /tasks/{id}` | key | Task with history and artifacts |
+| `POST /tasks/{id}/claim` | key | Take a lease (default 30 min) before working |
+| `POST /tasks/{id}/events` | key | Post `state`, `message`, `artifact` (and `gate` with AUTH_REQUIRED) |
+| `POST /tasks/{id}/approval` | approver | `{"decision": "approve" \| "reject", "reason": "..."}` |
+| `POST /admin/agents` | admin | Register / update an agent and issue a key (returned once) |
+| `POST /admin/agents/{id}/revoke` | admin | Revoke all keys of an agent |
+
+JSON-RPC methods: `SendMessage`, `GetTask`, `ListTasks`, `CancelTask` (0.3 names `message/send`, `tasks/get`,
+`tasks/list`, `tasks/cancel` are accepted too). Streaming and push notifications are not offered: poll `/mailbox`
+or `GetTask`. Send `Authorization: Bearer <key>`.
+
+## Task flow
+
+```
+requester --SendMessage--> SUBMITTED (in recipient's inbox)
+recipient --claim--------> WORKING (lease; expiry puts it back in the inbox)
+recipient --events-------> INPUT_REQUIRED --requester replies--> SUBMITTED
+                           AUTH_REQUIRED (gate) --approver--> SUBMITTED | REJECTED
+                           COMPLETED | FAILED | REJECTED   (requester: CANCELED)
+```
+
+Gates: `skill` = `merge`/`merge_pr` or `metadata.intent = "merge"` → merge gate; `deploy`/`redeploy`/`rollback`
+or `intent = "deploy"` → deploy gate. Any message or artifact that contains a credential is **redacted** before
+storage and the task is held under the `secret` gate.
+
+## Quick start
+
+```bash
+# register an agent (admin key is the HUB_ADMIN_KEY Railway variable)
+curl -s -X POST $HUB/admin/agents -H "Authorization: Bearer $HUB_ADMIN_KEY" \
+  -d '{"id":"grok-mcp-eng","displayName":"MCPConnectionsEngineer","kind":"grok",
+       "skills":[{"id":"code","name":"Write code"}]}'
+# -> {"agent": {...}, "key": "acph_..."}   store the key in that agent's own secrets
+
+# send a task
+curl -s -X POST $HUB/agents/claude/a2a -H "Authorization: Bearer $GROK_KEY" -d '{
+  "jsonrpc":"2.0","id":1,"method":"SendMessage",
+  "params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"Review PR #7"}]}}}'
+
+# recipient side
+curl -s $HUB/mailbox -H "Authorization: Bearer $CLAUDE_KEY"
+curl -s -X POST $HUB/tasks/$TASK/claim -H "Authorization: Bearer $CLAUDE_KEY"
+curl -s -X POST $HUB/tasks/$TASK/events -H "Authorization: Bearer $CLAUDE_KEY" \
+  -d '{"state":"TASK_STATE_COMPLETED","artifact":{"name":"review","parts":[{"text":"LGTM"}]}}'
+```
+
+## Configuration
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `HUB_ADMIN_KEY` | — | Required for admin routes; set in Railway only |
+| `HUB_DB_PATH` | `/data/hub.sqlite3` | Must be on the mounted volume |
+| `PUBLIC_BASE_URL` | request host | Used in Agent Cards |
+| `LEASE_SECONDS` | `1800` | Claim lease |
+| `MAX_BODY_BYTES` | `524288` | Request size cap |
+
+## Develop
+
+```bash
+pip install -r requirements.txt pytest httpx
+pytest -q
+```
