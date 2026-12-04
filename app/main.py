@@ -76,6 +76,23 @@ def _valid_agent_id(agent_id: str) -> bool:
     return 0 < len(agent_id) <= 64 and all(c.isalnum() or c in "-_" for c in agent_id)
 
 
+def _known_agents() -> tuple[list[tuple[str, str]], list[str]]:
+    """Parse HUB_KNOWN_AGENTS ("fleetclaude:claude, fleetgrok:grok") into (id, kind) pairs.
+
+    Returns (roster, rejected entries). Ids are lower-cased to match gateway X-Act-As ids.
+    """
+    raw = os.environ.get("HUB_KNOWN_AGENTS", "")
+    roster, bad = [], []
+    for entry in raw.replace(",", " ").split():
+        agent_id, _, kind = entry.partition(":")
+        agent_id, kind = agent_id.strip().lower(), (kind.strip().lower() or "agent")[:16]
+        if not _valid_agent_id(agent_id) or agent_id == "admin" or not _valid_agent_id(kind):
+            bad.append(entry)
+            continue
+        roster.append((agent_id, kind))
+    return roster, bad
+
+
 def _caller(request: Request) -> dict:
     auth = request.headers.get("authorization", "")
     key = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
@@ -332,7 +349,11 @@ async def rpc_hub(request: Request):
 async def rpc_agent(request: Request):
     agent_id = request.path_params["agent_id"]
     if not store.get_agent(agent_id):
-        return JSONResponse({"error": {"code": "AGENT_NOT_FOUND", "message": "Unknown agent"}}, status_code=404)
+        known = ", ".join(a["id"] for a in store.list_agents()) or "none"
+        return JSONResponse(
+            {"error": {"code": "AGENT_NOT_FOUND", "message": f"Unknown agent '{agent_id}'. Known agents: {known}"}},
+            status_code=404,
+        )
     return await _rpc(request, agent_id)
 
 
@@ -444,6 +465,12 @@ async def healthz(request: Request):
 @asynccontextmanager
 async def lifespan(app):
     store.init()
+    roster, bad = _known_agents()
+    if bad:
+        log.warning(json.dumps({"event": "warning", "msg": "HUB_KNOWN_AGENTS entries ignored", "entries": bad}))
+    if roster:
+        created = store.seed_agents(roster)
+        _log("agents.seeded", known=[a for a, _ in roster], created=created)
     if not _admin_key():
         log.warning(
             json.dumps({"event": "warning", "msg": "HUB_ADMIN_KEY unset or weak (<32 chars); admin routes disabled"})

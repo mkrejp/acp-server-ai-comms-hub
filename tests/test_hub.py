@@ -250,3 +250,32 @@ def test_gateway_act_as(tmp_path, monkeypatch):
         assert c.post("/admin/agents", json={"id": "x"}, headers=G("fleetclaude")).status_code == 403
         # a wrong key is not the gateway key
         assert c.get("/mailbox", headers={"Authorization": "Bearer nope", "X-Act-As": "fleetgrok"}).status_code == 401
+
+
+def test_known_agents_seeded_before_first_call(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
+    monkeypatch.setenv("HUB_GATEWAY_KEY", GATEWAY)
+    monkeypatch.setenv("HUB_KNOWN_AGENTS", "FleetClaude:claude, fleetgrok:grok cursor1 admin bad!id")
+    from app.main import app
+
+    G = {"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "fleetgrok"}
+    send = {"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+            "params": {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "ping"}]}}}
+    with TestClient(app) as c:
+        agents = {a["id"]: a for a in c.get("/agents", headers=G).json()["agents"]}
+        # roster seeded (lower-cased, default kind), invalid and reserved ids skipped
+        assert set(agents) == {"fleetclaude", "fleetgrok", "cursor1"}
+        assert agents["fleetclaude"]["kind"] == "claude" and agents["cursor1"]["kind"] == "agent"
+        assert agents["fleetclaude"]["lastSeenAt"] is None
+        # fleetclaude has never called in, but a task to it is accepted and waits in its inbox
+        r = c.post("/agents/fleetclaude/a2a", json=send, headers=G).json()
+        tid = r["result"]["task"]["id"]
+        inbox = c.get("/mailbox", headers={**G, "X-Act-As": "fleetclaude"}).json()["inbox"]
+        assert [t["id"] for t in inbox] == [tid]
+        # an unknown agent still 404s, and the error names the known ones
+        r = c.post("/agents/ghost/a2a", json=send, headers=G)
+        assert r.status_code == 404 and "fleetclaude" in r.json()["error"]["message"]
+
+    # restart with the same roster: nothing duplicated, existing agents kept
+    with TestClient(app) as c:
+        assert len(c.get("/agents", headers=G).json()["agents"]) == 3
