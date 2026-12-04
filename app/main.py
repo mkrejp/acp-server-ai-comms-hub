@@ -93,6 +93,33 @@ def _known_agents() -> tuple[list[tuple[str, str]], list[str]]:
     return roster, bad
 
 
+def _agent_names() -> tuple[dict[str, str], list[str]]:
+    """Parse HUB_AGENT_NAMES ("grokkapitan=KapitánVšíInteligence; grokbuildreports=Build Reporty").
+
+    Entries are separated by ';' or newlines, so names may contain spaces and accents.
+    Returns ({id: name}, rejected entries).
+    """
+    raw = os.environ.get("HUB_AGENT_NAMES", "")
+    names: dict[str, str] = {}
+    bad: list[str] = []
+    for entry in raw.replace("\n", ";").split(";"):
+        if not entry.strip():
+            continue
+        agent_id, sep, name = entry.partition("=")
+        agent_id, name = agent_id.strip().lower(), " ".join(name.split())
+        if (
+            not sep
+            or not _valid_agent_id(agent_id)
+            or agent_id == "admin"
+            or not 0 < len(name) <= 80
+            or any(ord(c) < 32 for c in name)
+        ):
+            bad.append(entry.strip()[:80])
+            continue
+        names[agent_id] = name
+    return names, bad
+
+
 def _caller(request: Request) -> dict:
     auth = request.headers.get("authorization", "")
     key = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
@@ -471,6 +498,12 @@ async def lifespan(app):
     if roster:
         created = store.seed_agents(roster)
         _log("agents.seeded", known=[a for a, _ in roster], created=created)
+    names, bad_names = _agent_names()
+    if bad_names:
+        log.warning(json.dumps({"event": "warning", "msg": "HUB_AGENT_NAMES entries ignored", "entries": bad_names}))
+    if names:
+        counts = store.set_display_names(names)
+        _log("agents.named", count=len(names), **counts)
     if not _admin_key():
         log.warning(
             json.dumps({"event": "warning", "msg": "HUB_ADMIN_KEY unset or weak (<32 chars); admin routes disabled"})

@@ -279,3 +279,42 @@ def test_known_agents_seeded_before_first_call(tmp_path, monkeypatch):
     # restart with the same roster: nothing duplicated, existing agents kept
     with TestClient(app) as c:
         assert len(c.get("/agents", headers=G).json()["agents"]) == 3
+
+
+def test_agent_display_names(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
+    monkeypatch.setenv("HUB_GATEWAY_KEY", GATEWAY)
+    monkeypatch.setenv("HUB_KNOWN_AGENTS", "fleetclaude:claude, grokkapitan:grok, grokbuildreports:grok")
+    monkeypatch.setenv(
+        "HUB_AGENT_NAMES",
+        "GrokKapitan=KapitánVšíInteligence;\ngrokbuildreports = Build  Reporty ; grokucetni=Účetní_Přehled;"
+        " admin=Boss; bad id!=X; nonamehere; grokempty=",
+    )
+    from app.main import app
+
+    def G(who):
+        return {"Authorization": f"Bearer {GATEWAY}", "X-Act-As": who}
+
+    with TestClient(app) as c:
+        agents = {a["id"]: a for a in c.get("/agents", headers=G("fleetclaude")).json()["agents"]}
+        assert agents["grokkapitan"]["displayName"] == "KapitánVšíInteligence"
+        assert agents["grokkapitan"]["kind"] == "grok"  # kind from HUB_KNOWN_AGENTS kept
+        assert agents["grokbuildreports"]["displayName"] == "Build Reporty"  # whitespace collapsed
+        assert agents["grokucetni"]["displayName"] == "Účetní_Přehled"  # created from names alone
+        assert agents["grokucetni"]["kind"] == "agent"
+        assert "admin" not in agents and "grokempty" not in agents
+        assert agents["fleetclaude"]["displayName"] == "fleetclaude"  # unnamed agents keep their id
+        card = c.get("/agents/grokkapitan/.well-known/agent-card.json").json()
+        assert card["name"] == "KapitánVšíInteligence"
+        r = c.post(
+            "/agents/grokkapitan/a2a",
+            json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+                  "params": {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}}},
+            headers=G("fleetclaude"),
+        ).json()
+        hub = r["result"]["task"]["metadata"]["hub"]
+        assert (hub["to"], hub["toName"], hub["fromName"]) == ("grokkapitan", "KapitánVšíInteligence", "fleetclaude")
+        # the gateway acting as a named agent does not rename it
+        c.get("/mailbox", headers=G("grokkapitan"))
+        agents = {a["id"]: a for a in c.get("/agents", headers=G("fleetclaude")).json()["agents"]}
+        assert agents["grokkapitan"]["displayName"] == "KapitánVšíInteligence"
