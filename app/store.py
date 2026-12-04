@@ -114,6 +114,19 @@ CREATE TABLE IF NOT EXISTS events (
     created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, seq);
+CREATE TABLE IF NOT EXISTS spawns (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    role         TEXT NOT NULL,
+    task_id      TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    status       TEXT NOT NULL,          -- pending | ok | failed
+    detail       TEXT,
+    session_url  TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS spawns_role ON spawns(role, created_at);
+CREATE INDEX IF NOT EXISTS spawns_created ON spawns(created_at);
 """
 
 
@@ -276,6 +289,87 @@ def set_display_names(names: dict[str, str]) -> dict[str, int]:
             )
             renamed += cur.rowcount
     return {"created": created, "renamed": renamed}
+
+
+# --- spawns (Claude scheduled-task runs started by the hub) ------------------------
+
+def _ago(seconds: int) -> str:
+    t = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def reserve_spawn(
+    role: str,
+    task_id: str,
+    requested_by: str,
+    *,
+    active_window: int,
+    max_per_hour: int,
+    max_per_day: int,
+) -> tuple[int | None, str]:
+    """Atomically decide whether to start a run for ``role`` and reserve it.
+
+    Returns (spawn_seq, "reserved") or (None, reason) where reason is
+    "active" (a run of this role is working or was just started) or "budget".
+    One IMMEDIATE transaction, so two tasks arriving together cannot both spawn.
+    """
+    ts = now()
+    window_start = _ago(active_window)
+    with tx() as conn:
+        live_lease = conn.execute(
+            "SELECT 1 FROM tasks WHERE to_agent=? AND state=? AND lease_until > ? LIMIT 1",
+            (role, WORKING, ts),
+        ).fetchone()
+        recent_claim = conn.execute(
+            "SELECT 1 FROM events WHERE actor=? AND type='claimed' AND created_at > ? LIMIT 1",
+            (role, window_start),
+        ).fetchone()
+        recent_spawn = conn.execute(
+            "SELECT 1 FROM spawns WHERE role=? AND status IN ('pending','ok') AND created_at > ? LIMIT 1",
+            (role, window_start),
+        ).fetchone()
+        if live_lease or recent_claim or recent_spawn:
+            return None, "active"
+        hour = conn.execute(
+            "SELECT COUNT(*) FROM spawns WHERE status IN ('pending','ok') AND created_at > ?", (_ago(3600),)
+        ).fetchone()[0]
+        day = conn.execute(
+            "SELECT COUNT(*) FROM spawns WHERE status IN ('pending','ok') AND created_at > ?", (_ago(86400),)
+        ).fetchone()[0]
+        if hour >= max_per_hour or day >= max_per_day:
+            return None, "budget"
+        cur = conn.execute(
+            """INSERT INTO spawns(role, task_id, requested_by, status, created_at, updated_at)
+               VALUES (?,?,?,?,?,?)""",
+            (role, task_id, requested_by, "pending", ts, ts),
+        )
+        _event(conn, task_id, "hub", "spawn_reserved", {"role": role})
+        return cur.lastrowid, "reserved"
+
+
+def finish_spawn(seq: int, task_id: str, *, ok: bool, detail: str, session_url: str | None, session_id: str | None) -> dict:
+    """Record the fire result; on success, put the session link on the task."""
+    ts = now()
+    with tx() as conn:
+        conn.execute(
+            "UPDATE spawns SET status=?, detail=?, session_url=?, updated_at=? WHERE seq=?",
+            ("ok" if ok else "failed", detail[:300], session_url, ts, seq),
+        )
+        t = _load(conn, task_id)
+        if ok and session_url:
+            meta = json.loads(t["metadata_json"])
+            meta["claudeSession"] = {"url": session_url, "id": session_id, "startedAt": ts}
+            conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
+        _event(conn, task_id, "hub", "spawned" if ok else "spawn_failed", {"detail": detail[:300], "url": session_url})
+        return _task_dict(conn, _load(conn, task_id))
+
+
+def spawn_stats() -> dict:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT role, status, COUNT(*) n FROM spawns WHERE created_at > ? GROUP BY role, status", (_ago(86400),)
+        ).fetchall()
+    return {"last24h": [dict(r) for r in rows]}
 
 
 def revoke_keys(agent_id: str) -> int:

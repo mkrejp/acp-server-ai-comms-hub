@@ -6,6 +6,7 @@ service can sleep when idle.
 
 from __future__ import annotations
 
+import fnmatch
 import hmac
 import json
 import logging
@@ -18,10 +19,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from . import gates, store
+from starlette.concurrency import run_in_threadpool
+
+from . import gates, spawner, store
 from .store import HubError
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 log = logging.getLogger("acp-hub")
 log.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 if not log.handlers:
@@ -120,6 +123,22 @@ def _agent_names() -> tuple[dict[str, str], list[str]]:
     return names, bad
 
 
+def _delegates() -> dict[str, list[str]]:
+    """Parse HUB_AGENT_DELEGATES ("fleetclaude=claude-*; other=role-a,role-b")."""
+    out: dict[str, list[str]] = {}
+    for entry in os.environ.get("HUB_AGENT_DELEGATES", "").replace("\n", ";").split(";"):
+        agent, sep, pats = entry.partition("=")
+        if sep and agent.strip():
+            out[agent.strip().lower()] = [p.strip().lower() for p in pats.replace(" ", ",").split(",") if p.strip()]
+    return out
+
+
+def _may_delegate(agent_id: str, role: str) -> bool:
+    if not _valid_agent_id(role) or role in ("admin", agent_id):
+        return False
+    return any(fnmatch.fnmatchcase(role, p) for p in _delegates().get(agent_id, []))
+
+
 def _caller(request: Request) -> dict:
     auth = request.headers.get("authorization", "")
     key = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
@@ -136,6 +155,14 @@ def _caller(request: Request) -> dict:
             raise HubError("UNAUTHENTICATED", "Gateway call without a valid X-Act-As", 401)
         kind = (request.headers.get("x-agent-kind") or "agent").strip().lower()[:16]
         store.ensure_agent(agent_id, kind if _valid_agent_id(kind) else "agent")
+        role = (request.headers.get("x-act-for") or "").strip().lower()
+        if role:
+            # A shared identity (e.g. fleetclaude) working as one of its roles (claude-ragw).
+            if not _may_delegate(agent_id, role):
+                raise HubError("FORBIDDEN", f"{agent_id} may not act for {role}", 403)
+            if not store.get_agent(role):
+                raise HubError("AGENT_NOT_FOUND", f"Unknown role agent '{role}'", 404)
+            return {"agent_id": role, "scopes": set(store.DEFAULT_SCOPES), "via": "gateway", "actor": agent_id}
         scopes = set(store.DEFAULT_SCOPES)
         if agent_id in _approver_agents():
             scopes.add("approvals:decide")
@@ -292,6 +319,15 @@ def _rpc_error(rid, code: int, message: str, reason: str | None = None) -> JSONR
     return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": err})
 
 
+async def _with_spawn(task: dict) -> dict:
+    """Start a Claude run for the task's role when policy allows; report the outcome on the task."""
+    task, outcome = await run_in_threadpool(spawner.maybe_spawn, task)
+    if outcome not in ("disabled", "no_route", "not_ready"):
+        task.setdefault("metadata", {}).setdefault("hub", {})["spawn"] = outcome
+        _log("spawn.outcome", task=task.get("id"), outcome=outcome)
+    return task
+
+
 def _send_message(who: dict, params: dict, target: str | None) -> dict:
     _require(who, "tasks:send")
     message = params.get("message")
@@ -340,7 +376,7 @@ async def _rpc(request: Request, target: str | None):
         who = _caller(request)
         caller, admin = who["agent_id"], "admin" in who["scopes"]
         if method == "SendMessage":
-            task = _send_message(who, params, target)
+            task = await _with_spawn(_send_message(who, params, target))
             result = {**task, "kind": "task"} if legacy else {"task": task}
         elif method == "GetTask":
             result = store.get_task(params.get("id", ""), caller, admin, params.get("historyLength"))
@@ -407,7 +443,7 @@ async def claim(request: Request):
     lease = int(data.get("leaseSeconds") or LEASE_SECONDS)
     lease = max(60, min(lease, 6 * 3600))
     task = store.claim(request.path_params["task_id"], who["agent_id"], lease)
-    _log("task.claimed", task=task["id"], by=who["agent_id"])
+    _log("task.claimed", task=task["id"], by=who["agent_id"], actor=who.get("actor"))
     return JSONResponse(task)
 
 
@@ -430,6 +466,7 @@ async def events(request: Request):
         gate=data.get("gate"),
         secret_found=s1 or s2,
     )
+    task = await _with_spawn(task)
     _log("task.event", task=task["id"], by=who["agent_id"], state=task["status"]["state"])
     return JSONResponse(task)
 
@@ -448,6 +485,7 @@ async def approval(request: Request):
     _require(who, "approvals:decide")
     data = await _json(request)
     task = store.decide(request.path_params["task_id"], who["agent_id"], data.get("decision", ""), data.get("reason"))
+    task = await _with_spawn(task)
     _log("task.approval", task=task["id"], by=who["agent_id"], decision=data.get("decision"))
     return JSONResponse(task)
 
@@ -508,6 +546,8 @@ async def lifespan(app):
         log.warning(
             json.dumps({"event": "warning", "msg": "HUB_ADMIN_KEY unset or weak (<32 chars); admin routes disabled"})
         )
+    if spawner.enabled() or spawner.routes():
+        _log("spawner", **spawner.config_summary())
     _log("startup", version=VERSION, db=os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3"))
     yield
 

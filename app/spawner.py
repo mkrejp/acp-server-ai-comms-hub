@@ -1,0 +1,150 @@
+"""Start a Claude run for a role by firing its Claude Code scheduled task (API trigger).
+
+Configuration (all optional; nothing happens unless a role has a route and a token):
+
+    HUB_SPAWN_ENABLED=true
+    HUB_SPAWN_ROUTES=claude-ragw=https://api.anthropic.com/v1/claude_code/routines/trig_.../fire
+    HUB_SPAWN_TOKEN_CLAUDE_RAGW=<bearer token from the scheduled task's API trigger>
+    HUB_SPAWN_AGENTS=claude-ragw=grokkapitan,grokragloader,grokcontent
+    HUB_SPAWN_MAX_PER_HOUR=6        HUB_SPAWN_MAX_PER_DAY=30
+    HUB_SPAWN_ACTIVE_WINDOW_SECONDS=600
+
+Entries in ROUTES / AGENTS are separated by ';' or newlines. The fire text carries
+only ids ("role=... task=... context=..."): the run's saved prompt decides what to
+do, and Claude receives fire text as untrusted data anyway.
+
+No background work: a spawn happens only while handling the request that made
+the task ready, so the hub still sleeps when idle.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import urllib.error
+import urllib.request
+from typing import Any
+
+from . import store
+
+log = logging.getLogger("acp-hub")
+
+BETA_HEADER = "experimental-cc-routine-2026-04-01"
+FIRE_URL_RE = re.compile(r"^https://api\.anthropic\.com/v1/claude_code/routines/trig_[A-Za-z0-9]{8,64}/fire$")
+TIMEOUT_SECONDS = 20
+
+
+def _entries(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for entry in raw.replace("\n", ";").split(";"):
+        key, sep, val = entry.partition("=")
+        if sep and key.strip() and val.strip():
+            out[key.strip().lower()] = val.strip()
+    return out
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+def enabled() -> bool:
+    return os.environ.get("HUB_SPAWN_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+
+
+def token_env_name(role: str) -> str:
+    return "HUB_SPAWN_TOKEN_" + re.sub(r"[^A-Z0-9]", "_", role.upper())
+
+
+def routes() -> dict[str, str]:
+    """Role -> fire URL, keeping only well-formed Anthropic fire URLs."""
+    return {r: u for r, u in _entries(os.environ.get("HUB_SPAWN_ROUTES", "")).items() if FIRE_URL_RE.match(u)}
+
+
+def allowed_senders(role: str) -> set[str]:
+    raw = _entries(os.environ.get("HUB_SPAWN_AGENTS", "")).get(role, "")
+    return {a.strip().lower() for a in raw.replace(" ", ",").split(",") if a.strip()}
+
+
+def config_summary() -> dict:
+    """Safe to log: never includes tokens."""
+    r = routes()
+    return {
+        "enabled": enabled(),
+        "roles": {role: {"token": bool(os.environ.get(token_env_name(role))), "senders": sorted(allowed_senders(role))} for role in r},
+        "maxPerHour": _int_env("HUB_SPAWN_MAX_PER_HOUR", 6),
+        "maxPerDay": _int_env("HUB_SPAWN_MAX_PER_DAY", 30),
+    }
+
+
+def _post_fire(url: str, token: str, text: str) -> dict:
+    """POST the documented /fire request. Raises on HTTP or transport errors."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"text": text}).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": BETA_HEADER,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:  # noqa: S310 (URL is allow-listed)
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def maybe_spawn(task: dict) -> tuple[dict, str]:
+    """Start a run for the task's role if policy allows. Returns (task, outcome).
+
+    outcome: "spawned", "failed", or a skip reason ("disabled", "no_route", "not_ready",
+    "sender_not_allowed", "active", "budget", "no_token"). Never raises.
+    """
+    try:
+        if not enabled():
+            return task, "disabled"
+        hub = (task.get("metadata") or {}).get("hub") or {}
+        role, sender = hub.get("to"), hub.get("from")
+        url = routes().get(role or "")
+        if not url:
+            return task, "no_route"
+        if (task.get("status") or {}).get("state") != store.SUBMITTED:
+            return task, "not_ready"
+        if sender not in allowed_senders(role):
+            return task, "sender_not_allowed"
+        token = (os.environ.get(token_env_name(role)) or "").strip()
+        if len(token) < 20:
+            return task, "no_token"
+        seq, reason = store.reserve_spawn(
+            role,
+            task["id"],
+            sender,
+            active_window=_int_env("HUB_SPAWN_ACTIVE_WINDOW_SECONDS", 600),
+            max_per_hour=_int_env("HUB_SPAWN_MAX_PER_HOUR", 6),
+            max_per_day=_int_env("HUB_SPAWN_MAX_PER_DAY", 30),
+        )
+        if seq is None:
+            return task, reason
+        text = f"role={role} task={task['id']} context={task.get('contextId', '')}"
+        try:
+            body = _post_fire(url, token, text)
+            session_url = body.get("claude_code_session_url")
+            session_id = body.get("claude_code_session_id")
+            ok = isinstance(session_url, str) and session_url.startswith("https://claude.ai/")
+            detail = "fired" if ok else "unexpected response"
+        except urllib.error.HTTPError as e:
+            ok, session_url, session_id, detail = False, None, None, f"http {e.code}"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            ok, session_url, session_id, detail = False, None, None, type(e).__name__
+        updated = store.finish_spawn(
+            seq, task["id"], ok=ok, detail=detail, session_url=session_url if ok else None, session_id=session_id
+        )
+        log.info(json.dumps({"event": "spawn." + ("fired" if ok else "failed"), "role": role, "task": task["id"], "detail": detail}))
+        return updated, "spawned" if ok else "failed"
+    except Exception:  # pragma: no cover - a spawn problem must never break task delivery
+        log.exception("spawn error")
+        return task, "error"
