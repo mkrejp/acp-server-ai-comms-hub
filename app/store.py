@@ -224,6 +224,16 @@ def upsert_agent(
     return {"agent": get_agent(agent_id), "key": key}
 
 
+def ensure_agent(agent_id: str, kind: str = "agent") -> None:
+    """Register an agent named by the trusted MCP gateway on first use (no key issued)."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO agents(id, display_name, kind, created_at) VALUES (?,?,?,?)",
+            (agent_id, agent_id, kind, now()),
+        )
+        conn.execute("UPDATE agents SET last_seen_at=? WHERE id=?", (now(), agent_id))
+
+
 def revoke_keys(agent_id: str) -> int:
     with tx() as conn:
         cur = conn.execute(

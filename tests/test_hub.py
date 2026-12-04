@@ -208,3 +208,45 @@ def test_weak_admin_key_disabled(tmp_path, monkeypatch, bad):
     with TestClient(app) as c:
         r = c.post("/admin/agents", json={"id": "x"}, headers=H(bad or "none"))
         assert r.status_code == 401
+
+
+GATEWAY = "gateway-key-0123456789-abcdefghijklmnop"
+
+
+def test_gateway_act_as(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
+    monkeypatch.setenv("HUB_GATEWAY_KEY", GATEWAY)
+    monkeypatch.setenv("HUB_APPROVER_AGENTS", "marek")
+    from app.main import app
+
+    def G(who, kind=None):
+        h = {"Authorization": f"Bearer {GATEWAY}", "X-Act-As": who}
+        if kind:
+            h["X-Agent-Kind"] = kind
+        return h
+
+    with TestClient(app) as c:
+        # no X-Act-As, bad id, or impersonating admin -> 401
+        assert c.get("/mailbox", headers={"Authorization": f"Bearer {GATEWAY}"}).status_code == 401
+        assert c.get("/mailbox", headers=G("bad id!")).status_code == 401
+        assert c.get("/mailbox", headers=G("admin")).status_code == 401
+        # first call auto-registers
+        assert c.get("/mailbox", headers=G("fleetgrok", "grok")).status_code == 200
+        agents = {a["id"]: a for a in c.get("/agents", headers=G("fleetclaude", "claude")).json()["agents"]}
+        assert agents["fleetgrok"]["kind"] == "grok" and "fleetclaude" in agents
+        # task between gateway identities
+        r = c.post(
+            "/agents/fleetgrok/a2a",
+            json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+                  "params": {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}],
+                                         "metadata": {"intent": "deploy"}}}},
+            headers=G("fleetclaude"),
+        ).json()
+        tid = r["result"]["task"]["id"]
+        assert r["result"]["task"]["metadata"]["hub"]["from"] == "fleetclaude"
+        # only configured approvers may decide; admin routes stay closed
+        assert c.post(f"/tasks/{tid}/approval", json={"decision": "approve"}, headers=G("fleetgrok")).status_code == 403
+        assert c.post(f"/tasks/{tid}/approval", json={"decision": "approve"}, headers=G("marek")).status_code == 200
+        assert c.post("/admin/agents", json={"id": "x"}, headers=G("fleetclaude")).status_code == 403
+        # a wrong key is not the gateway key
+        assert c.get("/mailbox", headers={"Authorization": "Bearer nope", "X-Act-As": "fleetgrok"}).status_code == 401

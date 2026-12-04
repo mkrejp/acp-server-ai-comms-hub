@@ -57,10 +57,23 @@ def _base_url(request: Request) -> str:
 
 def _admin_key() -> str | None:
     """The admin key, or None if unset, too short, or an unrendered template like ${{...}}."""
-    k = (os.environ.get("HUB_ADMIN_KEY") or "").strip()
+    return _strong_env_key("HUB_ADMIN_KEY")
+
+
+def _strong_env_key(name: str) -> str | None:
+    k = (os.environ.get(name) or "").strip()
     if len(k) < 32 or "${{" in k or "}}" in k:
         return None
     return k
+
+
+def _approver_agents() -> set[str]:
+    raw = os.environ.get("HUB_APPROVER_AGENTS", "")
+    return {a.strip() for a in raw.replace(",", " ").split() if a.strip()}
+
+
+def _valid_agent_id(agent_id: str) -> bool:
+    return 0 < len(agent_id) <= 64 and all(c.isalnum() or c in "-_" for c in agent_id)
 
 
 def _caller(request: Request) -> dict:
@@ -71,6 +84,18 @@ def _caller(request: Request) -> dict:
     admin_key = _admin_key()
     if admin_key and hmac.compare_digest(key, admin_key):
         return {"agent_id": "admin", "scopes": set(store.ALL_SCOPES)}
+    gateway_key = _strong_env_key("HUB_GATEWAY_KEY")
+    if gateway_key and hmac.compare_digest(key, gateway_key):
+        # The MCP gateway authenticated the caller already; it names them here.
+        agent_id = (request.headers.get("x-act-as") or "").strip().lower()
+        if not _valid_agent_id(agent_id) or agent_id == "admin":
+            raise HubError("UNAUTHENTICATED", "Gateway call without a valid X-Act-As", 401)
+        kind = (request.headers.get("x-agent-kind") or "agent").strip().lower()[:16]
+        store.ensure_agent(agent_id, kind if _valid_agent_id(kind) else "agent")
+        scopes = set(store.DEFAULT_SCOPES)
+        if agent_id in _approver_agents():
+            scopes.add("approvals:decide")
+        return {"agent_id": agent_id, "scopes": scopes, "via": "gateway"}
     who = store.authenticate(key)
     if not who:
         raise HubError("UNAUTHENTICATED", "Invalid or revoked key", 401)
