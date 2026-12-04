@@ -318,3 +318,27 @@ def test_agent_display_names(tmp_path, monkeypatch):
         c.get("/mailbox", headers=G("grokkapitan"))
         agents = {a["id"]: a for a in c.get("/agents", headers=G("fleetclaude")).json()["agents"]}
         assert agents["grokkapitan"]["displayName"] == "KapitánVšíInteligence"
+
+
+def test_secret_assignment_must_be_on_one_line():
+    from app import gates
+    _, found = gates.redact_message({"parts": [{"text": "Please send one task with your own token:\n\na2a_send(to=x)"}]})
+    assert found is False
+    m, found = gates.redact_message({"parts": [{"text": "config token: abcdefgh12345678"}]})
+    assert found is True and "abcdefgh12345678" not in m["parts"][0]["text"]
+    _, found = gates.redact_message({"parts": [{"text": "password = 'hunter2hunter2'"}]})
+    assert found is True
+
+
+def test_log_lines_carry_message():
+    import io
+    import json as _j
+    from app.main import _log, log
+    buf = io.StringIO()
+    old = log.handlers[0].setStream(buf)
+    try:
+        _log("task.created", task="t1", frm="a", gate=None)
+    finally:
+        log.handlers[0].setStream(old)
+    d = _j.loads(buf.getvalue().strip().splitlines()[-1])
+    assert d["message"] == "task.created task=t1 frm=a" and d["event"] == "task.created"

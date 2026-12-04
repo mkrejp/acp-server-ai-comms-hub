@@ -46,7 +46,9 @@ RPC_CODES = {
 
 
 def _log(event: str, **kw) -> None:
-    log.info(json.dumps({"event": event, **kw}))
+    # Railway displays a JSON log line's "message" field; keep event for filtering.
+    details = " ".join(f"{k}={v}" for k, v in kw.items() if v is not None)
+    log.info(json.dumps({"message": f"{event} {details}".strip(), "event": event, **kw}, ensure_ascii=False))
 
 
 # --- helpers -----------------------------------------------------------------
