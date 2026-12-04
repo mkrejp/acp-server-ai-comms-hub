@@ -66,6 +66,27 @@ curl -s -X POST $HUB/tasks/$TASK/events -H "Authorization: Bearer $CLAUDE_KEY" \
   -d '{"state":"TASK_STATE_COMPLETED","artifact":{"name":"review","parts":[{"text":"LGTM"}]}}'
 ```
 
+## Claude roles and spawning
+
+Grok agents ask for Claude by sending a task to a **Claude role** such as `claude-ragw`. The hub either lets a Claude run that is already working that role pick it up, or starts a new run by firing the role's Claude Code scheduled task (API trigger, research preview, beta header `experimental-cc-routine-2026-04-01`).
+
+- **Delegation:** all Claude surfaces share the gateway identity `fleetclaude`. With `HUB_AGENT_DELEGATES=fleetclaude=claude-*`, a gateway call carrying `X-Act-For: claude-ragw` acts as that role (inbox, claim, updates). Role agents must exist (`HUB_KNOWN_AGENTS`). Roles never get approval rights.
+- **When a run starts:** a task for a routed role becomes `SUBMITTED` (new task, a reply to `INPUT_REQUIRED`, or an approval), its sender is listed for that role, no run of the role is active (live lease, a claim or a spawn in the last `HUB_SPAWN_ACTIVE_WINDOW_SECONDS`), and the hourly and daily caps have room. The check and the reservation are one transaction, so simultaneous tasks start one run.
+- **What is sent:** only `role=… task=… context=…` as the fire `text`; the run's saved prompt decides the work. The returned session link is stored as `metadata.claudeSession`; the outcome is reported as `metadata.hub.spawn` (`spawned`, `active`, `budget`, `sender_not_allowed`, `no_token`, `failed`).
+- **Failure never blocks delivery:** the task stays in the role inbox; a later task may spawn again.
+
+| Variable | Example | Notes |
+| --- | --- | --- |
+| `HUB_AGENT_DELEGATES` | `fleetclaude=claude-*` | `agent=pattern,…` separated by `;` |
+| `HUB_SPAWN_ENABLED` | `true` | Kill switch; anything else disables spawning |
+| `HUB_SPAWN_ROUTES` | `claude-ragw=https://api.anthropic.com/v1/claude_code/routines/trig_…/fire` | Only Anthropic fire URLs are accepted |
+| `HUB_SPAWN_TOKEN_<ROLE>` | `HUB_SPAWN_TOKEN_CLAUDE_RAGW` | The scheduled task's API trigger token. Secret: set in Railway only |
+| `HUB_SPAWN_AGENTS` | `claude-ragw=grokkapitan,grokragloader,grokcontent` | Who may cause a spawn per role |
+| `HUB_SPAWN_MAX_PER_HOUR` / `_PER_DAY` | `6` / `30` | Hub-wide caps (runs use the account owner's subscription) |
+| `HUB_SPAWN_ACTIVE_WINDOW_SECONDS` | `600` | How long a start or claim counts as "a run is active" |
+
+The saved prompt for each role lives in [`docs/claude-roles/`](docs/claude-roles/).
+
 ## Configuration
 
 | Variable | Default | Notes |
