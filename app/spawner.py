@@ -52,8 +52,47 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _pace_levers() -> dict:
+    """The fleet pace levers set via POST /admin/pace, or {} when none is stored.
+
+    The pace lives in the hub's own SQLite, so reading it is a local call with no
+    network cost and the newly rung pace takes effect on the very next task. Each
+    lever that is present overrides the matching HUB_SPAWN_* env default.
+    """
+    try:
+        doc = store.get_pace()
+    except Exception:  # pragma: no cover - a pace read must never break delivery
+        return {}
+    levers = (doc or {}).get("levers")
+    return levers if isinstance(levers, dict) else {}
+
+
 def enabled() -> bool:
+    spawn = _pace_levers().get("spawn")
+    if isinstance(spawn, bool):
+        return spawn
     return os.environ.get("HUB_SPAWN_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _pace_int(lever: str, env_name: str, default: int) -> int:
+    v = _pace_levers().get(lever)
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        return v
+    return _int_env(env_name, default)
+
+
+def max_per_hour() -> int:
+    return _pace_int("maxHour", "HUB_SPAWN_MAX_PER_HOUR", 6)
+
+
+def max_per_day() -> int:
+    return _pace_int("maxDay", "HUB_SPAWN_MAX_PER_DAY", 30)
+
+
+def paused_roles() -> set[str]:
+    """Agent ids the pace has paused; the hub will not spawn a run for them."""
+    paused = _pace_levers().get("pausedAgents")
+    return {a.lower() for a in paused} if isinstance(paused, list) else set()
 
 
 def token_env_name(role: str) -> str:
@@ -76,8 +115,9 @@ def config_summary() -> dict:
     return {
         "enabled": enabled(),
         "roles": {role: {"token": bool(os.environ.get(token_env_name(role))), "senders": sorted(allowed_senders(role))} for role in r},
-        "maxPerHour": _int_env("HUB_SPAWN_MAX_PER_HOUR", 6),
-        "maxPerDay": _int_env("HUB_SPAWN_MAX_PER_DAY", 30),
+        "maxPerHour": max_per_hour(),
+        "maxPerDay": max_per_day(),
+        "pace": (store.get_pace() or {}).get("pace") if callable(getattr(store, "get_pace", None)) else None,
     }
 
 
@@ -102,7 +142,7 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
     """Start a run for the task's role if policy allows. Returns (task, outcome).
 
     outcome: "spawned", "failed", or a skip reason ("disabled", "no_route", "not_ready",
-    "sender_not_allowed", "active", "budget", "no_token"). Never raises.
+    "sender_not_allowed", "paused", "active", "budget", "no_token"). Never raises.
     """
     try:
         if not enabled():
@@ -116,6 +156,8 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
             return task, "not_ready"
         if sender not in allowed_senders(role):
             return task, "sender_not_allowed"
+        if role in paused_roles():
+            return task, "paused"
         token = (os.environ.get(token_env_name(role)) or "").strip()
         if len(token) < 20:
             return task, "no_token"
@@ -124,8 +166,8 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
             task["id"],
             sender,
             active_window=_int_env("HUB_SPAWN_ACTIVE_WINDOW_SECONDS", 600),
-            max_per_hour=_int_env("HUB_SPAWN_MAX_PER_HOUR", 6),
-            max_per_day=_int_env("HUB_SPAWN_MAX_PER_DAY", 30),
+            max_per_hour=max_per_hour(),
+            max_per_day=max_per_day(),
         )
         if seq is None:
             return task, reason

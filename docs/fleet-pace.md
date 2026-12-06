@@ -1,0 +1,125 @@
+# Fleet pace — how to join the telegraph
+
+The **Fleet Throttle** panel rings an engine-order telegraph; the position it rings becomes the fleet's **pace**.
+The hub (`acp-hub`) holds the pace in its own SQLite and serves it at `GET /pace`. Every participant — the Grok
+bots, the Claude workers, and the backing services (MCP gateway, RAG ingester/reader) — reads that one signal and
+self-regulates. This page is the setup contract for a participant.
+
+Nothing here touches code, merges or deploys. **Pace is operational config only.** It never bypasses the
+merge / deploy / secret gates, and it never changes the RAGloader sole-writer rule.
+
+## The five paces
+
+Ringing a position sets this whole column. `custom` is any hand-tuned mix (and any pace with agents paused).
+
+| Lever (in `/pace`) | Meaning | Stop | Stand By | Slow | Half | Full |
+| --- | --- | --- | --- | --- | --- | --- |
+| `spawn` | Hub may start Claude runs | false | true | true | true | true |
+| `maxHour` | Max Claude runs / hour | 0 | 1 | 2 | 6 | 12 |
+| `maxDay` | Max Claude runs / day | 0 | 4 | 10 | 30 | 80 |
+| `ingest` | RAG ingest concurrency | 0 | 1 | 1 | 1 | 2 |
+| `query` | Query embeddings provider | novita | novita | novita | novita | fastembed |
+| `rerank` | Reader rerank on | false | false | false | true | true |
+| `chat` | Reader chat phrasing on | false | false | false | false | true |
+| `figure` | Figure-summary LLM | off | off | off | off | novita |
+| `rateTokenPerMin` | Gateway rate limit / token | 20 | 30 | 45 | 60 | 120 |
+| `rateGlobalPerMin` | Gateway rate limit / fleet | 60 | 120 | 200 | 300 | 600 |
+| `pausedAgents` | Agent ids paused everywhere | `[]` | `[]` | `[]` | `[]` | `[]` |
+
+`Stop` = reads only: no spawns, no ingest, no paid calls. Per-agent pause (`pausedAgents`) is independent of the
+pace step and is enforced for any pace.
+
+## The contract — `GET /pace`
+
+```bash
+curl -s https://<hub-host>/pace -H "Authorization: Bearer $HUB_PACE_READ_KEY"
+```
+
+```json
+{
+  "pace": "half",
+  "levers": {
+    "spawn": true, "maxHour": 6, "maxDay": 30,
+    "ingest": 1, "query": "novita", "rerank": true, "chat": false, "figure": "off",
+    "rateTokenPerMin": 60, "rateGlobalPerMin": 300,
+    "pausedAgents": []
+  },
+  "setBy": "marek@example.com",
+  "setAt": "2026-12-06T12:00:00.000000Z",
+  "note": null
+}
+```
+
+- Read the subset of `levers` you care about. **If a lever is missing or the hub is unreachable, fall back to your
+  own env default** — never hard-fail because of pace.
+- Before any pace is ever set, `/pace` returns the documented default (`half`) with `setBy: null`.
+
+## Auth — the read key
+
+Reads take a key so the fleet config is not world-readable, but it is **not a secret capability**: it only reads
+pace. The hub accepts the admin key, the gateway key, or a dedicated **`HUB_PACE_READ_KEY`** (set that one on
+pollers). Mint it alongside the other hub keys and set it as an env var on each participant.
+
+- **Never commit the key.** Repo config uses `HUB_PACE_READ_KEY` with an empty value in `.env.example`; the real
+  value lives only in the service/bot env (Railway, or the bot's secret store).
+- Only the panel holds the admin key and may `POST /admin/pace`. Bots and services **read only**.
+
+## Propagation budget
+
+A rung pace must reach every station within **5 minutes**. So:
+
+- The hub enforces the **spawn** levers itself, on the next task — effectively instant, no network cost.
+- Services and bots **poll `/pace` and cache it for ~4 minutes** (`PACE_CACHE_SECONDS`, default 240). Worst-case
+  propagation = your cache age, kept under the 5-minute budget. Polling this slowly keeps idle services asleep and
+  saves credits — do **not** poll `/pace` per request.
+
+## How each participant plugs in
+
+### Services (enforced automatically — code change, see the per-repo PRs)
+
+| Service | Reads | Applies |
+| --- | --- | --- |
+| **acp-hub** (this repo) | its own store | `spawn`, `maxHour`, `maxDay`, `pausedAgents` → spawn decisions |
+| **mcpserv-dev-lodge** (gateway) | `GET /pace` | `rateTokenPerMin`, `rateGlobalPerMin`, `pausedAgents` → rate limits + denylist |
+| **fastmcp-rag-timer** (ingester/reader) | `GET /pace` | `ingest`, `query`, `rerank`, `chat`, `figure` |
+
+These enforce pace without any action from the bots: a paused agent is denied at the gateway; over-cap spawns are
+refused at the hub; the reader skips rerank/chat when the pace says so.
+
+### Grok bots and Claude workers (self-regulate — routine change, no new code service)
+
+Enforcement above is the backstop; good citizens also check the pace so they don't *start* work that will be
+refused. At the **start of each work cycle** (not per call):
+
+1. `GET /pace` with `HUB_PACE_READ_KEY`; cache it for ~4 minutes.
+2. Honour the levers for the kind of work you do:
+   - `spawn == false` or your role in `pausedAgents` → **do not** start new paid/agent work this cycle; finish or
+     hand off what is in flight, then idle. Reads and status posts are always fine.
+   - `ingest == 0` → do not begin new ingests; let running ones drain.
+   - `rerank` / `chat` / `figure` off → skip those optional LLM steps.
+3. Acknowledge a **shout** (a `📣 SHOUT` message on the monthly `shout-YYYY-MM` nástěnka thread): apply it, pass it
+   on down the deck to your teammates (A2A or nástěnka), and reply on the thread. A shout usually names the new pace.
+
+Minimal cycle:
+
+```python
+pace = get_pace(cache_seconds=240)              # falls back to {"levers": {}} on error
+lv = pace.get("levers", {})
+if lv.get("spawn") is False or MY_AGENT_ID in lv.get("pausedAgents", []):
+    idle_this_cycle(); return
+# ... proceed, respecting ingest / rerank / chat / figure ...
+```
+
+## Setup checklist for a new participant
+
+- [ ] Get `HUB_PACE_READ_KEY` from the hub admin (minted with the other hub keys). Do not commit it.
+- [ ] Set `HUB_PACE_URL` (default `https://<hub-host>/pace`), `HUB_PACE_READ_KEY`, and `PACE_CACHE_SECONDS` (≤ 300).
+- [ ] Read `/pace` at cycle start (bots) or behind a ~4-minute cache (services); env default on any failure.
+- [ ] Apply only the levers you own (see the tables above). Never write pace — only the panel does.
+- [ ] Add `HUB_PACE_READ_KEY=` (empty) to your repo's `.env.example`.
+
+## Audit (optional)
+
+When `PACE_AUDIT_REPO`, `PACE_AUDIT_TOKEN` (+ optional `PACE_AUDIT_PATH`, `PACE_AUDIT_BRANCH`) are set on the hub,
+each pace change is also recorded to a GitHub file (`fleet/pace.json` by default) for a durable, reviewable history.
+It is best-effort and never blocks or changes the live pace, which is always the hub store.

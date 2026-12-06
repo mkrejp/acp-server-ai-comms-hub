@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from starlette.concurrency import run_in_threadpool
 
-from . import gates, spawner, store
+from . import gates, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -525,6 +525,47 @@ async def admin_revoke(request: Request):
     return JSONResponse({"revoked": n})
 
 
+# --- fleet pace -------------------------------------------------------------------
+
+def _pace_reader_ok(request: Request) -> bool:
+    """A GET /pace caller: the admin key, the gateway key, or HUB_PACE_READ_KEY.
+
+    Pace is operational config, not a secret, but reads still take a key so the
+    current fleet config is not world-readable. Pollers set HUB_PACE_READ_KEY.
+    """
+    auth = request.headers.get("authorization", "")
+    key = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
+    if not key:
+        return False
+    for env_name in ("HUB_ADMIN_KEY", "HUB_GATEWAY_KEY", "HUB_PACE_READ_KEY"):
+        candidate = _strong_env_key(env_name)
+        if candidate and hmac.compare_digest(key, candidate):
+            return True
+    return False
+
+
+@endpoint
+async def pace_get(request: Request):
+    if not _pace_reader_ok(request):
+        raise HubError("UNAUTHENTICATED", "Missing or invalid key", 401)
+    return JSONResponse(pace.current(store.get_pace()))
+
+
+@endpoint
+async def admin_set_pace(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    data = await _json(request)
+    try:
+        doc = pace.validate(data, by=who["agent_id"])
+    except pace.PaceError as e:
+        raise HubError("INVALID_PARAMS", str(e))
+    saved = store.set_pace(doc, who["agent_id"])
+    _log("pace.set", pace=saved["pace"], by=who["agent_id"])
+    await run_in_threadpool(pace.audit, saved)  # best-effort GitHub audit, never raises
+    return JSONResponse(saved)
+
+
 async def healthz(request: Request):
     return JSONResponse({"ok": True, "version": VERSION})
 
@@ -570,6 +611,8 @@ routes = [
     Route("/tasks/{task_id}/approval", approval, methods=["POST"]),
     Route("/admin/agents", admin_upsert_agent, methods=["POST"]),
     Route("/admin/agents/{agent_id}/revoke", admin_revoke, methods=["POST"]),
+    Route("/pace", pace_get),
+    Route("/admin/pace", admin_set_pace, methods=["POST"]),
 ]
 
 app = Starlette(routes=routes, lifespan=lifespan)
