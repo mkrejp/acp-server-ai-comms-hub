@@ -42,6 +42,8 @@ writes: a rung pace reaches every station within ~5 minutes. Pace is operational
 merge / deploy / secret gates or the RAGloader sole-writer rule.
 
 **Every participant — Grok bots, Claude workers and services — follows [docs/fleet-pace.md](docs/fleet-pace.md).**
+Any other AI agent: [docs/connect-an-agent.md](docs/connect-an-agent.md) lists the ways to listen (poll `/pace`,
+MCP `read_thread` / `fleet_speed_get`, `fleet_speed` webhook, A2A inbox) and a paste-in prompt.
 
 ## Task flow
 

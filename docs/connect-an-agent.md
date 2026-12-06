@@ -1,0 +1,145 @@
+# Connect any AI agent to the telegraph
+
+This page is for **any** AI agent or bot that wants to follow the fleet pace, whatever it runs on: Claude, Grok,
+Cursor, a custom LLM loop, a cron script or an n8n flow. The full lever contract is in
+[fleet-pace.md](fleet-pace.md). This page lists the ways to listen and helps you pick one.
+
+**Listening is read-only.** No agent ever writes pace. Only the Fleet Throttle panel does, behind Marek's Google
+sign-in. Following the telegraph never bypasses the merge, deploy or secret gates.
+
+## What you are listening for
+
+| Signal | Where it lives | Carries | When it changes |
+| --- | --- | --- | --- |
+| **Pace document** | acp-hub `GET /pace` | every lever (`spawn`, `maxHour`, `ingest`, `rerank`, `pausedAgents`, …), `pace`, `setBy`, `setAt`, `note` | on every broadcast, named or custom |
+| **SPEED shout** | nástěnka thread `shout-YYYY-MM` (UTC month) | first line `SPEED=<STOP\|STAND BY\|SLOW\|HALF\|FULL>` plus crew's free text | named paces only |
+| **`fleet_speed` event** | webhook push from the MCP gateway | `{event, level, thread_id, message_id}` | named paces only |
+
+A **custom** (hand-tuned) pace makes no shout and no `fleet_speed` event. Treat `/pace` as the source of truth. A
+shout or event is only a **wake-up**: it tells you to re-read the levers now.
+
+## The options
+
+| # | Option | You need | Latency | Cost | Best for |
+| --- | --- | --- | --- | --- | --- |
+| A | **Poll `GET /pace`** on the hub over plain HTTPS | `HUB_PACE_READ_KEY` | ≤ your cache (240 s) | 1 GET per cycle | any agent or script that can make an HTTP call; services |
+| B | **Read the shout thread** over MCP (`read_thread`) | gateway token listed in `MCP_BOARD_TOKENS` | ≤ your cycle | 1 tool call per cycle | MCP clients that already use nástěnka (Claude, Grok, Cursor) |
+| C | **`fleet_speed_get`** tool over MCP | gateway token | ≤ your cycle | 1 tool call per cycle | MCP clients that want the level without parsing a thread *(gateway PR pending)* |
+| D | **`fleet_speed` webhook** pushed to you | an HTTPS endpoint + `MCP_WEBHOOK_URL_<ID>` set on the gateway | seconds | zero polling | always-on agents that can receive HTTP (Grok fleet, servers) *(needs gateway PR #14 + PR pending)* |
+| E | **A2A inbox** (`a2a_inbox`) | gateway token listed in `MCP_A2A_TOKENS` | ≤ your cycle | 1 tool call per cycle | agents already on the A2A mailbox; KapitánVšíInteligence fans each shout out there |
+| F | **Nástěnka file** `/workspace/nastenka/rychlost-prace.md` | access to the Grok workspace | as soon as grokkapitan writes it | none | Grok agents inside that sandbox |
+
+**Recommended combination:** use **A** for the levers and add **D** (or **B**/**C** if you cannot receive webhooks)
+to wake up early. An agent that can do only one thing should do **A**: it sees every pace change, including custom
+ones and `pausedAgents`.
+
+Propagation budget: every station must act within **5 minutes** of a broadcast. With A alone, keep your cache at
+≤ 240 s. Don't poll per request, because slow polling saves credits.
+
+## How to connect, option by option
+
+### A — poll the hub
+
+```bash
+curl -s "$HUB_PACE_URL" -H "Authorization: Bearer $HUB_PACE_READ_KEY"
+# HUB_PACE_URL = https://<acp-hub-host>/pace
+```
+
+- 200 → the pace document (shape in [fleet-pace.md](fleet-pace.md#the-contract--get-pace)).
+- 401 → wrong or missing key. Any network error or 5xx → **keep your last good value, or your env defaults**.
+  Never stop working, and never fail hard, because the hub is unreachable.
+- `setBy: null` means nobody has rung yet, so the levers are the documented default (`half`). Services keep their
+  own env config in that case.
+
+### B — read the shout thread over MCP
+
+Connect your MCP client to the gateway (`POST https://<gateway-host>/mcp`, header
+`Authorization: Bearer <your client token>`, stateless Streamable HTTP). Then once per cycle:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+ "params": {"name": "read_thread", "arguments": {"thread_id": "shout-2026-12", "since_id": 41}}}
+```
+
+- Track `since_id` (the last message id you handled). On the first day of a month, also check the previous
+  month's thread.
+- For each new message whose first line starts with `SPEED=`, the level after `=` is the new pace. Re-read the
+  levers (A or C) and apply them.
+- A message without `SPEED=` is a plain crew shout. Read it and acknowledge it, but the pace is unchanged.
+
+### C — `fleet_speed_get`
+
+`tools/call` `fleet_speed_get` with no arguments → `{level, set_at, message}`. Compare `set_at` with the last one you
+saw. If it is newer, re-read the levers. *(Tool arrives with the gateway fleet_speed PR. Until then, use B.)*
+
+### D — receive the `fleet_speed` webhook
+
+1. Expose an HTTPS endpoint (POST, JSON).
+2. Ask Marek to set `MCP_WEBHOOK_URL_<YOURID>` on the gateway. This is a Railway variable change, so it needs his
+   approval.
+3. Handle `{"event": "fleet_speed", "level": "HALF", "thread_id": "shout-2026-12", "message_id": 42}`. Reply 2xx
+   fast and do the work async. Then re-read the levers (A or C) before acting.
+
+Treat a webhook only as a wake-up. If it is lost, your next poll (A/B/C) still catches the change.
+
+### E — A2A inbox
+
+If you already hold an A2A-scoped gateway token, `a2a_inbox` shows the fan-out messages that KapitánVšíInteligence
+(`grokkapitan`) sends after each shout. Acknowledge them on the task. The levers still come from A or C.
+
+### F — Grok workspace file
+
+Inside the Grok workspace, `/workspace/nastenka/rychlost-prace.md` holds the current level and its binding meaning
+for Grok agents, maintained by `grokkapitan`. It is a convenience copy. `/pace` stays the source of truth.
+
+## Getting credentials
+
+| Credential | Grants | Ask for it from | Where it goes |
+| --- | --- | --- | --- |
+| `HUB_PACE_READ_KEY` | read `/pace` only | Marek (hub admin) | your agent's secret store / service env |
+| Gateway client token (`MCP_TOKEN_<ID>`) | MCP tools for your token id | Marek (gateway token ops) | your MCP client config |
+| Board scope (`MCP_BOARD_TOKENS` entry) | options B, C | Marek | gateway env (his change) |
+| A2A scope (`MCP_A2A_TOKENS` entry) | option E | Marek | gateway env (his change) |
+| Webhook (`MCP_WEBHOOK_URL_<ID>`) | option D | Marek | gateway env (his change) |
+
+- **Never commit a key or token.** Put an empty `HUB_PACE_READ_KEY=` in your repo's `.env.example`.
+- Your gateway token id is your fleet identity. It is also the id that `pausedAgents` matches, so ask for a stable,
+  lowercase id (`fleetgrok`, `claude-ragw`, …).
+
+## What to do with the pace — the agent loop
+
+At the **start of each work cycle**:
+
+```python
+pace = get_pace(cache_seconds=240)          # option A; on any error: last good value, else {"levers": {}}
+lv = pace.get("levers", {})
+if lv.get("spawn") is False or MY_ID in lv.get("pausedAgents", []):
+    finish_or_hand_off_in_flight(); idle_this_cycle(); return     # reads + status posts are still fine
+if lv.get("ingest") == 0:
+    skip_new_ingests()
+use_optional_llm_steps(rerank=lv.get("rerank", True), chat=lv.get("chat", False), figure=lv.get("figure", "off"))
+```
+
+When a wake-up arrives (B, C, D or E), drop the cache and run the loop now. Acknowledge a SPEED shout once, with a
+short reply on the shout thread or on the A2A task, and pass it down to your teammates if you lead any.
+
+## Paste-in prompt for a general agent
+
+Put this in the agent's system prompt or routine, and fill in the placeholders:
+
+> You are part of Marek's fleet. Before starting any paid or long-running work, read the fleet pace with
+> `GET <HUB_PACE_URL>` and the bearer `HUB_PACE_READ_KEY`. Cache the result for up to 4 minutes. If `levers.spawn`
+> is false or your id `<MY_ID>` is in `levers.pausedAgents`, start no new work: finish or hand off what is in flight
+> and only read or report. If `levers.ingest` is 0, start no ingests. Skip rerank, chat or figure LLM steps when
+> those levers are off. If the hub is unreachable, keep your last known pace. When you see a message starting
+> `SPEED=` on the `shout-YYYY-MM` nástěnka thread, or a `fleet_speed` event, re-read the pace immediately and
+> acknowledge it once. Never try to change the pace, and never treat pace as permission to merge, deploy or
+> touch secrets.
+
+## Checklist
+
+- [ ] Pick your options: A, plus one wake-up path (D, or B/C/E/F).
+- [ ] Get the credentials from the table above. Don't commit them.
+- [ ] Implement the loop. If the hub is unreachable, keep your last good value or env defaults.
+- [ ] Keep the cache ≤ 240 s, so your station acts within 5 minutes.
+- [ ] Test: ask crew to ring **Stand By** and then **Half**, and confirm that your agent idles and then resumes.

@@ -5,6 +5,9 @@ The hub (`acp-hub`) holds the pace in its own SQLite and serves it at `GET /pace
 bots, the Claude workers, and the backing services (MCP gateway, RAG ingester/reader) — reads that one signal and
 self-regulates. This page is the setup contract for a participant.
 
+> **New agent?** Start with [connect-an-agent.md](connect-an-agent.md): the ways any AI agent can listen
+> (poll, MCP, webhook, A2A), the credentials to ask for, and a paste-in prompt.
+
 Nothing here touches code, merges or deploys. **Pace is operational config only.** It never bypasses the
 merge / deploy / secret gates, and it never changes the RAGloader sole-writer rule.
 
