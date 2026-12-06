@@ -29,6 +29,10 @@ Ringing a position sets this whole column. `custom` is any hand-tuned mix (and a
 | `rateGlobalPerMin` | Gateway rate limit / fleet | 60 | 120 | 200 | 300 | 600 |
 | `pausedAgents` | Agent ids paused everywhere | `[]` | `[]` | `[]` | `[]` | `[]` |
 
+**Env is the ceiling for the hub's spawn levers.** `spawn` needs `HUB_SPAWN_ENABLED` on, and `maxHour` / `maxDay` are
+`min(pace, HUB_SPAWN_MAX_PER_HOUR / _PER_DAY)` (defaults 6 / 30). Ringing Half or Full can switch spawning *off* or
+tighten the caps, but never switch it on or lift a cap the operator set. To give Full real headroom, raise the env caps.
+
 `Stop` = reads only: no spawns, no ingest, no paid calls. Per-agent pause (`pausedAgents`) is independent of the
 pace step and is enforced for any pace.
 
@@ -56,6 +60,8 @@ curl -s https://<hub-host>/pace -H "Authorization: Bearer $HUB_PACE_READ_KEY"
 - Read the subset of `levers` you care about. **If a lever is missing or the hub is unreachable, fall back to your
   own env default** — never hard-fail because of pace.
 - Before any pace is ever set, `/pace` returns the documented default (`half`) with `setBy: null`.
+- A ring never silently erases what it did not mention: `pausedAgents` carries over unless the request sets it, and a
+  levers-only request patches the previous levers instead of resetting them to Half.
 
 ## Auth — the read key
 

@@ -103,21 +103,37 @@ def name_for(levers: dict[str, Any]) -> str:
     return "custom"
 
 
-def validate(body: Any, *, by: str) -> dict[str, Any]:
-    """Build a stored pace document from a POST body. Accepts {pace} or {levers} or both."""
+def base_given(levers_in: Any) -> set[str]:
+    """Lever names the caller explicitly sent."""
+    return set(levers_in) if isinstance(levers_in, dict) else set()
+
+
+def validate(body: Any, *, by: str, previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build a stored pace document from a POST body. Accepts {pace} or {levers} or both.
+
+    ``previous`` is the currently stored pace doc. Ringing never silently wipes what the
+    caller did not mention: ``pausedAgents`` is carried over unless the body sets it, and a
+    levers-only body is a PATCH on the previous levers (not a reset to the Half defaults).
+    """
     if not isinstance(body, dict):
         raise PaceError("body must be a JSON object")
     pace = body.get("pace")
     levers_in = body.get("levers")
+    prev_levers = (previous or {}).get("levers")
+    prev_levers = prev_levers if isinstance(prev_levers, dict) else None
     if pace is not None:
-        if pace not in PRESETS:
+        if not isinstance(pace, str) or pace not in PRESETS:
             raise PaceError("pace must be one of " + ", ".join(PRESETS) + " (or omit it and send levers)")
         base = dict(PRESETS[pace])
         # a pace plus explicit levers = that preset overridden by the given levers
         if isinstance(levers_in, dict):
             base.update({k: v for k, v in levers_in.items() if k in _LEVER_KEYS})
+        if prev_levers is not None and "pausedAgents" not in base_given(levers_in):
+            base["pausedAgents"] = prev_levers.get("pausedAgents", [])
         levers = normalize_levers(base)
     else:
+        if prev_levers is not None and isinstance(levers_in, dict):
+            levers_in = {**prev_levers, **levers_in}
         levers = normalize_levers(levers_in)
     note = body.get("note")
     if note is not None and (not isinstance(note, str) or len(note) > 280):
@@ -167,7 +183,7 @@ def audit(doc: dict[str, Any]) -> None:
         sha = None
         get = urllib.request.Request(f"{api}?ref={branch}", headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(get, timeout=10) as r:  # noqa: S310 (api.github.com only)
+            with urllib.request.urlopen(get, timeout=4) as r:  # noqa: S310 (api.github.com only)
                 sha = json.loads(r.read() or "{}").get("sha")
         except urllib.error.HTTPError as e:
             if e.code != 404:
@@ -180,7 +196,7 @@ def audit(doc: dict[str, Any]) -> None:
         if sha:
             payload["sha"] = sha
         put = urllib.request.Request(api, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
-        with urllib.request.urlopen(put, timeout=10) as r:  # noqa: S310
+        with urllib.request.urlopen(put, timeout=4) as r:  # noqa: S310
             r.read()
         log.info(json.dumps({"event": "pace.audited", "repo": repo, "path": path, "pace": doc["pace"]}))
     except Exception:  # pragma: no cover - audit is best-effort only

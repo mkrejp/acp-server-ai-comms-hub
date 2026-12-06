@@ -57,7 +57,9 @@ def _pace_levers() -> dict:
 
     The pace lives in the hub's own SQLite, so reading it is a local call with no
     network cost and the newly rung pace takes effect on the very next task. Each
-    lever that is present overrides the matching HUB_SPAWN_* env default.
+    lever that is present may only TIGHTEN the matching HUB_SPAWN_* env value: env is
+    the ceiling (spawn needs HUB_SPAWN_ENABLED, caps are min(env, pace)), so ringing
+    HALF/FULL can never switch spawning on or lift a cap the operator set.
     """
     try:
         doc = store.get_pace()
@@ -68,17 +70,16 @@ def _pace_levers() -> dict:
 
 
 def enabled() -> bool:
-    spawn = _pace_levers().get("spawn")
-    if isinstance(spawn, bool):
-        return spawn
-    return os.environ.get("HUB_SPAWN_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+    env_on = os.environ.get("HUB_SPAWN_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+    return env_on and _pace_levers().get("spawn") is not False
 
 
 def _pace_int(lever: str, env_name: str, default: int) -> int:
+    ceiling = _int_env(env_name, default)
     v = _pace_levers().get(lever)
     if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
-        return v
-    return _int_env(env_name, default)
+        return min(v, ceiling)
+    return ceiling
 
 
 def max_per_hour() -> int:

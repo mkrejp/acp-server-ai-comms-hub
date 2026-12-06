@@ -87,12 +87,26 @@ def test_spawner_prefers_pace_then_env(env):
     assert spawner.enabled() is True              # from env
     assert spawner.max_per_hour() == 6            # from env
     store.set_pace(pace.validate({"pace": "stop"}, by="marek"), "marek")
-    assert spawner.enabled() is False             # pace overrides env
+    assert spawner.enabled() is False             # pace may tighten
     assert spawner.max_per_hour() == 0
     assert spawner.max_per_day() == 0
-    store.set_pace(pace.validate({"levers": {"maxHour": 9}}, by="marek"), "marek")
-    assert spawner.max_per_hour() == 9
-    assert spawner.enabled() is True              # lever absent -> env default
+    store.set_pace(pace.validate({"levers": {"maxHour": 3}}, by="marek"), "marek")
+    assert spawner.max_per_hour() == 3            # tighter than env 6
+    assert spawner.enabled() is True              # this doc has no spawn:false (validated without `previous`)
+
+
+def test_pace_never_loosens_env(env, monkeypatch):
+    """QA H-1: ringing HALF/FULL must not enable spawning or lift a cap the operator set."""
+    from app import pace, spawner, store
+    store.init()
+    monkeypatch.setenv("HUB_SPAWN_MAX_PER_HOUR", "2")
+    monkeypatch.setenv("HUB_SPAWN_MAX_PER_DAY", "5")
+    store.set_pace(pace.validate({"pace": "full"}, by="marek"), "marek")   # full = 12/h, 80/day, spawn on
+    assert spawner.max_per_hour() == 2 and spawner.max_per_day() == 5       # env is the ceiling
+    monkeypatch.delenv("HUB_SPAWN_ENABLED")
+    assert spawner.enabled() is False                                       # pace cannot switch spawn ON
+    monkeypatch.setenv("HUB_SPAWN_ENABLED", "true")
+    assert spawner.enabled() is True
 
 
 def test_spawner_paused_roles(env):
@@ -131,3 +145,24 @@ def test_set_pace_rejects_bad_body(c):
 
 def test_gateway_key_may_read_but_not_set(c):
     assert c.get("/pace", headers={"Authorization": f"Bearer {GATEWAY}"}).status_code == 200
+
+
+# --- QA follow-ups -----------------------------------------------------------
+
+def test_ring_keeps_paused_agents_and_levers_patch(env):
+    """QA P-3: a ring must not wipe pausedAgents; a levers-only body patches the previous levers."""
+    from app import pace
+    first = pace.validate({"levers": {"pausedAgents": ["grokhf"], "rateTokenPerMin": 25}}, by="m")
+    named = pace.validate({"pace": "full"}, by="m", previous=first)
+    assert named["levers"]["pausedAgents"] == ["grokhf"] and named["levers"]["rateTokenPerMin"] == 120
+    explicit = pace.validate({"pace": "full", "levers": {"pausedAgents": []}}, by="m", previous=first)
+    assert explicit["levers"]["pausedAgents"] == []                          # caller can still clear it
+    patched = pace.validate({"levers": {"maxHour": 3}}, by="m", previous=first)
+    assert patched["levers"]["rateTokenPerMin"] == 25 and patched["levers"]["pausedAgents"] == ["grokhf"]
+    assert pace.validate({"pace": "slow"}, by="m")["levers"]["pausedAgents"] == []   # nothing stored yet
+
+
+def test_unhashable_pace_is_a_400_not_a_500(c):
+    for bad in (["stop"], {"x": 1}, 5):
+        r = c.post("/admin/pace", json={"pace": bad}, headers={"Authorization": f"Bearer {ADMIN}"})
+        assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_PARAMS"

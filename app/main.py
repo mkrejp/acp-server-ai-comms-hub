@@ -557,7 +557,7 @@ async def admin_set_pace(request: Request):
     _require(who, "admin")
     data = await _json(request)
     try:
-        doc = pace.validate(data, by=who["agent_id"])
+        doc = pace.validate(data, by=who["agent_id"], previous=store.get_pace())
     except pace.PaceError as e:
         raise HubError("INVALID_PARAMS", str(e))
     saved = store.set_pace(doc, who["agent_id"])
