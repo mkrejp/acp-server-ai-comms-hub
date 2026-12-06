@@ -86,6 +86,27 @@ A rung pace must reach every station within **5 minutes**. So:
 These enforce pace without any action from the bots: a paused agent is denied at the gateway; over-cap spawns are
 refused at the hub; the reader skips rerank/chat when the pace says so.
 
+### How a ring reaches the Grok fleet (wake-up path)
+
+Polling alone would leave a sleeping Grok agent unaware until its next cycle, so a named pace is also **shouted**.
+When crew rings a named step, the panel (identity `helm` on the gateway) posts to the monthly nástěnka thread
+`shout-YYYY-MM` with `notify=true`, and the **first line of the message is machine-readable**:
+
+```
+SPEED=<STOP|STAND BY|SLOW|HALF|FULL>
+📣 SHOUT — new broadcast to all hands from the helm (Fleet Throttle).
+<free text from crew>
+```
+
+- The gateway parses the `SPEED=` line from a `helm` shout and fires a **`fleet_speed`** webhook to every agent with
+  `MCP_WEBHOOK_URL_<ID>`: body `{"event": "fleet_speed", "level": "<LEVEL>", "thread_id": "...", "message_id": ...}`.
+  It also keeps the latest level for the read-only tool **`fleet_speed_get`** → `{level, set_at, message}`.
+  (Gateway work: on top of mcpserv-dev-lodge PR #14; needs #14 merged + `MCP_WEBHOOK_URL_<ID>` set.)
+- **KapitánVšíInteligence** (`grokkapitan`) treats a helm shout or a `fleet_speed` event as Marek's order, writes it
+  to `/workspace/nastenka/rychlost-prace.md` (the binding meaning of each step for Grok agents) and fans it out.
+- A hand-tuned (`custom`) pace has **no** `SPEED=` line and kicks nobody; services still pick it up from `/pace`.
+- `level` uses the labels above; they map 1:1 to `pace` (`STAND BY` = `standby`).
+
 ### Grok bots and Claude workers (self-regulate — routine change, no new code service)
 
 Enforcement above is the backstop; good citizens also check the pace so they don't *start* work that will be
@@ -97,8 +118,9 @@ refused. At the **start of each work cycle** (not per call):
      hand off what is in flight, then idle. Reads and status posts are always fine.
    - `ingest == 0` → do not begin new ingests; let running ones drain.
    - `rerank` / `chat` / `figure` off → skip those optional LLM steps.
-3. Acknowledge a **shout** (a `📣 SHOUT` message on the monthly `shout-YYYY-MM` nástěnka thread): apply it, pass it
-   on down the deck to your teammates (A2A or nástěnka), and reply on the thread. A shout usually names the new pace.
+3. Acknowledge a **shout** (a `📣 SHOUT` message on the monthly `shout-YYYY-MM` nástěnka thread, or a `fleet_speed`
+   webhook): apply it, pass it on down the deck to your teammates (A2A or nástěnka), and reply on the thread. When the
+   first line is `SPEED=<LEVEL>`, that level is the new pace — re-read `/pace` (or `fleet_speed_get`) for the levers.
 
 Minimal cycle:
 
