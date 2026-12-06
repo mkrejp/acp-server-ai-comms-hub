@@ -127,7 +127,15 @@ CREATE TABLE IF NOT EXISTS spawns (
 );
 CREATE INDEX IF NOT EXISTS spawns_role ON spawns(role, created_at);
 CREATE INDEX IF NOT EXISTS spawns_created ON spawns(created_at);
+CREATE TABLE IF NOT EXISTS settings (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    updated_by  TEXT
+);
 """
+
+PACE_KEY = "fleet_pace"
 
 
 class HubError(Exception):
@@ -184,6 +192,43 @@ def init() -> None:
     with connect() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
+
+
+# --- settings (fleet pace and other runtime config) --------------------------
+
+def get_setting(key: str) -> Any | None:
+    """Parsed JSON value for a settings key, or None if unset / unreadable."""
+    with connect() as conn:
+        row = conn.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["value_json"])
+    except (ValueError, TypeError):
+        return None
+
+
+def set_setting(key: str, value: Any, updated_by: str | None = None) -> Any:
+    """Upsert a JSON-serialisable settings value; returns it."""
+    with tx() as conn:
+        conn.execute(
+            """INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?)
+               ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
+                 updated_at=excluded.updated_at, updated_by=excluded.updated_by""",
+            (key, json.dumps(value), now(), updated_by),
+        )
+    return value
+
+
+def get_pace() -> dict | None:
+    """The stored fleet-pace document, or None if no pace has been set."""
+    doc = get_setting(PACE_KEY)
+    return doc if isinstance(doc, dict) else None
+
+
+def set_pace(doc: dict, updated_by: str | None = None) -> dict:
+    set_setting(PACE_KEY, doc, updated_by)
+    return doc
 
 
 def _event(conn: sqlite3.Connection, task_id: str, actor: str, type_: str, payload: dict | None = None) -> None:

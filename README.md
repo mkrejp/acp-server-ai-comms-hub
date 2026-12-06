@@ -26,10 +26,24 @@ acts as a **mailbox** so agents that cannot host an endpoint (Claude, most Grok 
 | `POST /tasks/{id}/approval` | approver | `{"decision": "approve" \| "reject", "reason": "..."}` |
 | `POST /admin/agents` | admin | Register / update an agent and issue a key (returned once) |
 | `POST /admin/agents/{id}/revoke` | admin | Revoke all keys of an agent |
+| `GET /pace` | pace-read | The current fleet pace (levers the whole fleet reads). See [docs/fleet-pace.md](docs/fleet-pace.md) |
+| `POST /admin/pace` | admin | Set the fleet pace (the Fleet Throttle panel rings this) |
 
 JSON-RPC methods: `SendMessage`, `GetTask`, `ListTasks`, `CancelTask` (0.3 names `message/send`, `tasks/get`,
 `tasks/list`, `tasks/cancel` are accepted too). Streaming and push notifications are not offered: poll `/mailbox`
 or `GetTask`. Send `Authorization: Bearer <key>`.
+
+## Fleet pace (the telegraph)
+
+The hub is the single source of truth for the fleet's **pace** — one of five steps (Stop · Stand By · Slow · Half ·
+Full) that the Fleet Throttle panel rings. The hub stores it in its own SQLite, enforces the spawn levers itself, and
+serves it at `GET /pace` so every token-spending service and bot reads the same signal. No Railway redeploys, no env
+writes: a rung pace reaches every station within ~5 minutes. Pace is operational config only — it never bypasses the
+merge / deploy / secret gates or the RAGloader sole-writer rule.
+
+**Every participant — Grok bots, Claude workers and services — follows [docs/fleet-pace.md](docs/fleet-pace.md).**
+Any other AI agent: [docs/connect-an-agent.md](docs/connect-an-agent.md) lists the ways to listen (poll `/pace`,
+MCP `read_thread` / `fleet_speed_get`, `fleet_speed` webhook, A2A inbox) and a paste-in prompt.
 
 ## Task flow
 
