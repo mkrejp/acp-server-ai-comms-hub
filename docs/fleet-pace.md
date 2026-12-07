@@ -154,3 +154,27 @@ if lv.get("spawn") is False or MY_AGENT_ID in lv.get("pausedAgents", []):
 When `PACE_AUDIT_REPO`, `PACE_AUDIT_TOKEN` (+ optional `PACE_AUDIT_PATH`, `PACE_AUDIT_BRANCH`) are set on the hub,
 each pace change is also recorded to a GitHub file (`fleet/pace.json` by default) for a durable, reviewable history.
 It is best-effort and never blocks or changes the live pace, which is always the hub store.
+
+## Versions and delivery receipts
+
+Every ring of `POST /admin/pace` bumps a monotonic `version` (the unset default is `0`). `GET /pace`
+returns it and an `ETag` of the same number, so a poller can send `If-None-Match` and get a bodiless
+`304` while nothing changed.
+
+To make a delivery measurable, a consumer can identify itself on the read it already does:
+
+| Header | Meaning |
+|---|---|
+| `X-Agent-Id` | who is reading (1-64 chars: letters, digits, `-`, `_`) |
+| `X-Pace-Version` | the version it has now applied (optional; a version newer than current is ignored) |
+
+An agent that does not poll (the captain relaying to Grok bots, a Cursor agent that applied a pace
+a while ago) can confirm explicitly: `POST /pace/ack` with `{"agent": "grokhf", "version": 7}` and the
+same read key.
+
+The admin key sees the result at `GET /admin/pace/acks`: the current version plus, per agent,
+`appliedVersion`, `appliedAt`, `lastSeenAt`, `onCurrent` and `latencySeconds` (time from the ring to
+the agent's first report of that version).
+
+Agent ids are **self-reported** (the read key is shared), so this is a delivery hint, not proof; it is
+capped at 200 distinct ids. It never gates anything: pace behaviour is unchanged.

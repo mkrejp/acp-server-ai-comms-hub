@@ -166,3 +166,58 @@ def test_unhashable_pace_is_a_400_not_a_500(c):
     for bad in (["stop"], {"x": 1}, 5):
         r = c.post("/admin/pace", json={"pace": bad}, headers={"Authorization": f"Bearer {ADMIN}"})
         assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_PARAMS"
+
+
+# --- version + delivery receipts ----------------------------------------------
+
+A = {"Authorization": f"Bearer {ADMIN}"}
+R = {"Authorization": f"Bearer {READ}"}
+
+
+def test_version_increments_per_ring_and_default_is_zero(c):
+    assert c.get("/pace", headers=R).json()["version"] == 0
+    assert c.post("/admin/pace", json={"pace": "stop"}, headers=A).json()["version"] == 1
+    assert c.post("/admin/pace", json={"pace": "half"}, headers=A).json()["version"] == 2
+    assert c.get("/pace", headers=R).json()["version"] == 2
+
+
+def test_etag_returns_304_until_the_pace_changes(c):
+    c.post("/admin/pace", json={"pace": "slow"}, headers=A)
+    r = c.get("/pace", headers=R)
+    etag = r.headers["etag"]
+    assert c.get("/pace", headers={**R, "If-None-Match": etag}).status_code == 304
+    c.post("/admin/pace", json={"pace": "full"}, headers=A)
+    assert c.get("/pace", headers={**R, "If-None-Match": etag}).status_code == 200
+
+
+def test_get_headers_and_ack_record_who_applied_what(c):
+    c.post("/admin/pace", json={"pace": "stop"}, headers=A)                       # version 1
+    c.get("/pace", headers={**R, "X-Agent-Id": "RAG-ingest", "X-Pace-Version": "1"})
+    c.get("/pace", headers={**R, "X-Agent-Id": "cursor-a"})                        # read, applied nothing
+    assert c.post("/pace/ack", json={"agent": "grokhf", "version": 1}, headers=R).status_code == 200
+    got = c.get("/admin/pace/acks", headers=A).json()
+    by = {a["agent"]: a for a in got["agents"]}
+    assert got["version"] == 1 and by["rag-ingest"]["onCurrent"] is True and by["grokhf"]["onCurrent"] is True
+    assert by["cursor-a"]["onCurrent"] is False and by["cursor-a"]["appliedVersion"] is None
+    assert by["rag-ingest"]["latencySeconds"] >= 0
+    c.post("/admin/pace", json={"pace": "half"}, headers=A)                       # version 2: everyone behind
+    assert all(not a["onCurrent"] for a in c.get("/admin/pace/acks", headers=A).json()["agents"])
+
+
+def test_ack_validation_and_auth(c):
+    c.post("/admin/pace", json={"pace": "stop"}, headers=A)
+    assert c.post("/pace/ack", json={"agent": "x", "version": 1}).status_code == 401
+    for bad in ({"agent": "bad id!", "version": 1}, {"agent": "x", "version": "1"},
+                {"agent": "x", "version": True}, {"agent": "x", "version": 99}, {"version": 1}):
+        r = c.post("/pace/ack", json=bad, headers=R)
+        assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_PARAMS", bad
+    # a future version via the GET header is ignored, not recorded as applied
+    c.get("/pace", headers={**R, "X-Agent-Id": "liar", "X-Pace-Version": "99"})
+    by = {a["agent"]: a for a in c.get("/admin/pace/acks", headers=A).json()["agents"]}
+    assert by["liar"]["appliedVersion"] is None
+
+
+def test_acks_are_admin_only(c):
+    assert c.get("/admin/pace/acks").status_code == 401
+    assert c.get("/admin/pace/acks", headers=R).status_code == 401       # a read key is not an agent identity
+    assert c.get("/admin/pace/acks", headers={"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "grokkapitan"}).status_code == 403
