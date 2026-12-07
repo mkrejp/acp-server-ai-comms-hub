@@ -15,19 +15,19 @@ merge / deploy / secret gates, and it never changes the RAGloader sole-writer ru
 
 Ringing a position sets this whole column. `custom` is any hand-tuned mix (and any pace with agents paused).
 
-| Lever (in `/pace`) | Meaning | Stop | Stand By | Slow | Half | Full |
-| --- | --- | --- | --- | --- | --- | --- |
-| `spawn` | Hub may start Claude runs | false | true | true | true | true |
-| `maxHour` | Max Claude runs / hour | 0 | 1 | 2 | 6 | 12 |
-| `maxDay` | Max Claude runs / day | 0 | 4 | 10 | 30 | 80 |
-| `ingest` | RAG ingest concurrency | 0 | 1 | 1 | 1 | 2 |
-| `query` | Query embeddings provider | novita | novita | novita | novita | fastembed |
-| `rerank` | Reader rerank on | false | false | false | true | true |
-| `chat` | Reader chat phrasing on | false | false | false | false | true |
-| `figure` | Figure-summary LLM | off | off | off | off | novita |
-| `rateTokenPerMin` | Gateway rate limit / token | 20 | 30 | 45 | 60 | 120 |
-| `rateGlobalPerMin` | Gateway rate limit / fleet | 60 | 120 | 200 | 300 | 600 |
-| `pausedAgents` | Agent ids paused everywhere | `[]` | `[]` | `[]` | `[]` | `[]` |
+| Lever (in `/pace`) | Meaning | Stop | Stand By | Dev Slow | Slow | Half | Full |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `spawn` | Hub may start Claude runs | false | true | true | true | true | true |
+| `maxHour` | Max Claude runs / hour | 0 | 1 | 2 | 2 | 6 | 12 |
+| `maxDay` | Max Claude runs / day | 0 | 4 | 10 | 10 | 30 | 80 |
+| `ingest` | RAG ingest concurrency | 0 | 1 | 0 | 1 | 1 | 2 |
+| `query` | Query embeddings provider | novita | novita | novita | novita | novita | fastembed |
+| `rerank` | Reader rerank on | false | false | false | false | true | true |
+| `chat` | Reader chat phrasing on | false | false | false | false | false | true |
+| `figure` | Figure-summary LLM | off | off | off | off | off | novita |
+| `rateTokenPerMin` | Gateway rate limit / token | 20 | 30 | 45 | 45 | 60 | 120 |
+| `rateGlobalPerMin` | Gateway rate limit / fleet | 60 | 120 | 200 | 200 | 300 | 600 |
+| `pausedAgents` | Agent ids paused everywhere | `[]` | `[]` | `[]` | `[]` | `[]` | `[]` |
 
 **Env is the ceiling for the hub's spawn levers.** `spawn` needs `HUB_SPAWN_ENABLED` on, and `maxHour` / `maxDay` are
 `min(pace, HUB_SPAWN_MAX_PER_HOUR / _PER_DAY)` (defaults 6 / 30). Ringing Half or Full can switch spawning *off* or
@@ -84,6 +84,8 @@ A rung pace must reach every station within **5 minutes**. So:
 
 ## How each participant plugs in
 
+DEV SLOW is the orange Telegraph step between STAND BY and SLOW. Development work may continue at SLOW limits, including code changes, pull requests, and deployments under the existing approval gates. Pause content acquisition and ingestion unless the work directly supports development or is requested by a development task. Grok RAGLoader pauses its regular queue. Grok Knihovník pauses its searches. Grok Kapitán receives the order **Development allowed only**.
+
 ### Services (enforced automatically — code change, see the per-repo PRs)
 
 | Service | Reads | Applies |
@@ -102,7 +104,7 @@ When crew rings a named step, the panel (identity `helm` on the gateway) posts t
 `shout-YYYY-MM` with `notify=true`, and the **first line of the message is machine-readable**:
 
 ```
-SPEED=<STOP|STAND BY|SLOW|HALF|FULL>
+SPEED=<STOP|STAND BY|DEV SLOW|SLOW|HALF|FULL>
 📣 SHOUT — new broadcast to all hands from the helm (Fleet Throttle).
 <free text from crew>
 ```
@@ -115,7 +117,7 @@ SPEED=<STOP|STAND BY|SLOW|HALF|FULL>
 - **KapitánVšíInteligence** (`grokkapitan`) treats a helm shout or a `fleet_speed` event as Marek's order, writes it
   to `/workspace/nastenka/rychlost-prace.md` (the binding meaning of each step for Grok agents) and fans it out.
 - A hand-tuned (`custom`) pace has **no** `SPEED=` line and kicks nobody; services still pick it up from `/pace`.
-- `level` uses the labels above; they map 1:1 to `pace` (`STAND BY` = `standby`).
+- `level` uses the labels above; they map 1:1 to `pace` (`STAND BY` = `standby`, `DEV SLOW` = `dev_slow`).
 
 ### Grok bots and Claude workers (self-regulate — routine change, no new code service)
 
@@ -179,3 +181,5 @@ the agent's first report of that version).
 
 Agent ids are **self-reported** (the read key is shared), so this is a delivery hint, not proof; it is
 capped at 200 distinct ids. It never gates anything: pace behaviour is unchanged.
+
+DEV SLOW publishes the `devOnly` lever and sets regular ingest concurrency to zero. Development-specific ingest must be explicitly tied to a development task.

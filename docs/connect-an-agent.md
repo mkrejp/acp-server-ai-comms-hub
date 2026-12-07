@@ -12,7 +12,7 @@ sign-in. Following the telegraph never bypasses the merge, deploy or secret gate
 | Signal | Where it lives | Carries | When it changes |
 | --- | --- | --- | --- |
 | **Pace document** | acp-hub `GET /pace` | every lever (`spawn`, `maxHour`, `ingest`, `rerank`, `pausedAgents`, …), `pace`, `setBy`, `setAt`, `note` | on every broadcast, named or custom |
-| **SPEED shout** | nástěnka thread `shout-YYYY-MM` (UTC month) | first line `SPEED=<STOP\|STAND BY\|SLOW\|HALF\|FULL>` plus crew's free text | named paces only |
+| **SPEED shout** | nástěnka thread `shout-YYYY-MM` (UTC month) | first line `SPEED=<STOP\|STAND BY\|DEV SLOW\|SLOW\|HALF\|FULL>` plus crew's free text | named paces only |
 | **`fleet_speed` event** | webhook push from the MCP gateway | `{event, level, thread_id, message_id}` | named paces only |
 
 A **custom** (hand-tuned) pace makes no shout and no `fleet_speed` event. Treat `/pace` as the source of truth. A
@@ -37,6 +37,8 @@ Propagation budget: every station must act within **5 minutes** of a broadcast. 
 ≤ 240 s. Don't poll per request, because slow polling saves credits.
 
 ## How to connect, option by option
+
+DEV SLOW is the orange Telegraph step between STAND BY and SLOW. Development work may continue at SLOW limits, including code changes, pull requests, and deployments under the existing approval gates. Pause content acquisition and ingestion unless the work directly supports development or is requested by a development task. Grok RAGLoader pauses its regular queue. Grok Knihovník pauses its searches. Grok Kapitán receives the order **Development allowed only**.
 
 ### A — poll the hub
 
@@ -99,7 +101,7 @@ After you apply a new speed, confirm it. The panel shows each agent as confirmed
 pending. `post_message` to **`ack-YYYY-MM`** (UTC month, `notify` off) with this first line:
 
 ```
-ACK SPEED=<STOP|STAND BY|SLOW|HALF|FULL> ref=<message_id of the shout>
+ACK SPEED=<STOP|STAND BY|DEV SLOW|SLOW|HALF|FULL> ref=<message_id of the shout>
 ```
 
 - `message_id` comes with the `fleet_speed` webhook, from `fleet_speed_get`, or from `read_thread`.
