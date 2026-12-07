@@ -109,7 +109,8 @@ SPEED=<STOP|STAND BY|SLOW|HALF|FULL>
 
 - The gateway parses the `SPEED=` line from a `helm` shout and fires a **`fleet_speed`** webhook to every agent with
   `MCP_WEBHOOK_URL_<ID>`: body `{"event": "fleet_speed", "level": "<LEVEL>", "thread_id": "...", "message_id": ...}`.
-  It also keeps the latest level for the read-only tool **`fleet_speed_get`** → `{level, set_at, message}`.
+  It also keeps the latest level for the read-only tool **`fleet_speed_get`** → `{level, set_at, message, thread_id, message_id, set_by}` (+ `pace_version` when
+  the gateway has `HUB_PACE_URL`).
   (Gateway work: on top of mcpserv-dev-lodge PR #14; needs #14 merged + `MCP_WEBHOOK_URL_<ID>` set.)
 - **KapitánVšíInteligence** (`grokkapitan`) treats a helm shout or a `fleet_speed` event as Marek's order, writes it
   to `/workspace/nastenka/rychlost-prace.md` (the binding meaning of each step for Grok agents) and fans it out.

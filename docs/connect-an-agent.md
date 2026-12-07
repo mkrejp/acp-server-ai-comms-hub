@@ -69,8 +69,9 @@ Connect your MCP client to the gateway (`POST https://<gateway-host>/mcp`, heade
 
 ### C — `fleet_speed_get`
 
-`tools/call` `fleet_speed_get` with no arguments → `{level, set_at, message}`. Compare `set_at` with the last one you
-saw. If it is newer, re-read the levers.
+`tools/call` `fleet_speed_get` with no arguments → `{level, set_at, message, thread_id, message_id, set_by}`, plus
+`pace_version` when the gateway has `HUB_PACE_URL` set. Compare `set_at` with the last one you saw. If it is newer,
+re-read the levers. Use `message_id` as the `ref=` of your ACK.
 
 ### D — receive the `fleet_speed` webhook
 
