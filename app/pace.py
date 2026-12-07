@@ -150,7 +150,7 @@ def validate(body: Any, *, by: str, previous: dict[str, Any] | None = None) -> d
 def default_doc() -> dict[str, Any]:
     """The pace shown before anyone has set one: the documented default, no author."""
     return {"pace": DEFAULT_PACE, "levers": normalize_levers(dict(PRESETS[DEFAULT_PACE])),
-            "setBy": None, "setAt": None, "note": "default (no pace set yet)"}
+            "setBy": None, "setAt": None, "note": "default (no pace set yet)", "version": 0}
 
 
 def current(stored: dict[str, Any] | None) -> dict[str, Any]:
@@ -158,7 +158,9 @@ def current(stored: dict[str, Any] | None) -> dict[str, Any]:
     if not stored or not isinstance(stored.get("levers"), dict):
         return default_doc()
     # recompute the name defensively in case presets changed since it was stored
-    return {**stored, "pace": name_for(stored["levers"])}
+    version = stored.get("version")
+    version = version if isinstance(version, int) and not isinstance(version, bool) and version >= 0 else 0
+    return {**stored, "pace": name_for(stored["levers"]), "version": version}
 
 
 def audit(doc: dict[str, Any]) -> None:

@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from starlette.concurrency import run_in_threadpool
@@ -544,11 +544,75 @@ def _pace_reader_ok(request: Request) -> bool:
     return False
 
 
+def _int_or_none(v) -> int | None:
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
 @endpoint
 async def pace_get(request: Request):
+    """Current pace. Optional headers make the read count as a delivery receipt:
+    ``X-Agent-Id`` (self-reported) and ``X-Pace-Version`` (the version it now applies).
+    ``ETag``/``If-None-Match`` let pollers skip the body while nothing changed."""
     if not _pace_reader_ok(request):
         raise HubError("UNAUTHENTICATED", "Missing or invalid key", 401)
-    return JSONResponse(pace.current(store.get_pace()))
+    doc = pace.current(store.get_pace())
+    agent = (request.headers.get("x-agent-id") or "").strip().lower()
+    if pace._valid_agent_id(agent):
+        applied = _int_or_none(request.headers.get("x-pace-version"))
+        if applied is not None and applied > doc["version"]:
+            applied = None  # a version from the future is not a receipt
+        store.record_pace_seen(agent, applied)
+    etag = f'"{doc["version"]}"'
+    if request.headers.get("if-none-match", "").strip() == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+    return JSONResponse(doc, headers={"ETag": etag})
+
+
+@endpoint
+async def pace_ack(request: Request):
+    """POST {agent, version}: an agent (or the captain on its behalf) confirms it applies ``version``."""
+    if not _pace_reader_ok(request):
+        raise HubError("UNAUTHENTICATED", "Missing or invalid key", 401)
+    data = await _json(request)
+    agent = data.get("agent")
+    agent = agent.strip().lower() if isinstance(agent, str) else ""
+    version = data.get("version")
+    if not pace._valid_agent_id(agent):
+        raise HubError("INVALID_PARAMS", "agent must be 1-64 chars of letters, digits, - or _")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise HubError("INVALID_PARAMS", "version must be a non-negative integer")
+    current = pace.current(store.get_pace())
+    if version > current["version"]:
+        raise HubError("INVALID_PARAMS", "version is newer than the current pace")
+    if not store.record_pace_seen(agent, version):
+        raise HubError("RATE_LIMITED", "too many distinct agents recorded", 429)
+    return JSONResponse({"ok": True, "agent": agent, "version": version, "current": current["version"]})
+
+
+@endpoint
+async def admin_pace_acks(request: Request):
+    """Who is on which pace version. Ids are self-reported: a delivery hint, not proof."""
+    who = _caller(request)
+    _require(who, "admin")
+    doc = pace.current(store.get_pace())
+    out = []
+    for r in store.list_pace_acks():
+        on_current = r["applied_version"] == doc["version"]
+        latency = None
+        if on_current and r["applied_at"] and doc.get("setAt"):
+            from datetime import datetime
+            fmt = "%Y-%m-%dT%H:%M:%S.%fZ"
+            try:
+                latency = round((datetime.strptime(r["applied_at"], fmt) - datetime.strptime(doc["setAt"], fmt)).total_seconds(), 1)
+            except ValueError:
+                latency = None
+        out.append({"agent": r["agent_id"], "appliedVersion": r["applied_version"], "appliedAt": r["applied_at"],
+                    "lastSeenAt": r["last_seen_at"], "onCurrent": on_current, "latencySeconds": latency})
+    return JSONResponse({"version": doc["version"], "pace": doc["pace"], "setAt": doc.get("setAt"), "agents": out})
 
 
 @endpoint
@@ -612,7 +676,9 @@ routes = [
     Route("/admin/agents", admin_upsert_agent, methods=["POST"]),
     Route("/admin/agents/{agent_id}/revoke", admin_revoke, methods=["POST"]),
     Route("/pace", pace_get),
+    Route("/pace/ack", pace_ack, methods=["POST"]),
     Route("/admin/pace", admin_set_pace, methods=["POST"]),
+    Route("/admin/pace/acks", admin_pace_acks),
 ]
 
 app = Starlette(routes=routes, lifespan=lifespan)

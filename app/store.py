@@ -133,6 +133,12 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at  TEXT NOT NULL,
     updated_by  TEXT
 );
+CREATE TABLE IF NOT EXISTS pace_acks (
+    agent_id         TEXT PRIMARY KEY,
+    last_seen_at     TEXT NOT NULL,        -- last GET /pace or ack from this agent (self-reported id)
+    applied_version  INTEGER,              -- pace version the agent says it now applies
+    applied_at       TEXT                  -- when that applied version first changed
+);
 """
 
 PACE_KEY = "fleet_pace"
@@ -227,8 +233,63 @@ def get_pace() -> dict | None:
 
 
 def set_pace(doc: dict, updated_by: str | None = None) -> dict:
-    set_setting(PACE_KEY, doc, updated_by)
+    """Store the pace doc with the next monotonically increasing ``version`` (set inside the
+    transaction, so two rings can never share a version)."""
+    with tx() as conn:
+        row = conn.execute("SELECT value_json FROM settings WHERE key=?", (PACE_KEY,)).fetchone()
+        prev = 0
+        if row:
+            try:
+                prev_doc = json.loads(row["value_json"])
+                prev = int(prev_doc.get("version") or 0) if isinstance(prev_doc, dict) else 0
+            except (ValueError, TypeError):
+                prev = 0
+        doc = {**doc, "version": prev + 1}
+        conn.execute(
+            """INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?)
+               ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
+                 updated_at=excluded.updated_at, updated_by=excluded.updated_by""",
+            (PACE_KEY, json.dumps(doc), now(), updated_by),
+        )
     return doc
+
+
+MAX_PACE_ACK_AGENTS = 200   # self-reported ids: cap the table so a shared read key cannot grow it forever
+
+
+def record_pace_seen(agent_id: str, applied_version: int | None = None) -> bool:
+    """Note that ``agent_id`` read the pace and, optionally, applied ``applied_version``.
+
+    ``applied_at`` moves only when the applied version changes, so it measures propagation.
+    Returns False when the table is full and the agent is new (nothing recorded)."""
+    t = now()
+    with tx() as conn:
+        row = conn.execute("SELECT applied_version FROM pace_acks WHERE agent_id=?", (agent_id,)).fetchone()
+        if row is None:
+            n = conn.execute("SELECT COUNT(*) FROM pace_acks").fetchone()[0]
+            if n >= MAX_PACE_ACK_AGENTS:
+                return False
+            conn.execute(
+                "INSERT INTO pace_acks(agent_id, last_seen_at, applied_version, applied_at) VALUES (?,?,?,?)",
+                (agent_id, t, applied_version, t if applied_version is not None else None),
+            )
+        else:
+            if applied_version is not None and applied_version != row["applied_version"]:
+                conn.execute(
+                    "UPDATE pace_acks SET last_seen_at=?, applied_version=?, applied_at=? WHERE agent_id=?",
+                    (t, applied_version, t, agent_id),
+                )
+            else:
+                conn.execute("UPDATE pace_acks SET last_seen_at=? WHERE agent_id=?", (t, agent_id))
+    return True
+
+
+def list_pace_acks() -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT agent_id, last_seen_at, applied_version, applied_at FROM pace_acks ORDER BY agent_id"
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def _event(conn: sqlite3.Connection, task_id: str, actor: str, type_: str, payload: dict | None = None) -> None:
