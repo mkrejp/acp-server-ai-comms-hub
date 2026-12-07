@@ -76,7 +76,7 @@ def test_dev_slow_preset_and_return_to_slow():
     dev = pace.validate({"pace": "dev_slow"}, by="helm")
     assert dev["pace"] == "dev_slow"
     assert dev["levers"]["devOnly"] is True
-    assert dev["levers"]["ingest"] == 0
+    assert dev["levers"]["ingest"] == 1  # one development ingest at a time
     assert dev["levers"]["spawn"] is True
 
     slow = pace.validate({"pace": "slow"}, by="helm", previous=dev)

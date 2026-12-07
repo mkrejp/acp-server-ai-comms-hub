@@ -20,7 +20,7 @@ Ringing a position sets this whole column. `custom` is any hand-tuned mix (and a
 | `spawn` | Hub may start Claude runs | false | true | true | true | true | true |
 | `maxHour` | Max Claude runs / hour | 0 | 1 | 2 | 2 | 6 | 12 |
 | `maxDay` | Max Claude runs / day | 0 | 4 | 10 | 10 | 30 | 80 |
-| `ingest` | RAG ingest concurrency | 0 | 1 | 0 | 1 | 1 | 2 |
+| `ingest` | RAG ingest concurrency | 0 | 1 | 1 | 1 | 1 | 2 |
 | `query` | Query embeddings provider | novita | novita | novita | novita | novita | fastembed |
 | `rerank` | Reader rerank on | false | false | false | false | true | true |
 | `chat` | Reader chat phrasing on | false | false | false | false | false | true |
@@ -84,7 +84,7 @@ A rung pace must reach every station within **5 minutes**. So:
 
 ## How each participant plugs in
 
-DEV SLOW is the orange Telegraph step between STAND BY and SLOW. Development work may continue at SLOW limits, including code changes, pull requests, and deployments under the existing approval gates. Pause content acquisition and ingestion unless the work directly supports development or is requested by a development task. Grok RAGLoader pauses its regular queue. Grok Knihovník pauses its searches. Grok Kapitán receives the order **Development allowed only**.
+DEV SLOW is the orange Telegraph step between STAND BY and SLOW. Development work may continue at SLOW limits, including code changes, pull requests, and deployments under the existing approval gates. Pause regular content acquisition and ingestion. One development ingest at a time is allowed (`ingest: 1`) when a development agent needs it for a development task; RAGloader remains the only RAG writer. Agents keep this rule: the service only limits ingests to one at a time. Grok RAGLoader pauses its regular queue. Grok Knihovník pauses its searches. Grok Kapitán receives the order **Development allowed only**.
 
 ### Services (enforced automatically — code change, see the per-repo PRs)
 
@@ -182,4 +182,4 @@ the agent's first report of that version).
 Agent ids are **self-reported** (the read key is shared), so this is a delivery hint, not proof; it is
 capped at 200 distinct ids. It never gates anything: pace behaviour is unchanged.
 
-DEV SLOW publishes the `devOnly` lever and sets regular ingest concurrency to zero. Development-specific ingest must be explicitly tied to a development task.
+DEV SLOW publishes the `devOnly` lever and allows one ingest at a time, for development tasks only. The lever is a signal to agents: services do not check who asked for an ingest.
