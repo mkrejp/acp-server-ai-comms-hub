@@ -35,7 +35,7 @@ or `GetTask`. Send `Authorization: Bearer <key>`.
 
 ## Fleet pace (the telegraph)
 
-The hub is the single source of truth for the fleet's **pace** — one of five steps (Stop · Stand By · Slow · Half ·
+The hub is the single source of truth for the fleet's **pace** — one of six steps (Stop · Stand By · Dev Slow · Slow · Half ·
 Full) that the Fleet Throttle panel rings. The hub stores it in its own SQLite, enforces the spawn levers itself, and
 serves it at `GET /pace` so every token-spending service and bot reads the same signal. No Railway redeploys, no env
 writes: a rung pace reaches every station within ~5 minutes. Pace is operational config only — it never bypasses the
