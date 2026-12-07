@@ -31,7 +31,7 @@ FIGURE_CHOICES = ("off", "novita")
 PRESETS: dict[str, dict[str, Any]] = {
     "stop":    {"spawn": False, "maxHour": 0,  "maxDay": 0,  "ingest": 0, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 20,  "rateGlobalPerMin": 60},
     "standby": {"spawn": True,  "maxHour": 1,  "maxDay": 4,  "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 30,  "rateGlobalPerMin": 120},
-    "dev_slow":{"devOnly": True, "spawn": True,  "maxHour": 2,  "maxDay": 10, "ingest": 0, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 45,  "rateGlobalPerMin": 200},
+    "dev_slow":{"devOnly": True, "spawn": True,  "maxHour": 2,  "maxDay": 10, "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 45,  "rateGlobalPerMin": 200},
     "slow":    {"spawn": True,  "maxHour": 2,  "maxDay": 10, "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 45,  "rateGlobalPerMin": 200},
     "half":    {"spawn": True,  "maxHour": 6,  "maxDay": 30, "ingest": 1, "query": "novita",    "rerank": True,  "chat": False, "figure": "off",    "rateTokenPerMin": 60,  "rateGlobalPerMin": 300},
     "full":    {"spawn": True,  "maxHour": 12, "maxDay": 80, "ingest": 2, "query": "fastembed", "rerank": True,  "chat": True,  "figure": "novita", "rateTokenPerMin": 120, "rateGlobalPerMin": 600},

@@ -38,7 +38,7 @@ Propagation budget: every station must act within **5 minutes** of a broadcast. 
 
 ## How to connect, option by option
 
-DEV SLOW is the orange Telegraph step between STAND BY and SLOW. Development work may continue at SLOW limits, including code changes, pull requests, and deployments under the existing approval gates. Pause content acquisition and ingestion unless the work directly supports development or is requested by a development task. Grok RAGLoader pauses its regular queue. Grok Knihovník pauses its searches. Grok Kapitán receives the order **Development allowed only**.
+DEV SLOW is the orange Telegraph step between STAND BY and SLOW. Development work may continue at SLOW limits, including code changes, pull requests, and deployments under the existing approval gates. Pause regular content acquisition and ingestion. One development ingest at a time is allowed (`ingest: 1`) when a development agent needs it for a development task; RAGloader remains the only RAG writer. Agents keep this rule: the service only limits ingests to one at a time. Grok RAGLoader pauses its regular queue. Grok Knihovník pauses its searches. Grok Kapitán receives the order **Development allowed only**.
 
 ### A — poll the hub
 
