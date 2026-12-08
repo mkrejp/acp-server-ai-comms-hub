@@ -955,12 +955,15 @@ def cancel(task_id: str, caller: str, admin: bool = False) -> dict:
         return _task_dict(conn, _load(conn, task_id))
 
 
-def decide(task_id: str, decider: str, decision: str, reason: str | None = None) -> dict:
+def decide(task_id: str, decider: str, decision: str, reason: str | None = None, *,
+           separation_actor: str | None = None) -> dict:
     if decision not in ("approve", "reject"):
         raise HubError("INVALID_PARAMS", "decision must be approve or reject")
     ts = now()
     with tx() as conn:
         t = _load(conn, task_id)
+        if separation_actor is not None and {separation_actor, decider} & {t["from_agent"], t["to_agent"]}:
+            raise HubError("FORBIDDEN", "Task participants cannot approve their own task", 403)
         if t["state"] != AUTH_REQUIRED:
             raise HubError("TASK_NOT_GATED", f"Task is {t['state']}, not waiting for approval", 409)
         conn.execute(

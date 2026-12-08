@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from starlette.concurrency import run_in_threadpool
 
-from . import gates, pace, spawner, store
+from . import fleet_acl, gates, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -216,6 +216,42 @@ def endpoint(fn):
     return wrapped
 
 
+def _fleet_service(request: Request) -> str:
+    caller = request.headers.get("x-fleet-service", "")
+    auth = request.headers.get("authorization", "")
+    fleet_acl.check_service(caller, auth[7:] if auth[:7].lower() == "bearer " else "")
+    return caller
+
+
+@endpoint
+async def fleet_check(request: Request):
+    caller = _fleet_service(request)
+    data = await _json(request)
+    outcome = await run_in_threadpool(
+        fleet_acl.check, data.get("principal_id"), data.get("action"),
+        data.get("scope_type"), data.get("scope_id"), service=caller,
+    )
+    return JSONResponse(outcome, headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def fleet_directory(request: Request):
+    if _fleet_service(request) != "helm":
+        raise HubError("FORBIDDEN", "Directory is restricted to Helm", 403)
+    data = await _json(request)
+    outcome = await run_in_threadpool(fleet_acl.directory, data.get("principal_id"))
+    return JSONResponse(outcome, headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def fleet_command(request: Request):
+    if _fleet_service(request) != "helm":
+        raise HubError("FORBIDDEN", "Directory is restricted to Helm", 403)
+    data = await _json(request)
+    outcome = await run_in_threadpool(fleet_acl.command, data.get("principal_id"), data.get("command"), data.get("data"))
+    return JSONResponse(outcome, headers={"Cache-Control": "no-store"})
+
+
 # --- agent cards -------------------------------------------------------------
 
 def _interfaces(url: str) -> list[dict]:
@@ -303,6 +339,7 @@ async def agent_card(request: Request):
 async def agents_list(request: Request):
     who = _caller(request)
     _require(who, "agents:read")
+    fleet_acl.guard(who, "a2a.agents")
     return JSONResponse({"agents": store.list_agents()})
 
 
@@ -345,6 +382,7 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
     admin = "admin" in who["scopes"]
 
     if message.get("taskId"):  # continue an existing task
+        fleet_acl.guard(who, "a2a.send", "resource", f"a2a:{message['taskId']}")
         task = store.post_event(message["taskId"], caller, admin=admin, message=message, secret_found=secret)
         _log("task.reply", task=task["id"], by=caller, secret=secret)
         return task
@@ -352,6 +390,7 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
     target = target or meta.get("target")
     if not target:
         raise HubError("INVALID_PARAMS", "No target agent: use /agents/{id}/a2a or metadata.target")
+    fleet_acl.guard(who, "a2a.send", "resource", f"agent:{target}")
     skill = meta.get("skill")
     gate = "secret" if secret else gates.detect_gate(skill, meta)
     task = store.create_task(
@@ -385,8 +424,10 @@ async def _rpc(request: Request, target: str | None):
             task = await _with_spawn(_send_message(who, params, target))
             result = {**task, "kind": "task"} if legacy else {"task": task}
         elif method == "GetTask":
+            fleet_acl.guard(who, "a2a.get", "resource", f"a2a:{params.get('id', '')}")
             result = store.get_task(params.get("id", ""), caller, admin, params.get("historyLength"))
         elif method == "ListTasks":
+            fleet_acl.guard(who, "a2a.get")
             result = store.list_tasks(
                 caller,
                 admin,
@@ -398,6 +439,7 @@ async def _rpc(request: Request, target: str | None):
                 history_length=params.get("historyLength", 0),
             )
         elif method == "CancelTask":
+            fleet_acl.guard(who, "a2a.cancel", "resource", f"a2a:{params.get('id', '')}")
             result = store.cancel(params.get("id", ""), caller, admin)
         elif method in ("SendStreamingMessage", "SubscribeToTask") or "PushNotificationConfig" in method:
             return _rpc_error(rid, -32004, "Not supported by this hub; poll GetTask or /mailbox", "UNSUPPORTED_OPERATION")
@@ -432,10 +474,17 @@ async def rpc_agent(request: Request):
 async def mailbox(request: Request):
     who = _caller(request)
     _require(who, "tasks:receive")
+    fleet_acl.guard(who, "a2a.inbox")
+    can_approve = "approvals:decide" in who["scopes"] or "admin" in who["scopes"]
+    if can_approve and fleet_acl.mode() == "enforce":
+        try:
+            fleet_acl.guard(who, "a2a.approve")
+        except HubError:
+            can_approve = False
     return JSONResponse(
         store.mailbox(
             who["agent_id"],
-            can_approve="approvals:decide" in who["scopes"] or "admin" in who["scopes"],
+            can_approve=can_approve,
             since=request.query_params.get("since"),
         )
     )
@@ -445,6 +494,7 @@ async def mailbox(request: Request):
 async def claim(request: Request):
     who = _caller(request)
     _require(who, "tasks:receive")
+    fleet_acl.guard(who, "a2a.claim", "resource", f"a2a:{request.path_params['task_id']}")
     data = await _json(request)
     lease = int(data.get("leaseSeconds") or LEASE_SECONDS)
     lease = max(60, min(lease, 6 * 3600))
@@ -456,6 +506,7 @@ async def claim(request: Request):
 @endpoint
 async def events(request: Request):
     who = _caller(request)
+    fleet_acl.guard(who, "a2a.update", "resource", f"a2a:{request.path_params['task_id']}")
     data = await _json(request)
     message, s1 = gates.redact_message(data.get("message"))
     artifact = data.get("artifact")
@@ -480,6 +531,7 @@ async def events(request: Request):
 @endpoint
 async def task_get(request: Request):
     who = _caller(request)
+    fleet_acl.guard(who, "a2a.get", "resource", f"a2a:{request.path_params['task_id']}")
     return JSONResponse(
         store.get_task(request.path_params["task_id"], who["agent_id"], "admin" in who["scopes"])
     )
@@ -489,8 +541,11 @@ async def task_get(request: Request):
 async def approval(request: Request):
     who = _caller(request)
     _require(who, "approvals:decide")
+    fleet_acl.guard(who, "a2a.approve", "resource", f"a2a:{request.path_params['task_id']}")
     data = await _json(request)
-    task = store.decide(request.path_params["task_id"], who["agent_id"], data.get("decision", ""), data.get("reason"))
+    separation_actor = who.get("actor", who["agent_id"]) if fleet_acl.mode() == "enforce" else None
+    task = store.decide(request.path_params["task_id"], who["agent_id"], data.get("decision", ""), data.get("reason"),
+                        separation_actor=separation_actor)
     task = await _with_spawn(task)
     _log("task.approval", task=task["id"], by=who["agent_id"], decision=data.get("decision"))
     return JSONResponse(task)
@@ -651,14 +706,18 @@ def _pause_policy_response(request: Request, snapshot: dict, *, conditional: boo
 
 @endpoint
 async def own_pause_policy(request: Request):
-    caller = _caller(request)["agent_id"]
+    who = _caller(request)
+    caller = who["agent_id"]
+    fleet_acl.guard(who, "agents.pause.read", "resource", f"agent:{caller}")
     snapshot = await run_in_threadpool(store.agent_pause_snapshot, caller)
     return _pause_policy_response(request, snapshot)
 
 
 @endpoint
 async def own_pause_ack(request: Request):
-    caller = _caller(request)["agent_id"]
+    who = _caller(request)
+    caller = who["agent_id"]
+    fleet_acl.guard(who, "agents.pause.ack", "resource", f"agent:{caller}")
     body = await _json(request)
     version = body.get("commandVersion")
     model, window = body.get("model"), body.get("contextWindowTokens")
@@ -686,6 +745,7 @@ async def relay_pause_policy(request: Request):
     relays = os.environ.get("HUB_PAUSE_RELAY_AGENTS", "").replace(",", " ").split()
     if who["agent_id"] not in relays and "admin" not in who["scopes"]:
         raise HubError("FORBIDDEN", "Pause relay access required", 403)
+    fleet_acl.guard(who, "agents.pause.relay")
     snapshot = await run_in_threadpool(store.agent_pause_snapshot)
     # Roster changes do not increment the pace version.
     return _pause_policy_response(request, snapshot, conditional=False)
@@ -724,6 +784,7 @@ async def healthz(request: Request):
 @asynccontextmanager
 async def lifespan(app):
     store.init()
+    fleet_acl.init()
     roster, bad = _known_agents()
     if not any(agent == BOOKIE_AGENT_ID for agent, _ in roster):
         roster.append((BOOKIE_AGENT_ID, "codex"))
@@ -751,6 +812,9 @@ async def lifespan(app):
 
 routes = [
     Route("/healthz", healthz),
+    Route("/internal/v1/authz/check", fleet_check, methods=["POST"]),
+    Route("/internal/v1/crew/list", fleet_directory, methods=["POST"]),
+    Route("/internal/v1/crew/commands", fleet_command, methods=["POST"]),
     Route("/.well-known/agent-card.json", hub_card),
     Route("/.well-known/agent.json", hub_card),  # 0.3 path
     Route("/a2a", rpc_hub, methods=["POST"]),
