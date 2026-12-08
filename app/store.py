@@ -310,7 +310,7 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
         conn.execute("BEGIN")
         policy = _read_pace(conn)
         rows = conn.execute(
-            """SELECT a.id, a.display_name, r.command_version, r.receipt_json,
+            """SELECT a.id, a.display_name, a.kind, r.command_version, r.receipt_json,
                       (SELECT COUNT(*) FROM tasks t
                        WHERE t.to_agent=a.id AND t.state=? AND t.lease_owner=a.id
                          AND t.lease_until>=?) AS leases,
@@ -329,7 +329,8 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
         "globalPace": pace.name_for({**policy["levers"], "pausedAgents": []}),
         "spawningAllowedByPace": policy["levers"].get("spawn") is not False,
         "agents": [{
-            "agent": row["id"], "name": row["display_name"], "paused": row["id"] in paused,
+            "agent": row["id"], "name": row["display_name"], "kind": row["kind"],
+            "paused": row["id"] in paused,
             "controllable": row["id"] == row["id"].lower(),
             "activeLeases": row["leases"], "pendingSpawns": row["pending"],
             "commandVersion": row["command_version"],
