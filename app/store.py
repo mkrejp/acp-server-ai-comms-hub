@@ -320,7 +320,6 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
                WHERE a.id != 'admin' AND (? IS NULL OR a.id=?) ORDER BY a.id""",
             (WORKING, observed_at, agent, agent),
         ).fetchall()
-    rows = [row for row in rows if row["id"] == row["id"].lower()]
     if agent is not None and not rows:
         raise HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
     paused = set(policy["levers"]["pausedAgents"])
@@ -331,6 +330,7 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
         "spawningAllowedByPace": policy["levers"].get("spawn") is not False,
         "agents": [{
             "agent": row["id"], "name": row["display_name"], "paused": row["id"] in paused,
+            "controllable": row["id"] == row["id"].lower(),
             "activeLeases": row["leases"], "pendingSpawns": row["pending"],
             "commandVersion": row["command_version"],
             "ack": json.loads(row["receipt_json"]) if row["receipt_json"] else None,
@@ -785,13 +785,24 @@ def list_tasks(
 def mailbox(caller: str, can_approve: bool = False, since: str | None = None) -> dict:
     ts = now()
     with connect() as conn:
-        paused = caller in _read_pace(conn)["levers"]["pausedAgents"]
+        conn.execute("BEGIN")
+        policy = _read_pace(conn)
+        paused = caller in policy["levers"]["pausedAgents"]
+        command = conn.execute(
+            "SELECT command_version, receipt_json FROM agent_pause_receipts WHERE agent_id=?",
+            (caller,),
+        ).fetchone()
         def q(sql, args):
             return [_task_dict(conn, r, history_length=3) for r in conn.execute(sql, args)]
 
         out = {
             "now": ts,
             "paused": paused,
+            "pausePolicy": {
+                "agent": caller, "paused": paused,
+                "commandVersion": command["command_version"] if command else None,
+                "acknowledged": bool(command and command["receipt_json"]),
+            },
             "inbox": [] if paused else q(
                 """SELECT * FROM tasks WHERE to_agent=? AND
                    (state=? OR (state=? AND (lease_until IS NULL OR lease_until < ?)))

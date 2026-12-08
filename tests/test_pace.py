@@ -184,12 +184,14 @@ def test_paused_worker_can_drain_but_cannot_start_new_work(c):
     store.claim(active, worker, 60)
     store.set_agent_pause(worker, True, 0, "admin")
 
-    assert store.mailbox(worker)["paused"] is True
+    assert store.mailbox(worker)["pausePolicy"] == {
+        "agent": worker, "paused": True, "commandVersion": 1, "acknowledged": False,
+    }
     assert store.mailbox(worker)["inbox"] == []
     assert c.get("/admin/agents/pause").status_code == 401
     snapshot = c.get(f"/admin/agents/{worker}/pause", headers=A).json()
     assert snapshot["agents"] == [{"agent": worker, "name": worker, "paused": True,
-                                   "activeLeases": 1, "pendingSpawns": 0, "commandVersion": 1, "ack": None}]
+                                   "activeLeases": 1, "pendingSpawns": 0, "commandVersion": 1, "ack": None, "controllable": True}]
     with pytest.raises(store.HubError, match="paused for new work"):
         store.claim(queued, worker, 60)
     with pytest.raises(store.HubError, match="paused for new work"):

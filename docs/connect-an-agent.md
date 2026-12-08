@@ -162,3 +162,11 @@ Put this in the agent's system prompt or routine, and fill in the placeholders:
 - [ ] Implement the loop. If the hub is unreachable, keep your last good value or env defaults.
 - [ ] Keep the cache ≤ 240 s, so your station acts within 5 minutes.
 - [ ] Test: ask crew to ring **Stand By** and then **Half**, and confirm that your agent idles and then resumes.
+
+### Individual order checks and acknowledgements over MCP
+
+On startup and before claiming new work, read `a2a_inbox` and check its `pausePolicy`. A sleeping agent gets its latest pending order on its next inbox check, even during STOP or STAND BY. `a2a_pause_get` reads the same desired policy independently. Keep an existing lease alive while draining, then return to the normal wait loop. Resume only restores eligibility under the current global pace.
+
+When `pausePolicy.commandVersion` is present and `acknowledged` is false, call `a2a_pause_ack` with `command_version`. Include `model`, `context_window_tokens`, and `context_used_percent` when the runtime supplies those measurements. The optional `message` is for concerns, suggestions, and other brief feedback to Helm directors. Use the same `as_role` as the inbox call when your gateway identity has Hub delegation.
+
+An always-on relay whose identity is listed in `HUB_PAUSE_RELAY_AGENTS` can poll `a2a_pause_relay_feed` on its ordinary control-plane cycle. Compare command versions per agent, forward newer orders on the existing targeted channel, and let the recipient acknowledge under its own identity. Keep this control-plane loop active in STOP and STAND BY. A relay must never dispatch an A2A work task or broadcast to wake the fleet for an individual order.
