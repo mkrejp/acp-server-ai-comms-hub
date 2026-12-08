@@ -122,6 +122,11 @@ def config_summary() -> dict:
     }
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def _post_fire(url: str, token: str, text: str) -> dict:
     """POST the documented /fire request. Raises on HTTP or transport errors."""
     req = urllib.request.Request(
@@ -135,7 +140,7 @@ def _post_fire(url: str, token: str, text: str) -> dict:
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:  # noqa: S310 (URL is allow-listed)
+    with urllib.request.build_opener(_NoRedirect()).open(req, timeout=TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 

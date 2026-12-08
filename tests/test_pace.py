@@ -185,14 +185,15 @@ def test_paused_worker_can_drain_but_cannot_start_new_work(c):
     store.set_agent_pause(worker, True, 0, "admin")
 
     assert store.mailbox(worker)["pausePolicy"] == {
-        "agent": worker, "paused": True, "commandVersion": 1, "acknowledged": False,
+        "agent": worker, "paused": True, "commandVersion": 1, "acknowledged": False, "paceLimit": None,
     }
     assert store.mailbox(worker)["inbox"] == []
     assert c.get("/admin/agents/pause").status_code == 401
     snapshot = c.get(f"/admin/agents/{worker}/pause", headers=A).json()
     assert snapshot["agents"][0].pop("lastSeenAt") == store.get_agent(worker)["lastSeenAt"]
     assert snapshot["agents"] == [{"agent": worker, "name": worker, "kind": "agent", "paused": True,
-                                   "activeLeases": 1, "pendingSpawns": 0, "commandVersion": 1, "ack": None, "controllable": True}]
+                                   "activeLeases": 1, "pendingSpawns": 0, "commandVersion": 1, "ack": None, "controllable": True,
+                                   "manuallyPaused": True, "paceLimit": None}]
     with pytest.raises(store.HubError, match="paused for new work"):
         store.claim(queued, worker, 60)
     with pytest.raises(store.HubError, match="paused for new work"):
@@ -219,16 +220,16 @@ def test_worker_and_relay_receive_policy_without_waking_workers(c, env, global_p
     paused = c.post(path, headers=A, json={"paused": True, "expectedVersion": ring["version"]}).json()
 
     own = c.get("/agents/me/pause", headers=worker)
-    assert own.json()["agents"] == [{"agent": "worker", "paused": True, "commandVersion": paused["version"]}]
+    assert own.json()["agents"] == [{"agent": "worker", "paused": True, "commandVersion": paused["version"], "paceLimit": None}]
     assert own.json()["globalPace"] == global_pace
     assert c.get("/agents/me/pause", headers={**worker, "If-None-Match": own.headers["etag"]}).status_code == 304
-    assert {"agent": "worker", "paused": True, "commandVersion": paused["version"]} in c.get("/agents/pause-feed", headers=relay).json()["agents"]
+    assert {"agent": "worker", "paused": True, "commandVersion": paused["version"], "paceLimit": None} in c.get("/agents/pause-feed", headers=relay).json()["agents"]
     assert c.get("/pace", headers=R).json()["globalPace"] == global_pace
 
     resumed = c.post(path, headers=A, json={"paused": False, "expectedVersion": paused["version"]}).json()
     feed = c.get("/agents/pause-feed", headers=relay).json()
     assert feed["version"] == resumed["version"] and feed["globalPace"] == global_pace
-    assert {"agent": "worker", "paused": False, "commandVersion": resumed["version"]} in feed["agents"]
+    assert {"agent": "worker", "paused": False, "commandVersion": resumed["version"], "paceLimit": None} in feed["agents"]
     assert store.spawn_stats()["last24h"] == []
 
 

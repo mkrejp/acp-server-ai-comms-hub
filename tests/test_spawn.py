@@ -199,3 +199,99 @@ def test_fire_token_never_logged_or_returned(c, fires, caplog):
         t = send(c, "grokkapitan", "claude-ragw")
         agents = c.get("/agents", headers=G("fleetclaude")).json()
     assert TOKEN not in caplog.text and TOKEN not in str(t) and TOKEN not in str(agents)
+
+
+def test_helm_message_opt_in_and_durable_one_attempt_budget(monkeypatch, tmp_path):
+    import sqlite3
+    from starlette.testclient import TestClient
+    from app.main import app
+    from app import store, spawner
+
+    admin = "helm-test-admin-0123456789-abcdefghijk"
+    token = "test-provider-trigger-0123456789"
+    for k, v in {
+        "HUB_ADMIN_KEY": admin,
+        "HUB_DB_PATH": str(tmp_path / "hub.sqlite3"),
+        "HUB_KNOWN_AGENTS": "claude-ragw:claude,grokdocs:grok",
+        "HUB_SPAWN_ENABLED": "true",
+        "HUB_SPAWN_ROUTES": "claude-ragw=https://api.anthropic.com/v1/claude_code/routines/trig_12345678/fire",
+        "HUB_SPAWN_AGENTS": "claude-ragw=admin",
+        "HUB_SPAWN_TOKEN_CLAUDE_RAGW": token,
+        "HUB_HELM_WAKE_ENABLED": "true",
+        "HUB_HELM_WAKE_ROLE": "claude-ragw",
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    calls = []
+
+    def fire(url, auth, payload):
+        calls.append(payload)
+        assert auth == token
+        assert "Private test body" not in payload and "context=" not in payload
+        raise TimeoutError
+
+    monkeypatch.setattr(spawner, "_post_fire", fire)
+    auth = {"Authorization": f"Bearer {admin}"}
+    with TestClient(app) as c:
+        def send(role, wake, headers=auth):
+            return c.post(f"/agents/{role}/a2a", headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": {
+                    "parts": [{"text": "Private test body"}], "metadata": {
+                        "skill": "helm-message", "helmWakeRequested": wake, "helmWake": {"phase": "spoof"},
+                    },
+                }},
+            }).json()
+
+        assert send("claude-ragw", False)["result"]["task"]["metadata"]["helmWake"]["phase"] == "queued"
+        assert not calls
+        assert send("grokdocs", True)["result"]["task"]["metadata"]["helmWake"]["phase"] == "no_route"
+        assert not calls
+        ordinary = c.post("/admin/agents", headers=auth, json={"id": "testcrew"}).json()["key"]
+        assert "error" in send("claude-ragw", True, {"Authorization": "Bearer " + ordinary})
+        store.set_agent_pause("claude-ragw", True, 0, "admin")
+        assert send("claude-ragw", True)["result"]["task"]["metadata"]["helmWake"]["phase"] == "paused"
+        assert not calls
+        store.set_agent_pause("claude-ragw", False, 1, "admin")
+        task = send("claude-ragw", True)["result"]["task"]
+        assert task["metadata"]["helmWake"]["phase"] == "pending"
+        assert calls == ["role=claude-ragw task=" + task["id"]]
+        read = c.get("/tasks/" + task["id"], headers=auth).json()
+        assert read["metadata"]["helmWake"]["phase"] == "unconfirmed"
+        assert read["status"]["state"] == store.SUBMITTED
+        assert send("claude-ragw", True)["result"]["task"]["metadata"]["helmWake"]["phase"] == "budget"
+        assert len(calls) == 1
+        with sqlite3.connect(tmp_path / "hub.sqlite3") as db:
+            assert db.execute("SELECT COUNT(*) FROM spawns WHERE requested_by='system:helm-wake'").fetchone()[0] == 1
+
+
+def test_helm_wake_confirms_provider_and_reply_remains_on_task(monkeypatch, tmp_path):
+    from app import store, helm_wake, spawner
+
+    monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
+    monkeypatch.setenv("HUB_HELM_WAKE_ENABLED", "true")
+    monkeypatch.setenv("HUB_HELM_WAKE_ROLE", "claude-ragw")
+    monkeypatch.setenv("HUB_SPAWN_ENABLED", "true")
+    monkeypatch.setenv("HUB_SPAWN_ROUTES", "claude-ragw=https://api.anthropic.com/v1/claude_code/routines/trig_12345678/fire")
+    monkeypatch.setenv("HUB_SPAWN_TOKEN_CLAUDE_RAGW", "test-provider-trigger-0123456789")
+    calls = []
+
+    def fire(*args):
+        calls.append(args[2])
+        return {"claude_code_session_url": "https://claude.ai/test"}
+
+    monkeypatch.setattr(spawner, "_post_fire", fire)
+    store.init()
+    store.ensure_agent("claude-ragw")
+    task = store.create_task("admin", "claude-ragw", {"parts": [{"text": "Question"}]},
+                             skill=helm_wake.SKILL, metadata={"helmWakeRequested": True})
+    _, wake = helm_wake.prepare(task)
+    assert wake
+    assert helm_wake.prepare(task)[1] is None
+    helm_wake.send(wake)
+    helm_wake.send(wake)
+    assert len(calls) == 1
+    received = store.get_task(task["id"], "claude-ragw")
+    assert received["metadata"]["helmWake"]["phase"] == "sent"
+    store.claim(task["id"], "claude-ragw", 60)
+    store.post_event(task["id"], "claude-ragw", state=store.COMPLETED, message={"parts": [{"text": "Reply"}]})
+    assert store.get_task(task["id"], "admin", admin=True)["history"][-1]["parts"] == [{"text": "Reply"}]

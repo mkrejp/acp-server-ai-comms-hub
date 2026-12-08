@@ -542,6 +542,7 @@ def reserve_spawn(
     active_window: int,
     max_per_hour: int,
     max_per_day: int,
+    helm_wake: bool = False,
 ) -> tuple[int | None, str]:
     """Atomically decide whether to start a run for ``role`` and reserve it.
 
@@ -554,6 +555,23 @@ def reserve_spawn(
     with tx() as conn:
         policy = _read_pace(conn)
         levers = policy["levers"]
+        if helm_wake:
+            t = _load(conn, task_id)
+            m = json.loads(t["metadata_json"])
+            if (t["from_agent"] != "admin" or t["to_agent"] != role or t["skill"] != "helm-message"
+                    or t["state"] != SUBMITTED or t["gate"] or m.get("helmWakeRequested") is not True):
+                return None, "held"
+            if conn.execute(
+                "SELECT 1 FROM spawns WHERE task_id=? AND requested_by=?", (task_id, requested_by)
+            ).fetchone():
+                return None, "duplicate"
+            # Every attempt, including a failure or unknown delivery, spends the canary allowance.
+            if conn.execute(
+                "SELECT 1 FROM spawns WHERE requested_by=? AND created_at>?", (requested_by, _ago(86400))
+            ).fetchone():
+                return None, "budget"
+            max_per_hour = min(max_per_hour, levers.get("maxHour", max_per_hour))
+            max_per_day = min(max_per_day, levers.get("maxDay", max_per_day))
         if levers.get("spawn") is False:
             return None, "disabled"
         if _agent_dispatch_blocked(policy, role):
@@ -595,11 +613,46 @@ def reserve_spawn(
                VALUES (?,?,?,?,?,?)""",
             (role, task_id, requested_by, "pending", ts, ts),
         )
+        if helm_wake:
+            _write_helm_wake(conn, task_id, "pending")
         _event(conn, task_id, "hub", "spawn_reserved", {"role": role})
         return cur.lastrowid, "reserved"
 
 
-def finish_spawn(seq: int, task_id: str, *, ok: bool, detail: str, session_url: str | None, session_id: str | None) -> dict:
+def _write_helm_wake(conn, task_id: str, phase: str) -> None:
+    task = _load(conn, task_id)
+    meta = json.loads(task["metadata_json"])
+    meta["helmWake"] = {"phase": phase, "at": now()}
+    conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
+
+
+def set_helm_wake(task_id: str, phase: str) -> dict:
+    with tx() as conn:
+        _write_helm_wake(conn, task_id, phase)
+        return _task_dict(conn, _load(conn, task_id))
+
+
+def begin_helm_wake(seq: int, task_id: str, role: str) -> str:
+    with tx() as conn:
+        reservation = conn.execute(
+            "SELECT status, detail FROM spawns WHERE seq=? AND task_id=? AND role=? AND requested_by=?",
+            (seq, task_id, role, "system:helm-wake"),
+        ).fetchone()
+        if not reservation or reservation["status"] != "pending" or reservation["detail"] is not None:
+            return "duplicate"
+        t = _load(conn, task_id)
+        policy = _read_pace(conn)
+        levers = policy["levers"]
+        if (t["state"] != SUBMITTED or t["gate"] or levers.get("spawn") is not True
+                or min(levers.get("maxHour", 0), levers.get("maxDay", 0)) <= 0
+                or _agent_dispatch_blocked(policy, role)):
+            return "held"
+        conn.execute("UPDATE spawns SET detail='dispatching' WHERE seq=?", (seq,))
+        return "go"
+
+
+def finish_spawn(seq: int, task_id: str, *, ok: bool, detail: str, session_url: str | None,
+                 session_id: str | None, helm_status: str | None = None) -> dict:
     """Record the fire result; on success, put the session link on the task."""
     ts = now()
     with tx() as conn:
@@ -612,6 +665,8 @@ def finish_spawn(seq: int, task_id: str, *, ok: bool, detail: str, session_url: 
             meta = json.loads(t["metadata_json"])
             meta["claudeSession"] = {"url": session_url, "id": session_id, "startedAt": ts}
             conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
+        if helm_status is not None:
+            _write_helm_wake(conn, task_id, helm_status)
         _event(conn, task_id, "hub", "spawned" if ok else "spawn_failed", {"detail": detail[:300], "url": session_url})
         return _task_dict(conn, _load(conn, task_id))
 
