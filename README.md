@@ -144,3 +144,18 @@ See [Fleet Directory / ACL](docs/fleet-acl.md) for the opt-in policy and its rol
 The optional [Documentator pilot](docs/documentator-pilot.md) keeps the existing
 `grokdocs` identity and drafts from explicitly public sources on demand. It is
 disabled by default and has no polling loop.
+
+### Optional wake for Helm messages
+
+Helm's **Send** always queues the message without a provider call. **Send & wake** is opt-in.
+Once the Hub and Helm are deployed, an operator can configure one existing Claude trigger:
+set HUB_HELM_WAKE_ENABLED=true and HUB_HELM_WAKE_ROLE to that exact role ID in the Hub.
+The existing HUB_SPAWN_ENABLED switch, configured route/token and pace limits still apply.
+The Helm deployment separately allowlists the role and operator email. Grok and unconfigured roles
+stay queue-only. Verify the selected role's saved prompt can fetch and reply to a Helm task before enabling.
+
+The Hub queues the message before contacting the provider. It reserves at most one Helm wake attempt
+per rolling 24 hours, counting failed and uncertain calls as well, and skips agents with active runs.
+The provider receives the role and task ID, not the message text. There is no automatic paid retry,
+other-recipient fallback, polling service, or new approval authority. A worker claims and replies
+to the existing task with its own identity.

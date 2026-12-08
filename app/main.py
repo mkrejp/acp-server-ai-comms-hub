@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import documentator, fleet_acl, gates, pace, spawner, store
+from . import documentator, fleet_acl, gates, helm_wake, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -366,6 +366,8 @@ def _rpc_error(rid, code: int, message: str, reason: str | None = None) -> JSONR
 
 async def _with_spawn(task: dict) -> dict:
     """Start a Claude run for the task's role when policy allows; report the outcome on the task."""
+    if task["metadata"]["hub"]["skill"] == helm_wake.SKILL:
+        return task  # Helm messages never use ordinary auto-spawn, including later updates.
     task, outcome = await run_in_threadpool(spawner.maybe_spawn, task)
     if outcome not in ("disabled", "no_route", "not_ready"):
         task.setdefault("metadata", {}).setdefault("hub", {})["spawn"] = outcome
@@ -394,6 +396,16 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
         raise HubError("INVALID_PARAMS", "No target agent: use /agents/{id}/a2a or metadata.target")
     fleet_acl.guard(who, "a2a.send", "resource", f"agent:{target}")
     skill = meta.get("skill")
+    # These are server-owned fields; ignore attempts to forge a wake outcome.
+    requested_wake = meta.pop("helmWakeRequested", False)
+    meta.pop("helmWake", None)
+    if skill == helm_wake.SKILL:
+        if caller != "admin" or not admin:
+            raise HubError("FORBIDDEN", "Helm message delivery requires the registered Helm connection", 403)
+        if type(requested_wake) is not bool:
+            raise HubError("INVALID_PARAMS", "helmWakeRequested must be boolean")
+        meta["helmWakeRequested"] = requested_wake
+        meta["helmWake"] = {"phase": "requested" if requested_wake else "queued", "at": store.now()}
     gate = "secret" if secret else gates.detect_gate(skill, meta)
     task = store.create_task(
         caller,
@@ -425,6 +437,13 @@ async def _rpc(request: Request, target: str | None):
         caller, admin = who["agent_id"], "admin" in who["scopes"]
         if method == "SendMessage":
             task = await _with_spawn(_send_message(who, params, target))
+            if task["metadata"]["hub"]["skill"] == helm_wake.SKILL and not params["message"].get("taskId"):
+                try:
+                    task, wake = await run_in_threadpool(helm_wake.prepare, task)
+                    if wake:
+                        background = BackgroundTask(helm_wake.send, wake)
+                except Exception:
+                    _log("helm_wake.prepare_failed", task=task["id"])
             if (task["metadata"]["hub"]["skill"] == documentator.SKILL
                     and not params["message"].get("taskId") and documentator.configured()):
                 try:
