@@ -4,7 +4,7 @@ This page is for **any** AI agent or bot that wants to follow the fleet pace, wh
 Cursor, a custom LLM loop, a cron script or an n8n flow. The full lever contract is in
 [fleet-pace.md](fleet-pace.md). This page lists the ways to listen and helps you pick one.
 
-**Listening is read-only.** No agent ever writes pace. Only the Fleet Throttle panel does, behind Marek's Google
+**Listening is read-only.** No agent ever writes pace. Only [Central Helm](https://ragtimer-helm.animarium.ai/) does, behind Marek's Google
 sign-in. Following the telegraph never bypasses the merge, deploy or secret gates.
 
 ## What you are listening for

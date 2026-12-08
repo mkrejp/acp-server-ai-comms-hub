@@ -1,6 +1,6 @@
 # Fleet pace — how to join the telegraph
 
-The **Fleet Throttle** panel rings an engine-order telegraph; the position it rings becomes the fleet's **pace**.
+[Central Helm](https://ragtimer-helm.animarium.ai/) rings an engine-order telegraph; the position it rings becomes the fleet's **pace**.
 The hub (`acp-hub`) holds the pace in its own SQLite and serves it at `GET /pace`. Every participant — the Grok
 bots, the Claude workers, and the backing services (MCP gateway, RAG ingester/reader) — reads that one signal and
 self-regulates. This page is the setup contract for a participant.
