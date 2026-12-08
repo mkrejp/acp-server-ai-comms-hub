@@ -189,7 +189,7 @@ def test_paused_worker_can_drain_but_cannot_start_new_work(c):
     assert c.get("/admin/agents/pause").status_code == 401
     snapshot = c.get(f"/admin/agents/{worker}/pause", headers=A).json()
     assert snapshot["agents"] == [{"agent": worker, "name": worker, "paused": True,
-                                   "activeLeases": 1, "pendingSpawns": 0}]
+                                   "activeLeases": 1, "pendingSpawns": 0, "commandVersion": 1, "ack": None}]
     with pytest.raises(store.HubError, match="paused for new work"):
         store.claim(queued, worker, 60)
     with pytest.raises(store.HubError, match="paused for new work"):
@@ -216,16 +216,16 @@ def test_worker_and_relay_receive_policy_without_waking_workers(c, env, global_p
     paused = c.post(path, headers=A, json={"paused": True, "expectedVersion": ring["version"]}).json()
 
     own = c.get("/agents/me/pause", headers=worker)
-    assert own.json()["agents"] == [{"agent": "worker", "paused": True}]
+    assert own.json()["agents"] == [{"agent": "worker", "paused": True, "commandVersion": paused["version"]}]
     assert own.json()["globalPace"] == global_pace
     assert c.get("/agents/me/pause", headers={**worker, "If-None-Match": own.headers["etag"]}).status_code == 304
-    assert {"agent": "worker", "paused": True} in c.get("/agents/pause-feed", headers=relay).json()["agents"]
+    assert {"agent": "worker", "paused": True, "commandVersion": paused["version"]} in c.get("/agents/pause-feed", headers=relay).json()["agents"]
     assert c.get("/pace", headers=R).json()["globalPace"] == global_pace
 
     resumed = c.post(path, headers=A, json={"paused": False, "expectedVersion": paused["version"]}).json()
     feed = c.get("/agents/pause-feed", headers=relay).json()
     assert feed["version"] == resumed["version"] and feed["globalPace"] == global_pace
-    assert {"agent": "worker", "paused": False} in feed["agents"]
+    assert {"agent": "worker", "paused": False, "commandVersion": resumed["version"]} in feed["agents"]
     assert store.spawn_stats()["last24h"] == []
 
 
@@ -313,3 +313,25 @@ def test_acks_are_admin_only(c):
     assert c.get("/admin/pace/acks").status_code == 401
     assert c.get("/admin/pace/acks", headers=R).status_code == 401       # a read key is not an agent identity
     assert c.get("/admin/pace/acks", headers={"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "grokkapitan"}).status_code == 403
+
+
+def test_agent_ack_reports_runtime_context_and_feedback(c):
+    worker = {"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "worker"}
+    path = "/agents/me/pause/ack"
+    c.get("/agents/me/pause", headers=worker)
+    command = "/admin/agents/worker/pause"
+    assert c.post(command, headers=A, json={"paused": True, "expectedVersion": 0}).status_code == 200
+    report = {"commandVersion": 1, "model": "example-model", "contextWindowTokens": 200000,
+              "contextUsedPercent": 37.5, "message": "Concern: a long-running task is still draining."}
+    assert c.post(path, headers=R, json=report).status_code == 401
+    assert c.post(path, headers=worker, json={**report, "contextUsedPercent": 101}).status_code == 400
+    assert c.post(path, headers={**worker, "X-Act-As": "other"}, json=report).status_code == 409
+    ack = c.post(path, headers=worker, json=report)
+    assert ack.status_code == 200
+    assert {key: ack.json()[key] for key in report} == report
+    c.post("/admin/pace", headers=A, json={"pace": "stop"})
+    row = c.get("/admin/agents/worker/pause", headers=A).json()["agents"][0]
+    assert row["ack"] == ack.json() and row["commandVersion"] == 1
+    assert c.post(command, headers=A, json={"paused": False, "expectedVersion": 2}).status_code == 200
+    assert c.post(path, headers=worker, json=report).status_code == 409
+    assert c.get("/admin/agents/worker/pause", headers=A).json()["agents"][0]["ack"] is None

@@ -632,26 +632,48 @@ async def admin_set_pace(request: Request):
     return JSONResponse(saved)
 
 
-def _pause_policy_response(request: Request, policy: dict, agents: list[str], *, conditional: bool = True) -> Response:
-    levers = policy["levers"]
-    paused = set(levers["pausedAgents"])
-    etag = f'"{policy["version"]}"'
+def _pause_policy_response(request: Request, snapshot: dict, *, conditional: bool = True) -> Response:
+    etag = f'"{snapshot["version"]}"'
     headers = {"ETag": etag, "Cache-Control": "private, no-store"}
     if conditional and request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=headers)
     return JSONResponse({
-        "version": policy["version"],
-        "globalPace": pace.name_for({**levers, "pausedAgents": []}),
-        "spawningAllowedByPace": levers.get("spawn") is not False,
-        "agents": [{"agent": agent, "paused": agent in paused} for agent in agents],
+        "version": snapshot["version"],
+        "globalPace": snapshot["globalPace"],
+        "spawningAllowedByPace": snapshot["spawningAllowedByPace"],
+        "agents": [{key: row[key] for key in ("agent", "paused", "commandVersion")} for row in snapshot["agents"]],
     }, headers=headers)
 
 
 @endpoint
 async def own_pause_policy(request: Request):
     caller = _caller(request)["agent_id"]
-    policy = pace.current(store.get_pace())
-    return _pause_policy_response(request, policy, [caller])
+    snapshot = await run_in_threadpool(store.agent_pause_snapshot, caller)
+    return _pause_policy_response(request, snapshot)
+
+
+@endpoint
+async def own_pause_ack(request: Request):
+    caller = _caller(request)["agent_id"]
+    body = await _json(request)
+    version = body.get("commandVersion")
+    model, window = body.get("model"), body.get("contextWindowTokens")
+    usage, message = body.get("contextUsedPercent"), body.get("message")
+    if type(version) is not int or version < 1:
+        raise HubError("INVALID_PARAMS", "commandVersion must be a positive integer")
+    if model is not None and (not isinstance(model, str) or not model.strip() or len(model) > 120):
+        raise HubError("INVALID_PARAMS", "model must be 1–120 characters")
+    if window is not None and (type(window) is not int or not 1 <= window <= 100_000_000):
+        raise HubError("INVALID_PARAMS", "contextWindowTokens must be a positive token count")
+    if usage is not None and (type(usage) not in (int, float) or not 0 <= usage <= 100):
+        raise HubError("INVALID_PARAMS", "contextUsedPercent must be between 0 and 100")
+    if message is not None and (not isinstance(message, str) or len(message) > 500):
+        raise HubError("INVALID_PARAMS", "message must be at most 500 characters")
+    safe, _ = gates.redact_message({"metadata": {"model": model, "message": message}})
+    receipt = await run_in_threadpool(store.acknowledge_agent_pause, caller, version, {
+        **safe["metadata"], "contextWindowTokens": window, "contextUsedPercent": usage,
+    })
+    return JSONResponse(receipt, headers={"Cache-Control": "no-store"})
 
 
 @endpoint
@@ -660,12 +682,9 @@ async def relay_pause_policy(request: Request):
     relays = os.environ.get("HUB_PAUSE_RELAY_AGENTS", "").replace(",", " ").split()
     if who["agent_id"] not in relays and "admin" not in who["scopes"]:
         raise HubError("FORBIDDEN", "Pause relay access required", 403)
-    policy = pace.current(store.get_pace())
-    # Include previously paused agents after resume so a relay can deliver it.
-    agents = [agent["id"] for agent in store.list_agents()
-              if agent["id"] != "admin" and agent["id"] == agent["id"].lower()]
-    # Roster changes do not increment the pace version; always return the roster.
-    return _pause_policy_response(request, policy, agents, conditional=False)
+    snapshot = await run_in_threadpool(store.agent_pause_snapshot)
+    # Roster changes do not increment the pace version.
+    return _pause_policy_response(request, snapshot, conditional=False)
 
 
 @endpoint
@@ -740,6 +759,7 @@ routes = [
     Route("/admin/agents", admin_upsert_agent, methods=["POST"]),
     Route("/admin/agents/{agent_id}/revoke", admin_revoke, methods=["POST"]),
     Route("/agents/me/pause", own_pause_policy),
+    Route("/agents/me/pause/ack", own_pause_ack, methods=["POST"]),
     Route("/agents/pause-feed", relay_pause_policy),
     Route("/admin/agents/pause", admin_agent_pause_status),
     Route("/admin/agents/{agent_id}/pause", admin_agent_pause_status),

@@ -135,6 +135,12 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at  TEXT NOT NULL,
     updated_by  TEXT
 );
+CREATE TABLE IF NOT EXISTS agent_pause_receipts (
+    agent_id TEXT PRIMARY KEY,
+    command_version INTEGER NOT NULL,
+    receipt_json TEXT
+);
+
 CREATE TABLE IF NOT EXISTS pace_acks (
     agent_id         TEXT PRIMARY KEY,
     last_seen_at     TEXT NOT NULL,        -- last GET /pace or ack from this agent (self-reported id)
@@ -200,6 +206,11 @@ def init() -> None:
     with connect() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
+        policy = _read_pace(conn)
+        conn.executemany(
+            'INSERT OR IGNORE INTO agent_pause_receipts(agent_id, command_version) VALUES (?, ?)',
+            [(agent, policy["version"]) for agent in policy["levers"]["pausedAgents"] if policy["version"] > 0],
+        )
 
 
 # --- settings (fleet pace and other runtime config) --------------------------
@@ -264,6 +275,13 @@ def update_pace(update: Callable[[dict], dict], updated_by: str | None = None) -
                  updated_at=excluded.updated_at, updated_by=excluded.updated_by""",
             (PACE_KEY, json.dumps(doc), now(), updated_by),
         )
+        before = set(previous["levers"]["pausedAgents"])
+        after = set(doc["levers"].get("pausedAgents", []))
+        conn.executemany(
+            """INSERT INTO agent_pause_receipts(agent_id, command_version) VALUES (?, ?)
+               ON CONFLICT(agent_id) DO UPDATE SET command_version=excluded.command_version, receipt_json=NULL""",
+            [(agent, doc["version"]) for agent in before ^ after],
+        )
     return doc
 
 
@@ -292,13 +310,14 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
         conn.execute("BEGIN")
         policy = _read_pace(conn)
         rows = conn.execute(
-            """SELECT a.id, a.display_name,
+            """SELECT a.id, a.display_name, r.command_version, r.receipt_json,
                       (SELECT COUNT(*) FROM tasks t
                        WHERE t.to_agent=a.id AND t.state=? AND t.lease_owner=a.id
                          AND t.lease_until>=?) AS leases,
                       (SELECT COUNT(*) FROM spawns s
                        WHERE s.role=a.id AND s.status='pending') AS pending
-               FROM agents a WHERE a.id != 'admin' AND (? IS NULL OR a.id=?) ORDER BY a.id""",
+               FROM agents a LEFT JOIN agent_pause_receipts r ON r.agent_id=a.id
+               WHERE a.id != 'admin' AND (? IS NULL OR a.id=?) ORDER BY a.id""",
             (WORKING, observed_at, agent, agent),
         ).fetchall()
     rows = [row for row in rows if row["id"] == row["id"].lower()]
@@ -308,12 +327,27 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
     return {
         "version": policy["version"],
         "observedAt": observed_at,
+        "globalPace": pace.name_for({**policy["levers"], "pausedAgents": []}),
         "spawningAllowedByPace": policy["levers"].get("spawn") is not False,
         "agents": [{
             "agent": row["id"], "name": row["display_name"], "paused": row["id"] in paused,
             "activeLeases": row["leases"], "pendingSpawns": row["pending"],
+            "commandVersion": row["command_version"],
+            "ack": json.loads(row["receipt_json"]) if row["receipt_json"] else None,
         } for row in rows],
     }
+
+
+def acknowledge_agent_pause(agent: str, version: int, details: dict) -> dict:
+    receipt = {**details, "receivedAt": now(), "commandVersion": version}
+    with tx() as conn:
+        result = conn.execute(
+            "UPDATE agent_pause_receipts SET receipt_json=? WHERE agent_id=? AND command_version=?",
+            (json.dumps(receipt), agent, version),
+        )
+        if not result.rowcount:
+            raise HubError("STALE_POLICY", "No current agent command at that version", 409)
+    return receipt
 
 
 MAX_PACE_ACK_AGENTS = 200   # self-reported ids: cap the table so a shared read key cannot grow it forever
