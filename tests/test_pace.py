@@ -190,6 +190,7 @@ def test_paused_worker_can_drain_but_cannot_start_new_work(c):
     assert store.mailbox(worker)["inbox"] == []
     assert c.get("/admin/agents/pause").status_code == 401
     snapshot = c.get(f"/admin/agents/{worker}/pause", headers=A).json()
+    assert snapshot["agents"][0].pop("lastSeenAt") == store.get_agent(worker)["lastSeenAt"]
     assert snapshot["agents"] == [{"agent": worker, "name": worker, "kind": "agent", "paused": True,
                                    "activeLeases": 1, "pendingSpawns": 0, "commandVersion": 1, "ack": None, "controllable": True}]
     with pytest.raises(store.HubError, match="paused for new work"):

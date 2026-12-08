@@ -21,7 +21,9 @@ from starlette.routing import Route
 
 from starlette.concurrency import run_in_threadpool
 
-from . import fleet_acl, gates, pace, spawner, store
+from starlette.background import BackgroundTask
+
+from . import documentator, fleet_acl, gates, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -417,11 +419,23 @@ async def _rpc(request: Request, target: str | None):
     method = METHOD_ALIASES.get(body["method"], body["method"])
     legacy = body["method"] in METHOD_ALIASES
     params = body.get("params") or {}
+    background = None
     try:
         who = _caller(request)
         caller, admin = who["agent_id"], "admin" in who["scopes"]
         if method == "SendMessage":
             task = await _with_spawn(_send_message(who, params, target))
+            if (task["metadata"]["hub"]["skill"] == documentator.SKILL
+                    and not params["message"].get("taskId") and documentator.configured()):
+                try:
+                    job, disposition = await run_in_threadpool(documentator.reserve, task["id"])
+                    if job:
+                        background = BackgroundTask(documentator.run, job)
+                        task = store.get_task(task["id"], caller, admin)
+                except Exception:
+                    _log("documentator.reserve_failed", task=task["id"])
+                    disposition = "internal_error"
+                task["metadata"]["hub"]["documentator"] = disposition
             result = {**task, "kind": "task"} if legacy else {"task": task}
         elif method == "GetTask":
             fleet_acl.guard(who, "a2a.get", "resource", f"a2a:{params.get('id', '')}")
@@ -450,7 +464,7 @@ async def _rpc(request: Request, target: str | None):
             return JSONResponse({"error": {"code": e.code, "message": e.message}}, status_code=401)
         code = RPC_CODES.get(e.code, -32603 if e.status >= 500 else -32600)
         return _rpc_error(rid, code, e.message, e.code)
-    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": result})
+    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": result}, background=background)
 
 
 async def rpc_hub(request: Request):
@@ -549,6 +563,17 @@ async def approval(request: Request):
     task = await _with_spawn(task)
     _log("task.approval", task=task["id"], by=who["agent_id"], decision=data.get("decision"))
     return JSONResponse(task)
+
+
+@endpoint
+async def documentator_retry(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    task_id = request.path_params["task_id"]
+    job, disposition = await run_in_threadpool(documentator.reserve, task_id)
+    return JSONResponse({"taskId": task_id, "documentator": disposition},
+                        status_code=202 if job else 409,
+                        background=BackgroundTask(documentator.run, job) if job else None)
 
 
 # --- admin ------------------------------------------------------------------------
@@ -755,6 +780,10 @@ async def relay_pause_policy(request: Request):
 async def admin_agent_pause_status(request: Request):
     _require(_caller(request), "admin")
     snapshot = await run_in_threadpool(store.agent_pause_snapshot, request.path_params.get("agent_id"))
+    if documentator.configured():
+        for agent in snapshot["agents"]:
+            if agent["agent"] == documentator.ROLE:
+                agent["onDemand"] = True
     return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
 
@@ -785,6 +814,7 @@ async def healthz(request: Request):
 async def lifespan(app):
     store.init()
     fleet_acl.init()
+    documentator.init()
     roster, bad = _known_agents()
     if not any(agent == BOOKIE_AGENT_ID for agent, _ in roster):
         roster.append((BOOKIE_AGENT_ID, "codex"))
@@ -824,6 +854,7 @@ routes = [
     Route("/agents/{agent_id}/a2a", rpc_agent, methods=["POST"]),
     Route("/mailbox", mailbox),
     Route("/tasks/{task_id}", task_get),
+    Route("/admin/documentator/{task_id}/retry", documentator_retry, methods=["POST"]),
     Route("/tasks/{task_id}/claim", claim, methods=["POST"]),
     Route("/tasks/{task_id}/events", events, methods=["POST"]),
     Route("/tasks/{task_id}/approval", approval, methods=["POST"]),

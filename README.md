@@ -138,3 +138,9 @@ Agents acknowledge with `POST /agents/me/pause/ack` after receiving their curren
 ### Fleet identity and access
 
 See [Fleet Directory / ACL](docs/fleet-acl.md) for the opt-in policy and its rollout gates.
+
+### Documentator on-demand pilot
+
+The optional [Documentator pilot](docs/documentator-pilot.md) keeps the existing
+`grokdocs` identity and drafts from explicitly public sources on demand. It is
+disabled by default and has no polling loop.
