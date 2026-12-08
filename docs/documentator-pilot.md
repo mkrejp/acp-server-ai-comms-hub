@@ -12,10 +12,13 @@ It has no repo, deploy, publish, network tools, RAG write or approval permission
    provider-side spend limit. Set the key as sealed `HUB_DOCUMENTATOR_XAI_KEY` in Railway. Do not copy
    an existing shared billing credential. Verify rates and model availability before turning it on.
 3. Set `HUB_DOCUMENTATOR_SENDERS` to an exact allowlist of approved A2A identities. Start with one.
-   Set `HUB_DOCUMENTATOR_ENABLED=true`. The pilot refuses to run when fleet ACL mode is shadow or enforce;
+   For the first canary, set `HUB_DOCUMENTATOR_DAY_CAP=1` and `HUB_DOCUMENTATOR_ENABLED=true`. The pilot refuses to run when fleet ACL mode is shadow or enforce;
    integrate a service principal and repeat the canary before using those modes.
 4. Send a small non-sensitive example to `POST /agents/grokdocs/a2a` with that identity's A2A credential:
    use `SendMessage`, ordinary text parts and `message.metadata: {"skill":"docs-pilot-v1","publicSource":true}`.
+   From MCP Dev Lodge, use `a2a_send` with `to=grokdocs` and `skill=docs-pilot-v1`, putting
+   `[public-source]` on the first line of the text followed by a newline and the public content.
+   The marker is an explicit opt-in; it is stripped before inference. Read back with `a2a_get`.
    The sender must already be authorized to disclose the source to xAI. Do not use board content, private
    material, or credentials. Read `GET /tasks/{id}` as the sender to verify the review-only artifact.
 5. Check the attempt log and provider usage. Try another task while individually paused and verify

@@ -201,3 +201,25 @@ def test_provider_contract(monkeypatch):
     monkeypatch.setenv("HUB_DOCUMENTATOR_XAI_KEY", "test")
     monkeypatch.setattr(worker, "build_opener", lambda *_: Opener())
     assert worker._generate("Public") == ("Draft", {"input_tokens": 19, "output_tokens": 1})
+
+
+def test_gateway_explicit_public_opt_in_and_one_call_limit(client, crew, monkeypatch):
+    sender, _, _, calls = crew
+    gateway_key = "gateway-test-123456789-abcdefghijklmnop"
+    monkeypatch.setenv("HUB_GATEWAY_KEY", gateway_key)
+    monkeypatch.setenv("HUB_DOCUMENTATOR_DAY_CAP", "1")
+    path = "/agents/grokdocs/a2a"
+
+    def send_through_gateway(text):
+        response = client.post(path, headers={**H(gateway_key), "X-Act-As": "dobbiedot"}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+            "params": {"message": msg(text, metadata={"skill": worker.SKILL})},
+        })
+        return response.json()["result"]["task"]
+
+    assert send_through_gateway("not public")["metadata"]["hub"]["documentator"] == "ineligible"
+    assert send(client, sender, public=False, text="[public-source]\nDo not send")["metadata"]["hub"]["documentator"] == "ineligible"
+    one = send_through_gateway("[public-source]\nPublic fixture")
+    assert get(client, sender, one)["status"]["state"] == store.COMPLETED
+    assert calls == ["Public fixture"]
+    assert send_through_gateway("[public-source]\nAnother fixture")["metadata"]["hub"]["documentator"] == "budget"

@@ -14,6 +14,7 @@ from . import fleet_acl, gates, store
 
 ROLE = "grokdocs"
 SKILL = "docs-pilot-v1"
+PUBLIC_SOURCE_MARKER = "[public-source]\n"
 MODEL = "grok-4.20-0309-non-reasoning"
 MAX_SOURCE_BYTES = 8000
 MAX_OUTPUT_TOKENS = 800
@@ -63,6 +64,13 @@ def _allowed_senders() -> set[str]:
     return {agent.strip() for agent in os.getenv("HUB_DOCUMENTATOR_SENDERS", "").split(",") if agent.strip()}
 
 
+def _day_cap() -> int:
+    try:
+        return max(0, min(MAX_CALLS_PER_24H, int(os.getenv("HUB_DOCUMENTATOR_DAY_CAP", MAX_CALLS_PER_24H))))
+    except ValueError:
+        return 0
+
+
 def _pace_allows(conn) -> bool:
     levers = store._read_pace(conn)["levers"]
     return (levers.get("spawn") is True
@@ -76,7 +84,6 @@ def reserve(task_id: str) -> tuple[Job | None, str]:
     with store.tx() as conn:
         task = store._load(conn, task_id)
         if (task["to_agent"] != ROLE or task["skill"] != SKILL or task["gate"]
-                or json.loads(task["metadata_json"]).get("publicSource") is not True
                 or task["from_agent"] not in _allowed_senders()):
             return None, "ineligible"
         ts = store.now()
@@ -106,7 +113,7 @@ def reserve(task_id: str) -> tuple[Job | None, str]:
         attempts = conn.execute(
             "SELECT COUNT(*) FROM documentator_attempts WHERE task_id=?", (task_id,)
         ).fetchone()[0]
-        if (hourly >= policy["maxHour"] or daily >= min(MAX_CALLS_PER_24H, policy["maxDay"])
+        if (hourly >= policy["maxHour"] or daily >= min(_day_cap(), policy["maxDay"])
                 or attempts >= MAX_ATTEMPTS):
             return None, "budget"
         # Resume from the original bounded request, not the whole transcript or new replies.
@@ -118,6 +125,12 @@ def reserve(task_id: str) -> tuple[Job | None, str]:
                             for p in parts):
             return None, "text_only"
         source = "\n".join(p["text"] for p in parts)
+        meta = json.loads(task["metadata_json"])
+        marked = source.startswith(PUBLIC_SOURCE_MARKER)
+        if meta.get("publicSource") is not True and ("publicSource" in meta or not marked):
+            return None, "ineligible"
+        if marked:
+            source = source.removeprefix(PUBLIC_SOURCE_MARKER)
         try:
             raw = source.encode("utf-8")
         except UnicodeError:
