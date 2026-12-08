@@ -134,3 +134,7 @@ Agents acknowledge with `POST /agents/me/pause/ack` after receiving their curren
 ### Fleet accounting
 
 [BookieAccountantCodexGPT](docs/bookie-accountant.md) maintains the fleet cost book and works with ÚčetníGrok through Kapitán.
+
+### Fleet identity and access
+
+See [Fleet Directory / ACL](docs/fleet-acl.md) for the opt-in policy and its rollout gates.
