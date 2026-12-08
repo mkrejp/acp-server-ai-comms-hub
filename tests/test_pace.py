@@ -152,6 +152,83 @@ def test_set_pace_is_admin_only_and_roundtrips(c):
     assert got["pace"] == "full" and got["setBy"] == "admin" and got["levers"]["chat"] is True
 
 
+def test_individual_pause_is_conditional_and_survives_global_pace(c):
+    from app import store
+
+    store.ensure_agent("groktester")
+    admin = {"Authorization": f"Bearer {ADMIN}"}
+    path = "/admin/agents/groktester/pause"
+    body = {"paused": True, "expectedVersion": 0}
+    assert c.post(path, json=body).status_code == 401
+    assert c.post("/admin/agents/unknown/pause", headers=admin, json=body).status_code == 404
+    result = c.post(path, headers=admin, json=body)
+    assert result.json()["levers"]["pausedAgents"] == ["groktester"]
+    assert result.json()["version"] == 1
+    assert c.post(path, headers=admin, json=body).status_code == 409
+    assert c.post(path, headers=admin, json={**body, "expectedVersion": 1}).json()["version"] == 1
+    ring = c.post("/admin/pace", headers=admin, json={"pace": "full"}).json()
+    assert ring["levers"]["pausedAgents"] == ["groktester"]
+    resumed = c.post(path, headers=admin, json={"paused": False, "expectedVersion": ring["version"]})
+    assert resumed.json()["levers"]["pausedAgents"] == []
+
+
+def test_paused_worker_can_drain_but_cannot_start_new_work(c):
+    from app import store
+
+    worker = "groktester"
+    store.ensure_agent("helm")
+    store.ensure_agent(worker)
+    message = {"role": "user", "parts": [{"text": "Test task"}]}
+    active = store.create_task("helm", worker, message)["id"]
+    queued = store.create_task("helm", worker, message)["id"]
+    store.claim(active, worker, 60)
+    store.set_agent_pause(worker, True, 0, "admin")
+
+    assert store.mailbox(worker)["paused"] is True
+    assert store.mailbox(worker)["inbox"] == []
+    assert c.get("/admin/agents/pause").status_code == 401
+    snapshot = c.get(f"/admin/agents/{worker}/pause", headers=A).json()
+    assert snapshot["agents"] == [{"agent": worker, "name": worker, "paused": True,
+                                   "activeLeases": 1, "pendingSpawns": 0}]
+    with pytest.raises(store.HubError, match="paused for new work"):
+        store.claim(queued, worker, 60)
+    with pytest.raises(store.HubError, match="paused for new work"):
+        store.post_event(queued, worker, state=store.WORKING)
+    assert store.reserve_spawn(worker, queued, "helm", active_window=60,
+                               max_per_hour=4, max_per_day=8) == (None, "paused")
+    store.claim(active, worker, 60)
+    assert store.post_event(active, worker, state=store.COMPLETED)["status"]["state"] == store.COMPLETED
+    assert store.agent_pause_snapshot(worker)["agents"][0]["activeLeases"] == 0
+
+
+@pytest.mark.parametrize("global_pace", ["stop", "standby"])
+def test_worker_and_relay_receive_policy_without_waking_workers(c, env, global_pace):
+    from app import store
+
+    env.setenv("HUB_PAUSE_RELAY_AGENTS", "relay")
+    worker = {"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "worker"}
+    relay = {**worker, "X-Act-As": "relay"}
+    assert c.get("/agents/me/pause", headers=R).status_code == 401
+    assert c.get("/agents/pause-feed", headers=worker).status_code == 403
+    ring = c.post("/admin/pace", headers=A, json={"pace": global_pace}).json()
+    path = "/admin/agents/worker/pause"
+    assert c.post(path, headers=relay, json={"paused": True, "expectedVersion": ring["version"]}).status_code == 403
+    paused = c.post(path, headers=A, json={"paused": True, "expectedVersion": ring["version"]}).json()
+
+    own = c.get("/agents/me/pause", headers=worker)
+    assert own.json()["agents"] == [{"agent": "worker", "paused": True}]
+    assert own.json()["globalPace"] == global_pace
+    assert c.get("/agents/me/pause", headers={**worker, "If-None-Match": own.headers["etag"]}).status_code == 304
+    assert {"agent": "worker", "paused": True} in c.get("/agents/pause-feed", headers=relay).json()["agents"]
+    assert c.get("/pace", headers=R).json()["globalPace"] == global_pace
+
+    resumed = c.post(path, headers=A, json={"paused": False, "expectedVersion": paused["version"]}).json()
+    feed = c.get("/agents/pause-feed", headers=relay).json()
+    assert feed["version"] == resumed["version"] and feed["globalPace"] == global_pace
+    assert {"agent": "worker", "paused": False} in feed["agents"]
+    assert store.spawn_stats()["last24h"] == []
+
+
 def test_set_pace_rejects_bad_body(c):
     r = c.post("/admin/pace", json={"pace": "ludicrous"}, headers={"Authorization": f"Bearer {ADMIN}"})
     assert r.status_code == 400

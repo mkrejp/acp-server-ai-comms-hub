@@ -18,7 +18,9 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+
+from . import pace
 
 # --- A2A v1.0 task states (wire values) ------------------------------------
 SUBMITTED = "TASK_STATE_SUBMITTED"
@@ -235,16 +237,27 @@ def get_pace() -> dict | None:
 def set_pace(doc: dict, updated_by: str | None = None) -> dict:
     """Store the pace doc with the next monotonically increasing ``version`` (set inside the
     transaction, so two rings can never share a version)."""
+    return update_pace(lambda previous: doc, updated_by)
+
+
+def _read_pace(conn: sqlite3.Connection) -> dict:
+    row = conn.execute("SELECT value_json FROM settings WHERE key=?", (PACE_KEY,)).fetchone()
+    try:
+        doc = json.loads(row["value_json"]) if row else None
+        current = pace.current(doc if isinstance(doc, dict) else None)
+        return {**current, "levers": {"pausedAgents": [], **current["levers"]}}
+    except (ValueError, TypeError):
+        return pace.default_doc()
+
+
+def update_pace(update: Callable[[dict], dict], updated_by: str | None = None) -> dict:
+    """Validate and merge with the current pace inside the write transaction."""
     with tx() as conn:
-        row = conn.execute("SELECT value_json FROM settings WHERE key=?", (PACE_KEY,)).fetchone()
-        prev = 0
-        if row:
-            try:
-                prev_doc = json.loads(row["value_json"])
-                prev = int(prev_doc.get("version") or 0) if isinstance(prev_doc, dict) else 0
-            except (ValueError, TypeError):
-                prev = 0
-        doc = {**doc, "version": prev + 1}
+        previous = _read_pace(conn)
+        doc = update(previous)
+        if doc is previous:
+            return previous
+        doc = {**doc, "version": previous["version"] + 1}
         conn.execute(
             """INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?)
                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
@@ -252,6 +265,55 @@ def set_pace(doc: dict, updated_by: str | None = None) -> dict:
             (PACE_KEY, json.dumps(doc), now(), updated_by),
         )
     return doc
+
+
+def set_agent_pause(agent: str, paused: bool, version: int, by: str) -> dict:
+    if agent == "admin" or agent != agent.lower() or get_agent(agent) is None:
+        raise HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
+
+    def update(previous: dict) -> dict:
+        if previous["version"] != version:
+            raise HubError("STALE_POLICY", "Refresh agent policy before sending changes", 409)
+        agents = set(previous["levers"]["pausedAgents"])
+        if (agent in agents) == paused:
+            return previous
+        if paused:
+            agents.add(agent)
+        else:
+            agents.discard(agent)
+        return pace.validate({"levers": {"pausedAgents": sorted(agents)}}, by=by, previous=previous)
+
+    return update_pace(update, by)
+
+
+def agent_pause_snapshot(agent: str | None = None) -> dict:
+    observed_at = now()
+    with connect() as conn:
+        conn.execute("BEGIN")
+        policy = _read_pace(conn)
+        rows = conn.execute(
+            """SELECT a.id, a.display_name,
+                      (SELECT COUNT(*) FROM tasks t
+                       WHERE t.to_agent=a.id AND t.state=? AND t.lease_owner=a.id
+                         AND t.lease_until>=?) AS leases,
+                      (SELECT COUNT(*) FROM spawns s
+                       WHERE s.role=a.id AND s.status='pending') AS pending
+               FROM agents a WHERE a.id != 'admin' AND (? IS NULL OR a.id=?) ORDER BY a.id""",
+            (WORKING, observed_at, agent, agent),
+        ).fetchall()
+    rows = [row for row in rows if row["id"] == row["id"].lower()]
+    if agent is not None and not rows:
+        raise HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
+    paused = set(policy["levers"]["pausedAgents"])
+    return {
+        "version": policy["version"],
+        "observedAt": observed_at,
+        "spawningAllowedByPace": policy["levers"].get("spawn") is not False,
+        "agents": [{
+            "agent": row["id"], "name": row["display_name"], "paused": row["id"] in paused,
+            "activeLeases": row["leases"], "pendingSpawns": row["pending"],
+        } for row in rows],
+    }
 
 
 MAX_PACE_ACK_AGENTS = 200   # self-reported ids: cap the table so a shared read key cannot grow it forever
@@ -422,6 +484,11 @@ def reserve_spawn(
     ts = now()
     window_start = _ago(active_window)
     with tx() as conn:
+        levers = _read_pace(conn)["levers"]
+        if levers.get("spawn") is False:
+            return None, "disabled"
+        if role in levers["pausedAgents"]:
+            return None, "paused"
         live_lease = conn.execute(
             "SELECT 1 FROM tasks WHERE to_agent=? AND state=? AND lease_until > ? LIMIT 1",
             (role, WORKING, ts),
@@ -684,12 +751,14 @@ def list_tasks(
 def mailbox(caller: str, can_approve: bool = False, since: str | None = None) -> dict:
     ts = now()
     with connect() as conn:
+        paused = caller in _read_pace(conn)["levers"]["pausedAgents"]
         def q(sql, args):
             return [_task_dict(conn, r, history_length=3) for r in conn.execute(sql, args)]
 
         out = {
             "now": ts,
-            "inbox": q(
+            "paused": paused,
+            "inbox": [] if paused else q(
                 """SELECT * FROM tasks WHERE to_agent=? AND
                    (state=? OR (state=? AND (lease_until IS NULL OR lease_until < ?)))
                    ORDER BY created_at""",
@@ -712,11 +781,13 @@ def mailbox(caller: str, can_approve: bool = False, since: str | None = None) ->
 
 
 def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
-    ts = now()
     with tx() as conn:
+        ts = now()
         t = _load(conn, task_id)
         if t["to_agent"] != caller:
             raise HubError("FORBIDDEN", "Only the recipient can claim a task", 403)
+        if caller in _read_pace(conn)["levers"]["pausedAgents"] and not _live_lease(t, caller, ts):
+            raise HubError("AGENT_PAUSED", "Agent is paused for new work", 409)
         lease_free = t["lease_until"] is None or t["lease_until"] < ts or t["lease_owner"] == caller
         if not (t["state"] == SUBMITTED or (t["state"] == WORKING and lease_free)):
             raise HubError("TASK_NOT_CLAIMABLE", f"Task is {t['state']}", 409)
@@ -726,6 +797,11 @@ def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
         )
         _event(conn, task_id, caller, "claimed", {"leaseSeconds": lease_seconds})
         return _task_dict(conn, _load(conn, task_id))
+
+
+def _live_lease(task: sqlite3.Row, caller: str, ts: str) -> bool:
+    return (task["state"] == WORKING and task["lease_owner"] == caller
+            and task["lease_until"] is not None and task["lease_until"] >= ts)
 
 
 def post_event(
@@ -739,8 +815,8 @@ def post_event(
     secret_found: bool = False,
 ) -> dict:
     """Progress from the worker, or a reply from the requester."""
-    ts = now()
     with tx() as conn:
+        ts = now()
         t = _load(conn, task_id)
         if not _visible(t, caller, admin):
             raise HubError("TASK_NOT_FOUND", "Task not found", 404)
@@ -748,6 +824,9 @@ def post_event(
             raise HubError("TASK_TERMINAL", f"Task is already {t['state']}", 409)
         is_worker = caller == t["to_agent"] or admin
         is_requester = caller == t["from_agent"]
+        if (not admin and caller == t["to_agent"] and (state or artifact)
+                and caller in _read_pace(conn)["levers"]["pausedAgents"] and not _live_lease(t, caller, ts)):
+            raise HubError("AGENT_PAUSED", "Agent is paused for new work", 409)
         new_state = t["state"]
         new_gate = t["gate"]
         clear_lease = False

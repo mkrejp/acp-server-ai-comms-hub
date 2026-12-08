@@ -560,6 +560,7 @@ async def pace_get(request: Request):
     if not _pace_reader_ok(request):
         raise HubError("UNAUTHENTICATED", "Missing or invalid key", 401)
     doc = pace.current(store.get_pace())
+    doc["globalPace"] = pace.name_for({**doc["levers"], "pausedAgents": []})
     agent = (request.headers.get("x-agent-id") or "").strip().lower()
     if pace._valid_agent_id(agent):
         applied = _int_or_none(request.headers.get("x-pace-version"))
@@ -621,12 +622,75 @@ async def admin_set_pace(request: Request):
     _require(who, "admin")
     data = await _json(request)
     try:
-        doc = pace.validate(data, by=who["agent_id"], previous=store.get_pace())
+        saved = store.update_pace(
+            lambda previous: pace.validate(data, by=who["agent_id"], previous=previous), who["agent_id"]
+        )
     except pace.PaceError as e:
         raise HubError("INVALID_PARAMS", str(e))
-    saved = store.set_pace(doc, who["agent_id"])
     _log("pace.set", pace=saved["pace"], by=who["agent_id"])
     await run_in_threadpool(pace.audit, saved)  # best-effort GitHub audit, never raises
+    return JSONResponse(saved)
+
+
+def _pause_policy_response(request: Request, policy: dict, agents: list[str], *, conditional: bool = True) -> Response:
+    levers = policy["levers"]
+    paused = set(levers["pausedAgents"])
+    etag = f'"{policy["version"]}"'
+    headers = {"ETag": etag, "Cache-Control": "private, no-store"}
+    if conditional and request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return JSONResponse({
+        "version": policy["version"],
+        "globalPace": pace.name_for({**levers, "pausedAgents": []}),
+        "spawningAllowedByPace": levers.get("spawn") is not False,
+        "agents": [{"agent": agent, "paused": agent in paused} for agent in agents],
+    }, headers=headers)
+
+
+@endpoint
+async def own_pause_policy(request: Request):
+    caller = _caller(request)["agent_id"]
+    policy = pace.current(store.get_pace())
+    return _pause_policy_response(request, policy, [caller])
+
+
+@endpoint
+async def relay_pause_policy(request: Request):
+    who = _caller(request)
+    relays = os.environ.get("HUB_PAUSE_RELAY_AGENTS", "").replace(",", " ").split()
+    if who["agent_id"] not in relays and "admin" not in who["scopes"]:
+        raise HubError("FORBIDDEN", "Pause relay access required", 403)
+    policy = pace.current(store.get_pace())
+    # Include previously paused agents after resume so a relay can deliver it.
+    agents = [agent["id"] for agent in store.list_agents()
+              if agent["id"] != "admin" and agent["id"] == agent["id"].lower()]
+    # Roster changes do not increment the pace version; always return the roster.
+    return _pause_policy_response(request, policy, agents, conditional=False)
+
+
+@endpoint
+async def admin_agent_pause_status(request: Request):
+    _require(_caller(request), "admin")
+    snapshot = await run_in_threadpool(store.agent_pause_snapshot, request.path_params.get("agent_id"))
+    return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def admin_agent_pause(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    data = await _json(request)
+    agent = request.path_params["agent_id"]
+    paused, version = data.get("paused"), data.get("expectedVersion")
+    if not _valid_agent_id(agent) or type(paused) is not bool or type(version) is not int or version < 0:
+        raise HubError("INVALID_PARAMS", "Valid agent, paused and expectedVersion are required")
+    try:
+        saved = store.set_agent_pause(agent, paused, version, who["agent_id"])
+    except pace.PaceError as e:
+        raise HubError("INVALID_PARAMS", str(e))
+    _log("agent.pause", agent=agent, paused=paused, version=saved["version"], by=who["agent_id"])
+    if saved["version"] != version:
+        await run_in_threadpool(pace.audit, saved)
     return JSONResponse(saved)
 
 
@@ -675,6 +739,11 @@ routes = [
     Route("/tasks/{task_id}/approval", approval, methods=["POST"]),
     Route("/admin/agents", admin_upsert_agent, methods=["POST"]),
     Route("/admin/agents/{agent_id}/revoke", admin_revoke, methods=["POST"]),
+    Route("/agents/me/pause", own_pause_policy),
+    Route("/agents/pause-feed", relay_pause_policy),
+    Route("/admin/agents/pause", admin_agent_pause_status),
+    Route("/admin/agents/{agent_id}/pause", admin_agent_pause_status),
+    Route("/admin/agents/{agent_id}/pause", admin_agent_pause, methods=["POST"]),
     Route("/pace", pace_get),
     Route("/pace/ack", pace_ack, methods=["POST"]),
     Route("/admin/pace", admin_set_pace, methods=["POST"]),
