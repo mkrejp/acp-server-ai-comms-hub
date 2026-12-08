@@ -270,7 +270,7 @@ def update_pace(update: Callable[[dict], dict], updated_by: str | None = None) -
         doc = update(previous)
         if doc is previous:
             return previous
-        doc = {**doc, "version": previous["version"] + 1}
+        doc = {"agentPaceLimits": previous.get("agentPaceLimits", {}), **doc, "version": previous["version"] + 1}
         conn.execute(
             """INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?)
                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
@@ -279,10 +279,14 @@ def update_pace(update: Callable[[dict], dict], updated_by: str | None = None) -
         )
         before = set(previous["levers"]["pausedAgents"])
         after = set(doc["levers"].get("pausedAgents", []))
+        old_limits = previous.get("agentPaceLimits", {})
+        limits = doc["agentPaceLimits"]
+        changed = (before ^ after) | {agent for agent in old_limits.keys() | limits.keys()
+                                      if old_limits.get(agent) != limits.get(agent)}
         conn.executemany(
             """INSERT INTO agent_pause_receipts(agent_id, command_version) VALUES (?, ?)
                ON CONFLICT(agent_id) DO UPDATE SET command_version=excluded.command_version, receipt_json=NULL""",
-            [(agent, doc["version"]) for agent in before ^ after],
+            [(agent, doc["version"]) for agent in changed],
         )
     return doc
 
@@ -304,6 +308,30 @@ def set_agent_pause(agent: str, paused: bool, version: int, by: str) -> dict:
         return pace.validate({"levers": {"pausedAgents": sorted(agents)}}, by=by, previous=previous)
 
     return update_pace(update, by)
+
+
+def set_agent_pace_limit(agent: str, limit: str | None, version: int, by: str) -> dict:
+    if agent == "admin" or agent != agent.lower() or get_agent(agent) is None:
+        raise HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
+
+    def update(previous: dict) -> dict:
+        if previous["version"] != version:
+            raise HubError("STALE_POLICY", "Refresh agent policy before sending changes", 409)
+        limits = dict(previous.get("agentPaceLimits", {}))
+        if limits.get(agent) == limit:
+            return previous
+        if limit is None:
+            del limits[agent]
+        else:
+            limits[agent] = limit
+        return {**previous, "agentPaceLimits": limits}
+
+    return update_pace(update, by)
+
+
+def _agent_dispatch_blocked(policy: dict, agent: str) -> bool:
+    return (agent in policy["levers"]["pausedAgents"]
+            or policy.get("agentPaceLimits", {}).get(agent) in ("stop", "standby"))
 
 
 def agent_pause_snapshot(agent: str | None = None) -> dict:
@@ -333,7 +361,9 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
         "spawningAllowedByPace": policy["levers"].get("spawn") is not False,
         "agents": [{
             "agent": row["id"], "name": row["display_name"], "kind": row["kind"],
-            "paused": row["id"] in paused,
+            "paused": _agent_dispatch_blocked(policy, row["id"]),
+            "manuallyPaused": row["id"] in paused,
+            "paceLimit": policy.get("agentPaceLimits", {}).get(row["id"]),
             "controllable": row["id"] == row["id"].lower(),
             "activeLeases": row["leases"], "pendingSpawns": row["pending"], "lastSeenAt": row["last_seen_at"],
             "commandVersion": row["command_version"],
@@ -522,10 +552,11 @@ def reserve_spawn(
     ts = now()
     window_start = _ago(active_window)
     with tx() as conn:
-        levers = _read_pace(conn)["levers"]
+        policy = _read_pace(conn)
+        levers = policy["levers"]
         if levers.get("spawn") is False:
             return None, "disabled"
-        if role in levers["pausedAgents"]:
+        if _agent_dispatch_blocked(policy, role):
             return None, "paused"
         live_lease = conn.execute(
             "SELECT 1 FROM tasks WHERE to_agent=? AND state=? AND lease_until > ? LIMIT 1",
@@ -549,6 +580,16 @@ def reserve_spawn(
         ).fetchone()[0]
         if hour >= max_per_hour or day >= max_per_day:
             return None, "budget"
+        limit = policy.get("agentPaceLimits", {}).get(role)
+        if limit is not None:
+            preset = pace.PRESETS[limit]
+            for seconds, ceiling in ((3600, preset["maxHour"]), (86400, preset["maxDay"])):
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM spawns WHERE role=? AND status IN ('pending','ok') AND created_at > ?",
+                    (role, _ago(seconds)),
+                ).fetchone()[0]
+                if count >= ceiling:
+                    return None, "budget"
         cur = conn.execute(
             """INSERT INTO spawns(role, task_id, requested_by, status, created_at, updated_at)
                VALUES (?,?,?,?,?,?)""",
@@ -791,7 +832,7 @@ def mailbox(caller: str, can_approve: bool = False, since: str | None = None) ->
     with connect() as conn:
         conn.execute("BEGIN")
         policy = _read_pace(conn)
-        paused = caller in policy["levers"]["pausedAgents"]
+        paused = _agent_dispatch_blocked(policy, caller)
         command = conn.execute(
             "SELECT command_version, receipt_json FROM agent_pause_receipts WHERE agent_id=?",
             (caller,),
@@ -804,6 +845,7 @@ def mailbox(caller: str, can_approve: bool = False, since: str | None = None) ->
             "paused": paused,
             "pausePolicy": {
                 "agent": caller, "paused": paused,
+                "paceLimit": policy.get("agentPaceLimits", {}).get(caller),
                 "commandVersion": command["command_version"] if command else None,
                 "acknowledged": bool(command and command["receipt_json"]),
             },
@@ -835,7 +877,7 @@ def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
         t = _load(conn, task_id)
         if t["to_agent"] != caller:
             raise HubError("FORBIDDEN", "Only the recipient can claim a task", 403)
-        if caller in _read_pace(conn)["levers"]["pausedAgents"] and not _live_lease(t, caller, ts):
+        if _agent_dispatch_blocked(_read_pace(conn), caller) and not _live_lease(t, caller, ts):
             raise HubError("AGENT_PAUSED", "Agent is paused for new work", 409)
         lease_free = t["lease_until"] is None or t["lease_until"] < ts or t["lease_owner"] == caller
         if not (t["state"] == SUBMITTED or (t["state"] == WORKING and lease_free)):
@@ -877,7 +919,7 @@ def post_event(
                 and t["lease_owner"] == DOCUMENTATOR_LEASE_OWNER and t["lease_until"] >= ts):
             raise HubError("TASK_LEASED", "The Documentator pilot holds this lease", 409)
         if (not admin and caller == t["to_agent"] and (state or artifact)
-                and caller in _read_pace(conn)["levers"]["pausedAgents"] and not _live_lease(t, caller, ts)):
+                and _agent_dispatch_blocked(_read_pace(conn), caller) and not _live_lease(t, caller, ts)):
             raise HubError("AGENT_PAUSED", "Agent is paused for new work", 409)
         new_state = t["state"]
         new_gate = t["gate"]
