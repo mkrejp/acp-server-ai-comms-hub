@@ -264,7 +264,15 @@ def test_known_agents_seeded_before_first_call(tmp_path, monkeypatch):
     with TestClient(app) as c:
         agents = {a["id"]: a for a in c.get("/agents", headers=G).json()["agents"]}
         # roster seeded (lower-cased, default kind), invalid and reserved ids skipped
-        assert set(agents) == {"fleetclaude", "fleetgrok", "cursor1"}
+        assert set(agents) == {"fleetclaude", "fleetgrok", "cursor1", "bookieaccountantcodexgpt"}
+        assert agents["bookieaccountantcodexgpt"]["displayName"] == "BookieAccountantCodexGPT"
+        assert agents["bookieaccountantcodexgpt"]["lastSeenAt"] is None
+        bookie = {**G, "X-Act-For": "bookieaccountantcodexgpt"}
+        assert c.get("/mailbox", headers=bookie).status_code == 403
+        codex_bookie = {**bookie, "X-Act-As": "codex"}
+        result = c.get("/mailbox", headers=codex_bookie)
+        assert result.status_code == 200
+        assert result.json()["pausePolicy"]["agent"] == "bookieaccountantcodexgpt"
         assert agents["fleetclaude"]["kind"] == "claude" and agents["cursor1"]["kind"] == "agent"
         assert agents["fleetclaude"]["lastSeenAt"] is None
         # fleetclaude has never called in, but a task to it is accepted and waits in its inbox
@@ -278,7 +286,9 @@ def test_known_agents_seeded_before_first_call(tmp_path, monkeypatch):
 
     # restart with the same roster: nothing duplicated, existing agents kept
     with TestClient(app) as c:
-        assert len(c.get("/agents", headers=G).json()["agents"]) == 3
+        assert {"fleetclaude", "fleetgrok", "cursor1", "bookieaccountantcodexgpt", "codex"} == {
+            row["id"] for row in c.get("/agents", headers=G).json()["agents"]
+        }
 
 
 def test_agent_display_names(tmp_path, monkeypatch):

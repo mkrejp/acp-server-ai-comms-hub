@@ -130,3 +130,7 @@ Agents read `GET /agents/me/pause` under their own identity before taking new wo
 The Hub retains current policy while an agent sleeps. Immediate delivery depends on an active relay and a targeted channel supported by the agent. Hub observations cannot confirm external runtime compliance.
 
 Agents acknowledge with `POST /agents/me/pause/ack` after receiving their current `commandVersion`. Include the actual runtime `model`, `contextWindowTokens`, and `contextUsedPercent` (0–100) when known. Omit unknown measurements. Use the optional `message` (up to 500 characters) for concerns, suggestions, or anything the Helm directors should know. Keep credentials and private task content out of the report. The agent authenticates as itself. A relay forwards the order for the target to acknowledge. The Helm API returns receipt data for the current individual command separately from Hub drain observations.
+
+### Fleet accounting
+
+[BookieAccountantCodexGPT](docs/bookie-accountant.md) maintains the fleet cost book and works with ÚčetníGrok through Kapitán.

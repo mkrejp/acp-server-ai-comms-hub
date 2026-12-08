@@ -25,6 +25,8 @@ from . import gates, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
+BOOKIE_AGENT_ID = "bookieaccountantcodexgpt"
+BOOKIE_DISPLAY_NAME = "BookieAccountantCodexGPT"
 log = logging.getLogger("acp-hub")
 log.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 if not log.handlers:
@@ -138,6 +140,8 @@ def _delegates() -> dict[str, list[str]]:
 def _may_delegate(agent_id: str, role: str) -> bool:
     if not _valid_agent_id(role) or role in ("admin", agent_id):
         return False
+    if role == BOOKIE_AGENT_ID:
+        return agent_id == "codex"
     return any(fnmatch.fnmatchcase(role, p) for p in _delegates().get(agent_id, []))
 
 
@@ -721,12 +725,15 @@ async def healthz(request: Request):
 async def lifespan(app):
     store.init()
     roster, bad = _known_agents()
+    if not any(agent == BOOKIE_AGENT_ID for agent, _ in roster):
+        roster.append((BOOKIE_AGENT_ID, "codex"))
     if bad:
         log.warning(json.dumps({"event": "warning", "msg": "HUB_KNOWN_AGENTS entries ignored", "entries": bad}))
     if roster:
         created = store.seed_agents(roster)
         _log("agents.seeded", known=[a for a, _ in roster], created=created)
     names, bad_names = _agent_names()
+    names.setdefault(BOOKIE_AGENT_ID, BOOKIE_DISPLAY_NAME)
     if bad_names:
         log.warning(json.dumps({"event": "warning", "msg": "HUB_AGENT_NAMES entries ignored", "entries": bad_names}))
     if names:
