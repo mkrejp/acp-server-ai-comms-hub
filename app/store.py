@@ -36,6 +36,8 @@ TERMINAL = {COMPLETED, FAILED, CANCELED, REJECTED}
 WORKER_SETTABLE = {WORKING, INPUT_REQUIRED, AUTH_REQUIRED, COMPLETED, FAILED, REJECTED}
 GATES = {"merge", "deploy", "secret"}
 
+DOCUMENTATOR_LEASE_OWNER = "pilot:grokdocs"
+
 ROLE_USER = "ROLE_USER"
 ROLE_AGENT = "ROLE_AGENT"
 
@@ -310,15 +312,16 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
         conn.execute("BEGIN")
         policy = _read_pace(conn)
         rows = conn.execute(
-            """SELECT a.id, a.display_name, a.kind, r.command_version, r.receipt_json,
+            """SELECT a.id, a.display_name, a.kind, a.last_seen_at, r.command_version, r.receipt_json,
                       (SELECT COUNT(*) FROM tasks t
-                       WHERE t.to_agent=a.id AND t.state=? AND t.lease_owner=a.id
+                       WHERE t.to_agent=a.id AND t.state=?
+                         AND (t.lease_owner=a.id OR (a.id='grokdocs' AND t.lease_owner=?))
                          AND t.lease_until>=?) AS leases,
                       (SELECT COUNT(*) FROM spawns s
                        WHERE s.role=a.id AND s.status='pending') AS pending
                FROM agents a LEFT JOIN agent_pause_receipts r ON r.agent_id=a.id
                WHERE a.id != 'admin' AND (? IS NULL OR a.id=?) ORDER BY a.id""",
-            (WORKING, observed_at, agent, agent),
+            (WORKING, DOCUMENTATOR_LEASE_OWNER, observed_at, agent, agent),
         ).fetchall()
     if agent is not None and not rows:
         raise HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
@@ -332,7 +335,7 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
             "agent": row["id"], "name": row["display_name"], "kind": row["kind"],
             "paused": row["id"] in paused,
             "controllable": row["id"] == row["id"].lower(),
-            "activeLeases": row["leases"], "pendingSpawns": row["pending"],
+            "activeLeases": row["leases"], "pendingSpawns": row["pending"], "lastSeenAt": row["last_seen_at"],
             "commandVersion": row["command_version"],
             "ack": json.loads(row["receipt_json"]) if row["receipt_json"] else None,
         } for row in rows],
@@ -870,6 +873,9 @@ def post_event(
             raise HubError("TASK_TERMINAL", f"Task is already {t['state']}", 409)
         is_worker = caller == t["to_agent"] or admin
         is_requester = caller == t["from_agent"]
+        if (not admin and caller == t["to_agent"] and (state or artifact)
+                and t["lease_owner"] == DOCUMENTATOR_LEASE_OWNER and t["lease_until"] >= ts):
+            raise HubError("TASK_LEASED", "The Documentator pilot holds this lease", 409)
         if (not admin and caller == t["to_agent"] and (state or artifact)
                 and caller in _read_pace(conn)["levers"]["pausedAgents"] and not _live_lease(t, caller, ts)):
             raise HubError("AGENT_PAUSED", "Agent is paused for new work", 409)
