@@ -725,7 +725,7 @@ def _pause_policy_response(request: Request, snapshot: dict, *, conditional: boo
         "version": snapshot["version"],
         "globalPace": snapshot["globalPace"],
         "spawningAllowedByPace": snapshot["spawningAllowedByPace"],
-        "agents": [{key: row[key] for key in ("agent", "paused", "commandVersion")} for row in snapshot["agents"]],
+        "agents": [{key: row[key] for key in ("agent", "paused", "commandVersion", "paceLimit")} for row in snapshot["agents"]],
     }, headers=headers)
 
 
@@ -806,6 +806,21 @@ async def admin_agent_pause(request: Request):
     return JSONResponse(saved)
 
 
+@endpoint
+async def admin_agent_pace_limit(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    body = await _json(request)
+    agent = request.path_params["agent_id"]
+    limit, version = body.get("paceLimit"), body.get("expectedVersion")
+    if (not _valid_agent_id(agent) or "paceLimit" not in body or type(version) is not int or version < 0
+            or (limit is not None and (not isinstance(limit, str) or limit not in pace.PRESETS))):
+        raise HubError("INVALID_PARAMS", "Valid agent, paceLimit and expectedVersion are required")
+    saved = store.set_agent_pace_limit(agent, limit, version, who["agent_id"])
+    _log("agent.pace_limit", agent=agent, paceLimit=limit, version=saved["version"], by=who["agent_id"])
+    return JSONResponse(await run_in_threadpool(store.agent_pause_snapshot, agent))
+
+
 async def healthz(request: Request):
     return JSONResponse({"ok": True, "version": VERSION})
 
@@ -866,6 +881,7 @@ routes = [
     Route("/admin/agents/pause", admin_agent_pause_status),
     Route("/admin/agents/{agent_id}/pause", admin_agent_pause_status),
     Route("/admin/agents/{agent_id}/pause", admin_agent_pause, methods=["POST"]),
+    Route("/admin/agents/{agent_id}/pace-limit", admin_agent_pace_limit, methods=["POST"]),
     Route("/pace", pace_get),
     Route("/pace/ack", pace_ack, methods=["POST"]),
     Route("/admin/pace", admin_set_pace, methods=["POST"]),
