@@ -817,9 +817,14 @@ async def admin_agent_pause_status(request: Request):
     _require(_caller(request), "admin")
     snapshot = await run_in_threadpool(store.agent_pause_snapshot, request.path_params.get("agent_id"))
     wake_routes = card_wake.routes()
+    configured_agents = {agent["agent"] for agent in snapshot["agents"] if agent["agent"] in wake_routes}
+    wake_cooldowns = await run_in_threadpool(card_wake.cooldown_status, configured_agents)
     for agent in snapshot["agents"]:
-        if agent["agent"] in wake_routes:
+        agent_id = agent["agent"]
+        if agent_id in configured_agents:
             agent["cardWakeAvailable"] = True
+            agent["cardWakeCooldownSeconds"] = card_wake.cooldown_seconds(agent_id)
+            agent["cardWakeAvailableAt"] = wake_cooldowns[agent_id]
 
     if documentator.configured():
         for agent in snapshot["agents"]:
