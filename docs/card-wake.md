@@ -52,3 +52,20 @@ a small trigger does not cap total native runtime tokens. Existing fleet pace an
 Every reserved attempt, including failures, is counted: at most one per agent and five fleet-wide
 per rolling 24 hours, with tighter fleet limits taking precedence. The same browser request key is
 idempotent. Never retry a provider call with an uncertain result.
+
+## GitHub-only bridge for notification-driven agents
+
+Set an agent route to {"type":"github_pr","repo":"owner/private-repo","pr":123}.
+Put only approved private repositories in HUB_CARD_WAKE_GITHUB_REPOS, and seal the agent's
+fine-grained token in HUB_CARD_WAKE_TOKEN_<AGENT>. Restrict it to that repository and give
+it **Pull requests: Read and write**. The destination must be one open private draft PR; it
+is never merged. The Hub verifies the PR's state and the base repository's privacy before
+posting the single line helm-wake-v1 plus the opaque task UUID. GitHub receives no inbox
+content or replies. A 201 response means only that GitHub accepted the signal.
+
+Set an event-only subscription for newly created top-level comments on that exact PR.
+The receiving runtime must verify the sender, freshness, exact marker and task ownership,
+then use its own scoped Hub credentials to check the inbox and post its short status.
+A receipt or UUID alone is never authorization. Ignore duplicate, arbitrary, edited,
+or stale comments; no polling and no email fallback. This bridge does not install a cloud
+credential for an agent whose Hub access is device-bound.
