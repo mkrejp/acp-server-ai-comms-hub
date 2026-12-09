@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import documentator, fleet_acl, gates, helm_wake, pace, spawner, store
+from . import documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -514,13 +514,11 @@ async def mailbox(request: Request):
             fleet_acl.guard(who, "a2a.approve")
         except HubError:
             can_approve = False
-    return JSONResponse(
-        store.mailbox(
-            who["agent_id"],
-            can_approve=can_approve,
-            since=request.query_params.get("since"),
-        )
+    inbox = await run_in_threadpool(
+        store.mailbox, who["agent_id"], can_approve=can_approve, since=request.query_params.get("since")
     )
+    await run_in_threadpool(inbox_cadence.record, who["agent_id"])
+    return JSONResponse(inbox)
 
 
 @endpoint
@@ -565,9 +563,12 @@ async def events(request: Request):
 async def task_get(request: Request):
     who = _caller(request)
     fleet_acl.guard(who, "a2a.get", "resource", f"a2a:{request.path_params['task_id']}")
-    return JSONResponse(
-        store.get_task(request.path_params["task_id"], who["agent_id"], "admin" in who["scopes"])
-    )
+    admin = "admin" in who["scopes"]
+    task = await run_in_threadpool(store.get_task, request.path_params["task_id"], who["agent_id"], admin)
+    hub = task["metadata"]["hub"]
+    if admin and hub["skill"] == helm_wake.SKILL:
+        task["inboxCadence"] = await run_in_threadpool(inbox_cadence.get, hub["to"])
+    return JSONResponse(task)
 
 
 @endpoint
@@ -847,6 +848,7 @@ async def healthz(request: Request):
 @asynccontextmanager
 async def lifespan(app):
     store.init()
+    inbox_cadence.init()
     fleet_acl.init()
     documentator.init()
     roster, bad = _known_agents()
