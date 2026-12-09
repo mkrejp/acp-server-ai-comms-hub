@@ -1,0 +1,94 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from app import card_wake, store
+from test_hub import ADMIN, H, client, make_agent
+
+
+def configure(monkeypatch, agent):
+    monkeypatch.setenv("HUB_CARD_WAKE_ENABLED", "true")
+    monkeypatch.setenv("HUB_CARD_WAKE_ALLOWED_HOSTS", "routine.example.com")
+    monkeypatch.setenv("HUB_CARD_WAKE_ROUTES", json.dumps({
+        agent: {"type":"webhook", "url":"https://routine.example.com/trigger"}
+    }))
+    monkeypatch.setenv(card_wake._token_name(agent), "test-key-not-a-real-credential-000000")
+
+
+def test_actual_minimal_trigger_and_owned_status(client, monkeypatch):
+    agent = "grokdocs"
+    worker = make_agent(client, agent)
+    unrelated = make_agent(client, "someone-else")
+    configure(monkeypatch, agent)
+    calls = []
+
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+
+    def send(req, **kw):
+        calls.append((req.full_url, json.loads(req.data)))
+        assert req.get_header("Authorization", "").startswith("Bearer ")
+        return Response()
+
+    monkeypatch.setattr(card_wake.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=send))
+    path = f"/admin/agents/{agent}/wake"
+    k = {"requestKey": "a" * 64}
+    snapshot = client.get("/admin/agents/pause", headers=H(ADMIN)).json()
+    assert any(a["agent"] == agent and a.get("cardWakeAvailable") for a in snapshot["agents"])
+    assert client.post(path, headers=H(worker), json=k).status_code == 403
+    assert client.post(path, headers=H(ADMIN), json={"requestKey":"bogus"}).status_code == 400
+    r = client.post(path, headers=H(ADMIN), json=k)
+    assert r.status_code == 202
+    tid = r.json()["id"]
+    assert calls == [("https://routine.example.com/trigger", {"taskId": tid})]
+    assert client.post(path, headers=H(ADMIN), json=k).json()["id"] == tid
+    assert client.post(path, headers=H(ADMIN), json={"requestKey":"b" * 64}).status_code == 429
+    assert len(calls) == 1
+    assert client.get(f"/tasks/{tid}", headers=H(unrelated)).status_code == 404
+    assert client.get("/mailbox", headers=H(worker)).json()["inbox"][0]["id"] == tid
+    assert client.post(f"/tasks/{tid}/claim", headers=H(worker), json={}).status_code == 200
+    def reply(key, text, **fields):
+        return client.post(f"/tasks/{tid}/events", headers=H(key), json={
+            "state":store.COMPLETED, "message":{"parts":[{"text": text}]}, **fields,
+        })
+    assert reply(ADMIN, "Pretend worker").status_code == 403
+    assert reply(worker, "a" * 161).status_code == 400
+    assert reply(worker, "Checked", artifact={"parts":[{"text":"other data"}]}).status_code == 400
+    assert reply(worker, "Inbox checked: two messages pending.").status_code == 200
+    final = client.get(f"/tasks/{tid}", headers=H(ADMIN)).json()
+    assert final["metadata"]["helmWake"]["phase"] == "sent"
+    assert final["history"][-1]["parts"][0]["text"] == "Inbox checked: two messages pending."
+    assert final["history"][-1]["metadata"]["author"] == agent
+
+
+def test_unconfigured_paused_and_non_model_agent(client, monkeypatch):
+    agent = "dobbiedot"
+    make_agent(client, agent)
+    path = f"/admin/agents/{agent}/wake"
+    key = {"requestKey": "c" * 64}
+    assert client.post(path, headers=H(ADMIN), json=key).status_code == 409
+    configure(monkeypatch, agent)
+    store.set_agent_pause(agent, True, 0, "admin")
+    assert client.post(path, headers=H(ADMIN), json=key).json()["error"]["code"] == "WAKE_PAUSED"
+    store.set_agent_pause(agent, False, 1, "admin")
+    mock = []
+    monkeypatch.setattr(card_wake, "_post_webhook", lambda *args: mock.append(args[1]) or True)
+    response = client.post(path, headers=H(ADMIN), json=key)
+    assert response.status_code == 202
+    assert mock == [response.json()["id"]]
+
+
+def test_claude_uses_the_real_role_trigger_shape(client, monkeypatch):
+    agent = "claude-ragw"
+    make_agent(client, agent)
+    monkeypatch.setenv("HUB_CARD_WAKE_ENABLED", "true")
+    monkeypatch.setenv("HUB_CARD_WAKE_ROUTES", json.dumps({agent:{"type":"claude"}}))
+    monkeypatch.setenv("HUB_SPAWN_ENABLED", "true")
+    monkeypatch.setenv("HUB_SPAWN_ROUTES", agent+"=https://api.anthropic.com/v1/claude_code/routines/trig_12345678/fire")
+    monkeypatch.setenv("HUB_SPAWN_TOKEN_CLAUDE_RAGW", "test-token-not-real-0000000000")
+    with patch.object(card_wake.spawner, "_post_fire", return_value={"claude_code_session_url":"https://claude.ai/test"}) as fired:
+        response = client.post(f"/admin/agents/{agent}/wake", headers=H(ADMIN), json={"requestKey":"d"*64})
+    assert response.status_code == 202
+    assert fired.call_args.args[-1] == f"role={agent} task={response.json()['id']}"

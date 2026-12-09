@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
+from . import card_wake, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -366,7 +366,7 @@ def _rpc_error(rid, code: int, message: str, reason: str | None = None) -> JSONR
 
 async def _with_spawn(task: dict) -> dict:
     """Start a Claude run for the task's role when policy allows; report the outcome on the task."""
-    if task["metadata"]["hub"]["skill"] == helm_wake.SKILL:
+    if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL):
         return task  # Helm messages never use ordinary auto-spawn, including later updates.
     task, outcome = await run_in_threadpool(spawner.maybe_spawn, task)
     if outcome not in ("disabled", "no_route", "not_ready"):
@@ -396,6 +396,8 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
         raise HubError("INVALID_PARAMS", "No target agent: use /agents/{id}/a2a or metadata.target")
     fleet_acl.guard(who, "a2a.send", "resource", f"agent:{target}")
     skill = meta.get("skill")
+    if skill == card_wake.SKILL:
+        raise HubError("FORBIDDEN", "Inbox check tasks can only be created by Helm's wake control", 403)
     # These are server-owned fields; ignore attempts to forge a wake outcome.
     requested_wake = meta.pop("helmWakeRequested", False)
     meta.pop("helmWake", None)
@@ -797,9 +799,28 @@ async def relay_pause_policy(request: Request):
 
 
 @endpoint
+async def admin_card_wake(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    if who["agent_id"] != "admin":
+        raise HubError("FORBIDDEN", "Wake requires the Helm connection", 403)
+    agent = request.path_params["agent_id"]
+    fleet_acl.guard(who, "a2a.send", "resource", f"agent:{agent}")
+    body = await _json(request)
+    task, wake = await run_in_threadpool(card_wake.prepare, agent, body.get("requestKey"))
+    return JSONResponse(task, status_code=202 if wake else 200, headers={"Cache-Control": "no-store"},
+                        background=BackgroundTask(card_wake.send, wake) if wake else None)
+
+
+@endpoint
 async def admin_agent_pause_status(request: Request):
     _require(_caller(request), "admin")
     snapshot = await run_in_threadpool(store.agent_pause_snapshot, request.path_params.get("agent_id"))
+    wake_routes = card_wake.routes()
+    for agent in snapshot["agents"]:
+        if agent["agent"] in wake_routes:
+            agent["cardWakeAvailable"] = True
+
     if documentator.configured():
         for agent in snapshot["agents"]:
             if agent["agent"] == documentator.ROLE:
@@ -849,6 +870,7 @@ async def healthz(request: Request):
 async def lifespan(app):
     store.init()
     inbox_cadence.init()
+    card_wake.init()
     fleet_acl.init()
     documentator.init()
     roster, bad = _known_agents()
@@ -900,6 +922,7 @@ routes = [
     Route("/agents/me/pause/ack", own_pause_ack, methods=["POST"]),
     Route("/agents/pause-feed", relay_pause_policy),
     Route("/admin/agents/pause", admin_agent_pause_status),
+    Route("/admin/agents/{agent_id}/wake", admin_card_wake, methods=["POST"]),
     Route("/admin/agents/{agent_id}/pause", admin_agent_pause_status),
     Route("/admin/agents/{agent_id}/pause", admin_agent_pause, methods=["POST"]),
     Route("/admin/agents/{agent_id}/pace-limit", admin_agent_pace_limit, methods=["POST"]),
