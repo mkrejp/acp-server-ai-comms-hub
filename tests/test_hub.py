@@ -65,6 +65,27 @@ def test_auth_required(client, fleet):
     assert client.post("/admin/agents", json={"id": "x"}, headers=H(fleet["claude"])).status_code == 403
 
 
+def test_secretario_can_only_register_and_pause_pilot(client, monkeypatch):
+    from app import store
+
+    key = "test-dedicated-secretario-acp-worker-key"
+    url = "/internal/v1/secretario/openrouterworker"
+    assert client.put(url, headers=H(key)).status_code == 404
+    monkeypatch.setenv("HUB_SECRETARIO_REGISTRAR_HASH", store.hash_key(key))
+    assert client.put(url, headers=H(ADMIN)).status_code == 401
+    assert client.put(url, headers=H(key), json={"issueKey": True}).status_code == 400
+    assert client.post("/admin/agents", headers=H(key), json={"id": "anything"}).status_code == 401
+    assert client.get("/mailbox", headers=H(key)).status_code == 401
+    assert client.put("/internal/v1/secretario/anotherworker", headers=H(key)).status_code == 404
+    assert client.put(url, headers=H(key)).status_code == 204
+    assert client.put(url, headers=H(key)).status_code == 204
+    assert store.get_agent("openrouterworker")["kind"] == "service"
+    assert client.delete(url, headers=H(key)).status_code == 204
+    assert client.delete(url, headers=H(key)).status_code == 204
+    assert client.put(url, headers=H(key)).status_code == 204
+    assert "openrouterworker" in store.get_pace()["levers"]["pausedAgents"]
+
+
 def test_full_roundtrip(client, fleet):
     out = rpc(client, fleet["claude"], "SendMessage", {"message": msg("please refactor mobile-api")})
     task = out["result"]["task"]
