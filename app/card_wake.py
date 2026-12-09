@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from . import spawner, store
 
@@ -17,6 +18,8 @@ log = logging.getLogger("acp-hub")
 SKILL = "helm-inbox-check"
 MAX_REPLY = 160
 FLEET_DAILY_CAP = 5
+DOBBIEDOT = "dobbiedot"
+DOBBIEDOT_HOURLY_CAP = 2  # Match the GitHub-triggered worker's existing hourly run limit.
 ROUTE_KEY = re.compile(r"[a-z][a-z0-9-]{1,63}")
 HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}")
 DEDUP = re.compile(r"[0-9a-f]{64}")
@@ -115,6 +118,40 @@ def routes() -> dict[str, Route]:
     return found
 
 
+def cooldown_seconds(agent: str) -> int:
+    return 600 if agent == DOBBIEDOT else 86400
+
+
+def _available_again(conn, agent: str, now: str) -> str | None:
+    cooldown = cooldown_seconds(agent)
+    window = 3600 if agent == DOBBIEDOT else cooldown
+    count = DOBBIEDOT_HOURLY_CAP if agent == DOBBIEDOT else 1
+    recent = conn.execute(
+        """SELECT created_at FROM card_wakes
+           WHERE agent_id=? AND created_at>=? ORDER BY created_at DESC LIMIT ?""",
+        (agent, _shift_timestamp(now, -window), count),
+    ).fetchall()
+    if not recent:
+        return None
+    again = _shift_timestamp(recent[0]["created_at"], cooldown)
+    if agent == DOBBIEDOT and len(recent) == DOBBIEDOT_HOURLY_CAP:
+        again = max(again, _shift_timestamp(recent[-1]["created_at"], 3600))
+    return again if again > now else None
+
+
+def _shift_timestamp(timestamp: str, seconds: int) -> str:
+    value = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) + timedelta(seconds=seconds)
+    return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def cooldown_status(agents: set[str]) -> dict[str, str | None]:
+    if not agents:
+        return {}
+    with store.connect() as conn:
+        ts = store.now()
+        return {agent: _available_again(conn, agent, ts) for agent in agents}
+
+
 def _write_phase(conn, wake: Wake, phase: str) -> None:
     conn.execute("UPDATE card_wakes SET phase=? WHERE seq=?", (phase, wake.seq))
     store._write_helm_wake(conn, wake.task_id, phase)
@@ -145,9 +182,7 @@ def prepare(agent: str, request_key: str) -> tuple[dict, Wake | None]:
             (agent, store.WORKING, ts),
         ).fetchone():
             raise store.HubError("WAKE_ACTIVE", "Agent already has an active task", 409)
-        if conn.execute(
-            "SELECT 1 FROM card_wakes WHERE agent_id=? AND created_at>=? LIMIT 1", (agent, store._ago(86400))
-        ).fetchone():
+        if _available_again(conn, agent, ts):
             raise store.HubError("WAKE_BUDGET", "Agent wake allowance used", 429)
         for seconds, ceiling in (
             (3600, min(levers["maxHour"], spawner._int_env("HUB_SPAWN_MAX_PER_HOUR", 6))),

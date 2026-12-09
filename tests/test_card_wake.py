@@ -164,3 +164,42 @@ def test_github_route_refuses_public_changed_and_closed_destinations(monkeypatch
         with pytest.raises(card_wake.GitHubWakeDestinationRejected):
             card_wake._post_github(route, "00000000-0000-0000-0000-000000000000")
         assert attempts == ["GET"]
+
+
+def test_dobbiedot_ten_minute_cooldown_without_increasing_hourly_or_fleet_caps(client, monkeypatch):
+    agent = "dobbiedot"
+    make_agent(client, agent)
+    configure_github(monkeypatch, agent)
+    sent = []
+    monkeypatch.setattr(card_wake, "_post_github", lambda route, task: sent.append(task) or True)
+    ts = "2026-01-01T10:00:00.000000Z"
+    monkeypatch.setattr(store, "now", lambda: ts)
+    monkeypatch.setattr(store, "_ago", lambda seconds: card_wake._shift_timestamp(ts, -seconds))
+    url = f"/admin/agents/{agent}/wake"
+    def request(char):
+        return client.post(url, headers=H(ADMIN), json={"requestKey": char * 64})
+    def row():
+        snapshot = client.get("/admin/agents/pause", headers=H(ADMIN)).json()
+        return next(a for a in snapshot["agents"] if a["agent"] == agent)
+
+    assert row()["cardWakeCooldownSeconds"] == 600
+    first = request("1")
+    assert first.status_code == 202
+    assert row()["cardWakeAvailableAt"] == "2026-01-01T10:10:00.000000Z"
+    ts = "2026-01-01T10:09:59.999999Z"
+    assert request("2").status_code == 429
+    assert request("1").json()["id"] == first.json()["id"]
+    ts = "2026-01-01T10:10:00.000000Z"
+    assert request("2").status_code == 202
+    ts = "2026-01-01T10:20:00.000000Z"
+    assert request("3").status_code == 429
+    assert row()["cardWakeAvailableAt"] == "2026-01-01T11:00:00.000000Z"
+    assert len(sent) == 2
+
+    for hour, key in [(11, "3"), (12, "4"), (13, "5")]:
+        ts = f"2026-01-01T{hour:02d}:00:00.000000Z"
+        assert request(key).status_code == 202
+    ts = "2026-01-01T14:00:00.000000Z"
+    assert request("6").status_code == 429
+    assert len(sent) == 5
+    assert card_wake.cooldown_seconds("grokdocs") == 86400

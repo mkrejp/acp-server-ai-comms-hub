@@ -49,8 +49,10 @@ The Helm card distinguishes an accepted trigger from a real agent reply. It chec
 only while the card stays open, then offers a manual status check. Existing conversations are untouched.
 A confirmed provider call may still charge for its routine and whatever context that runtime reads;
 a small trigger does not cap total native runtime tokens. Existing fleet pace and active-work rules apply.
-Every reserved attempt, including failures, is counted: at most one per agent and five fleet-wide
-per rolling 24 hours, with tighter fleet limits taking precedence. The same browser request key is
+Every reserved attempt, including failures, is counted. DobbieDot has a 10-minute cooldown
+and at most two attempts per rolling hour, matching its GitHub wake worker. Other agents keep
+a 24-hour cooldown. The fleet still has at most five attempts per rolling 24 hours, with
+tighter fleet limits taking precedence. The same browser request key is
 idempotent. Never retry a provider call with an uncertain result.
 
 ## GitHub-only bridge for notification-driven agents
