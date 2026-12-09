@@ -27,6 +27,8 @@ from . import card_wake, documentator, fleet_acl, gates, helm_wake, inbox_cadenc
 from .store import HubError
 
 VERSION = "0.2.0"
+SECRETARIO_WORKER_ID = "openrouterworker"
+SECRETARIO_WORKER_NAME = "OpenRouter Worker"
 BOOKIE_AGENT_ID = "bookieaccountantcodexgpt"
 BOOKIE_DISPLAY_NAME = "BookieAccountantCodexGPT"
 log = logging.getLogger("acp-hub")
@@ -631,6 +633,30 @@ async def admin_revoke(request: Request):
     return JSONResponse({"revoked": n})
 
 
+@endpoint
+async def secretario_worker(request: Request):
+    """Provision or pause the fixed pilot identity using a dedicated bearer."""
+    digest = os.environ.get("HUB_SECRETARIO_REGISTRAR_HASH", "")
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise HubError("NOT_FOUND", "Route unavailable", 404)
+    scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(store.hash_key(bearer), digest):
+        raise HubError("UNAUTHENTICATED", "Invalid registrar credential", 401)
+    if await _json(request):
+        raise HubError("INVALID_PARAMS", "The pilot operation does not accept a payload")
+
+    if request.method == "PUT":
+        store.register_secretario_worker(SECRETARIO_WORKER_ID, SECRETARIO_WORKER_NAME)
+        _log("secretario.worker_registered", agent=SECRETARIO_WORKER_ID)
+    elif store.get_agent(SECRETARIO_WORKER_ID) is not None:
+        version = pace.current(store.get_pace())["version"]
+        saved = store.set_agent_pause(SECRETARIO_WORKER_ID, True, version, "secretario")
+        if saved["version"] != version:
+            await run_in_threadpool(pace.audit, saved)
+        _log("secretario.worker_paused", agent=SECRETARIO_WORKER_ID)
+    return Response(status_code=204)
+
+
 # --- fleet pace -------------------------------------------------------------------
 
 def _pace_reader_ok(request: Request) -> bool:
@@ -922,6 +948,7 @@ routes = [
     Route("/tasks/{task_id}/events", events, methods=["POST"]),
     Route("/tasks/{task_id}/approval", approval, methods=["POST"]),
     Route("/admin/agents", admin_upsert_agent, methods=["POST"]),
+    Route("/internal/v1/secretario/openrouterworker", secretario_worker, methods=["PUT", "DELETE"]),
     Route("/admin/agents/{agent_id}/revoke", admin_revoke, methods=["POST"]),
     Route("/agents/me/pause", own_pause_policy),
     Route("/agents/me/pause/ack", own_pause_ack, methods=["POST"]),

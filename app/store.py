@@ -483,6 +483,18 @@ def ensure_agent(agent_id: str, kind: str = "agent") -> None:
         conn.execute("UPDATE agents SET last_seen_at=? WHERE id=?", (now(), agent_id))
 
 
+def register_secretario_worker(agent_id: str, display_name: str) -> None:
+    """Enroll a gateway-only worker without changing an existing ACP identity."""
+    with tx() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO agents(id, display_name, kind, created_at) VALUES (?, ?, 'service', ?)",
+            (agent_id, display_name, now()),
+        )
+        agent = conn.execute("SELECT kind, display_name FROM agents WHERE id=?", (agent_id,)).fetchone()
+        if agent["kind"] != "service" or agent["display_name"] != display_name:
+            raise HubError("AGENT_CONFLICT", "The existing agent does not match the pilot profile", 409)
+
+
 def seed_agents(roster: list[tuple[str, str]]) -> int:
     """Pre-register agents (id, kind) so tasks can be sent to them before their first call.
 

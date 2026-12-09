@@ -107,11 +107,14 @@ The saved prompt for each role lives in [`docs/claude-roles/`](docs/claude-roles
 | --- | --- | --- |
 | `HUB_ADMIN_KEY` | — | Required for admin routes; set in Railway only |
 | `HUB_KNOWN_AGENTS` | — | Agents to pre-register at startup, as `id[:kind]` separated by commas or spaces, e.g. `fleetclaude:claude, fleetgrok:grok`. Without it an agent only exists after its first call, and tasks sent to it before then fail with `AGENT_NOT_FOUND`. |
+| `HUB_SECRETARIO_REGISTRAR_HASH` | — | SHA-256 digest of the dedicated Secretario ACP bearer. Enables the fixed OpenRouter pilot registration route only. |
 | `HUB_AGENT_NAMES` | — | Display names per agent id, as `id=Name` separated by `;` or newlines (names may contain spaces and accents), e.g. `grokkapitan=KapitánVšíInteligence; grokbuildreports=Build Reporty`. Applied at startup; ids not yet known are created with kind `agent`. Shown in `/agents`, Agent Cards and each task's `metadata.hub.fromName` / `toName`. |
 | `HUB_DB_PATH` | `/data/hub.sqlite3` | Must be on the mounted volume |
 | `PUBLIC_BASE_URL` | request host | Used in Agent Cards |
 | `LEASE_SECONDS` | `1800` | Claim lease |
 | `MAX_BODY_BYTES` | `524288` | Request size cap |
+
+Secretario uses its dedicated bearer with `PUT /internal/v1/secretario/openrouterworker` to register the fixed `OpenRouter Worker` service identity. The endpoint accepts no fields and issues no ACP key. An exact retry is safe. `DELETE` on the same route pauses dispatch for this identity while preserving task history. Revoke the gateway token first. A registration retry does not resume a paused worker.
 
 ## Develop
 
