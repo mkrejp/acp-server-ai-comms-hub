@@ -970,6 +970,16 @@ def post_event(
             raise HubError("TASK_TERMINAL", f"Task is already {t['state']}", 409)
         is_worker = caller == t["to_agent"] or admin
         is_requester = caller == t["from_agent"]
+        if t["skill"] == "helm-inbox-check":
+            if caller != t["to_agent"]:
+                raise HubError("FORBIDDEN", "Only the assigned agent may report its inbox status", 403)
+            parts = (message or {}).get("parts", [])
+            short = (len(parts) == 1 and isinstance(parts[0], dict) and set(parts[0]) == {"text"}
+                     and isinstance(parts[0]["text"], str) and len(parts[0]["text"]) <= 160
+                     and parts[0]["text"].strip() and "\n" not in parts[0]["text"])
+            if (artifact or gate or state not in (None, WORKING, FAILED, COMPLETED)
+                    or (message and not short) or (state == COMPLETED and not short)):
+                raise HubError("INVALID_PARAMS", "Wake check expects one short status, no attachments")
         if (not admin and caller == t["to_agent"] and (state or artifact)
                 and t["lease_owner"] == DOCUMENTATOR_LEASE_OWNER and t["lease_until"] >= ts):
             raise HubError("TASK_LEASED", "The Documentator pilot holds this lease", 409)

@@ -164,3 +164,5 @@ Helm task reads by the authenticated Hub admin also report the recipient's last 
 A usual interval is reported only when enough recent reads are consistent. The Hub records a bounded
 history per agent from its existing authenticated mailbox requests. Helm refreshes and unrelated
 agent activity are not counted. This does not schedule polling, wake workers, or predict pickup.
+
+For the opt-in **Wake up** button on any Helm details card, see [card wake setup](docs/card-wake.md).
