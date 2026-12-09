@@ -92,3 +92,75 @@ def test_claude_uses_the_real_role_trigger_shape(client, monkeypatch):
         response = client.post(f"/admin/agents/{agent}/wake", headers=H(ADMIN), json={"requestKey":"d"*64})
     assert response.status_code == 202
     assert fired.call_args.args[-1] == f"role={agent} task={response.json()['id']}"
+
+
+def configure_github(monkeypatch, agent):
+    monkeypatch.setenv("HUB_CARD_WAKE_ENABLED", "true")
+    monkeypatch.setenv("HUB_CARD_WAKE_GITHUB_REPOS", "captain/private-helm")
+    monkeypatch.setenv("HUB_CARD_WAKE_ROUTES", json.dumps({
+        agent: {"type":"github_pr", "repo":"captain/private-helm", "pr":31},
+    }))
+    monkeypatch.setenv(card_wake._token_name(agent), "test-key-not-a-real-credential-000000")
+
+
+def test_github_signal_is_only_opaque_id_and_no_replay(client, monkeypatch):
+    make_agent(client, "dobbiedot")
+    configure_github(monkeypatch, "dobbiedot")
+    calls = []
+
+    class Response:
+        def __init__(self, status, body): self.status, self.body = status, body
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def read(self, _): return json.dumps(self.body).encode()
+
+    def send(req, **kw):
+        calls.append((req.full_url, req.method, json.loads(req.data) if req.data else None))
+        if req.method == "GET":
+            return Response(200, {"state":"open","draft":True,"number":31,
+                "base":{"repo":{"full_name":"captain/private-helm","private":True}}},
+            )
+        return Response(201, {})
+
+    monkeypatch.setattr(card_wake.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=send))
+    path = "/admin/agents/dobbiedot/wake"
+    key = {"requestKey":"e"*64}
+    r = client.post(path, headers=H(ADMIN), json=key)
+    assert r.status_code == 202
+    tid = r.json()["id"]
+    assert calls == [
+        ("https://api.github.com/repos/captain/private-helm/pulls/31", "GET", None),
+        ("https://api.github.com/repos/captain/private-helm/issues/31/comments", "POST", {"body": f"helm-wake-v1 {tid}"}),
+    ]
+    assert client.post(path, headers=H(ADMIN), json=key).status_code == 200
+    assert len(calls) == 2
+    task = client.get("/tasks/"+tid, headers=H(ADMIN)).json()
+    assert task["metadata"]["helmWakeTransport"] == "github_pr"
+    assert task["metadata"]["helmWake"]["phase"] == "sent"
+
+
+def test_github_route_refuses_public_changed_and_closed_destinations(monkeypatch):
+    configure_github(monkeypatch, "dobbiedot")
+    route = card_wake.routes()["dobbiedot"]
+
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def read(self, _): return json.dumps(body).encode()
+
+    for body in [
+        {"state":"open","draft":True,"number":31,"base":{"repo":{"full_name":"captain/private-helm","private":False}}},
+        {"state":"closed","draft":True,"number":31,"base":{"repo":{"full_name":"captain/private-helm","private":True}}},
+        {"state":"open","draft":True,"number":31,"base":{"repo":{"full_name":"other/private-helm","private":True}}},
+        {"state":"open","draft":False,"number":31,"base":{"repo":{"full_name":"captain/private-helm","private":True}}},
+    ]:
+        attempts = []
+        def read(req, **kw):
+            attempts.append(req.method)
+            assert req.method == "GET"
+            return Response()
+        monkeypatch.setattr(card_wake.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=read))
+        import pytest
+        with pytest.raises(card_wake.GitHubWakeDestinationRejected):
+            card_wake._post_github(route, "00000000-0000-0000-0000-000000000000")
+        assert attempts == ["GET"]

@@ -20,6 +20,8 @@ FLEET_DAILY_CAP = 5
 ROUTE_KEY = re.compile(r"[a-z][a-z0-9-]{1,63}")
 HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}")
 DEDUP = re.compile(r"[0-9a-f]{64}")
+GITHUB_REPO = re.compile(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9][a-z0-9_.-]{0,99}")
+GITHUB_ROOT = "https://api.github.com/repos/"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS card_wakes (
     seq INTEGER PRIMARY KEY,
@@ -75,6 +77,8 @@ def routes() -> dict[str, Route]:
     if not isinstance(specs, dict):
         return {}
     allowed = {h.strip().lower() for h in os.getenv("HUB_CARD_WAKE_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    gh_repos = {name.strip().lower() for name in os.getenv("HUB_CARD_WAKE_GITHUB_REPOS", "").split(",")
+                if name.strip()}
     claude = spawner.routes()
     found = {}
     for agent, item in specs.items():
@@ -85,6 +89,14 @@ def routes() -> dict[str, Route]:
             token = os.getenv(spawner.token_env_name(agent), "").strip()
             if len(token) >= 20:
                 found[agent] = Route(kind, claude[agent], token)
+        if kind == "github_pr":
+            repo, pr = item.get("repo"), item.get("pr")
+            token = os.getenv(_token_name(agent), "").strip()
+            if isinstance(repo, str):
+                repo = repo.lower()
+                if (repo in gh_repos and GITHUB_REPO.fullmatch(repo) and type(pr) is int and 0 < pr < 10**9
+                        and len(token) >= 20 and not any(ch.isspace() for ch in token)):
+                    found[agent] = Route(kind, GITHUB_ROOT + repo + "/pulls/" + str(pr), token)
         if kind != "webhook":
             continue
         url = item.get("url")
@@ -153,7 +165,7 @@ def prepare(agent: str, request_key: str) -> tuple[dict, Wake | None]:
             """INSERT INTO tasks(id,context_id,from_agent,to_agent,skill,state,metadata_json,created_at,updated_at)
                VALUES (?,?,?,?,?,?,?,?,?)""",
             (task_id, task_id, "admin", agent, SKILL, store.SUBMITTED,
-             json.dumps({"helmWake": {"phase": "pending", "at": ts}}), ts, ts),
+             json.dumps({"helmWake": {"phase": "pending", "at": ts}, "helmWakeTransport": route.transport}), ts, ts),
         )
         store._insert_message(conn, task_id, "admin", store.ROLE_USER, {"parts": [{"text": INBOX_INSTRUCTION}]})
         seq = conn.execute(
@@ -195,6 +207,42 @@ def _post_webhook(route: Route, task_id: str) -> bool:
         return 200 <= response.status < 300
 
 
+class GitHubWakeDestinationRejected(Exception):
+    """The configured PR is no longer a safe signal destination."""
+
+
+def _post_github(route: Route, task_id: str) -> bool:
+    # Do not log the response, credentials, or GitHub content. A repo that has
+    # become public (or a PR that has closed/merged) must not receive signals.
+    repo, _, pr_text = route.url.removeprefix(GITHUB_ROOT).partition("/pulls/")
+    if not route.url.startswith(GITHUB_ROOT) or not GITHUB_REPO.fullmatch(repo) or not pr_text.isdecimal():
+        raise GitHubWakeDestinationRejected
+    headers = {
+        "Authorization": "Bearer " + route.token, "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-03-10",
+        "User-Agent": "Animarium-Helm-Wake",
+    }
+    opener = urllib.request.build_opener(spawner._NoRedirect())
+    read_req = urllib.request.Request(route.url, method="GET", headers=headers)
+    with opener.open(read_req, timeout=8) as response:
+        payload = json.loads(response.read(256 * 1024))
+    if not isinstance(payload, dict):
+        raise GitHubWakeDestinationRejected
+    base = payload.get("base") or {}
+    repo_data = base.get("repo") if isinstance(base, dict) else None
+    if (payload.get("state") != "open" or payload.get("draft") is not True
+            or payload.get("number") != int(pr_text) or not isinstance(repo_data, dict)
+            or repo_data.get("private") is not True or str(repo_data.get("full_name", "")).lower() != repo):
+        raise GitHubWakeDestinationRejected
+    comment_url = GITHUB_ROOT + repo + "/issues/" + pr_text + "/comments"
+    comment_req = urllib.request.Request(
+        comment_url, method="POST", headers=headers,
+        data=json.dumps({"body": "helm-wake-v1 " + task_id}, separators=(",", ":")).encode(),
+    )
+    with opener.open(comment_req, timeout=12) as response:
+        return response.status == 201
+
+
 def send(wake: Wake) -> None:
     try:
         route = _begin(wake)
@@ -205,9 +253,13 @@ def send(wake: Wake) -> None:
                 result = spawner._post_fire(route.url, route.token, f"role={wake.agent_id} task={wake.task_id}")
                 url = result.get("claude_code_session_url") if isinstance(result, dict) else None
                 accepted = isinstance(url, str) and url.startswith("https://claude.ai/")
+            elif route.transport == "github_pr":
+                accepted = _post_github(route, wake.task_id)
             else:
                 accepted = _post_webhook(route, wake.task_id)
             phase = "sent" if accepted else "unconfirmed"
+        except GitHubWakeDestinationRejected:
+            phase = "rejected"
         except urllib.error.HTTPError as error:
             phase = "rejected" if error.code in {400, 401, 403, 404, 422, 429} else "unconfirmed"
         except (OSError, ValueError):
