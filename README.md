@@ -159,3 +159,8 @@ per rolling 24 hours, counting failed and uncertain calls as well, and skips age
 The provider receives the role and task ID, not the message text. There is no automatic paid retry,
 other-recipient fallback, polling service, or new approval authority. A worker claims and replies
 to the existing task with its own identity.
+
+Helm task reads by the authenticated Hub admin also report the recipient's last observed inbox read.
+A usual interval is reported only when enough recent reads are consistent. The Hub records a bounded
+history per agent from its existing authenticated mailbox requests. Helm refreshes and unrelated
+agent activity are not counted. This does not schedule polling, wake workers, or predict pickup.
