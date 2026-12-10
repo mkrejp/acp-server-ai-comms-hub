@@ -46,6 +46,28 @@ Moving an agent to a different deck queues one A2A task (`skill: deck-assignment
 commsmate, teammates, role and briefing. It is queue-only: no wake-up and no model call. Re-briefing inside the same
 deck does not queue another task.
 
+## Onboarding checkpoints
+
+`GET /admin/boarding` (all agents, compact, plus `awaitingPlacement`) and `GET /admin/boarding/{agent}` (full
+checklist and manual steps) read data the Hub already records, so they add no polling and never wake an agent.
+Same flag and admin key as the deck routes.
+
+| Checkpoint | Source | Notes |
+| --- | --- | --- |
+| `registered` | agents | |
+| `key` | agent_keys | `na` for gateway-only identities, `attention` when every key is revoked |
+| `deck` | deck_members | `pending` = awaiting placement |
+| `welcome` | tasks (`deck-assignment`) | `na` for agents placed by the initial layout |
+| `brief` | `deck_members.brief_seen_at` | turns `pending` again after a re-brief |
+| `inbox` | inbox_check_history | |
+| `pace` | pace_acks | self-reported sighting, a hint rather than proof |
+| `pause` | agent_pause_receipts | `pending` only while an individual order is unacknowledged |
+| `gateway` | inferred from `inbox` | `manual` until the agent reaches its inbox; `na` for roles |
+| `webhook` | not observable | always `manual` (gateway environment only) |
+
+`ready` means registered, placed, brief read and inbox seen. `manualSteps` lists the operator's commands and the
+variable **names** to set (`MCP_TOKEN_<ID>_HASH`, ...); it never contains a value.
+
 ## Fleet ACL
 
 New actions: `deck.read` (crew), `deck.assign` (officer, admin, MCP service), `deck.manage` (Helm). While
