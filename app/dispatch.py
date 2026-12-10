@@ -104,6 +104,16 @@ def _parse(ts: str) -> datetime:
 FLEET_DAY_CAP = {"stop": 100, "standby": 100, "slow": 100, "dev_slow": 150, "half": 150, "full": 200}
 
 
+def _budget_left(now: datetime, pace_name: str) -> int:
+    """Gateway wakes (single wakes, fallbacks and digests alike) still allowed in the rolling 24 h."""
+    with store.connect() as conn:
+        used = conn.execute(
+            "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
+            (_ts(now - timedelta(days=1)),),
+        ).fetchone()[0]
+    return max(0, _fleet_day_cap(pace_name) - used)
+
+
 def _fleet_day_cap(pace_name: str = "half") -> int:
     """The pace's cap; HUB_DISPATCH_FLEET_DAY_CAP, when set, can only lower it."""
     cap = FLEET_DAY_CAP.get(pace_name, 100)
@@ -116,8 +126,10 @@ def _fleet_day_cap(pace_name: str = "half") -> int:
 
 # Where each identity's wake goes (Marek, 10 Dec 2026, tasks be27f295 / 6354f037). Config only:
 # giving one Grok bot its own webhook is one entry ("grokdocs=gateway"), no code change.
-DEFAULT_WAKE_TARGETS = ("claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; "
-                        "grokkapitan=gateway; fleetgrok=none; boardingcoord=none; *=none")
+# Without HUB_DISPATCH_WAKE_TARGETS nothing changes against before the digest work: Claude roles go through the
+# spawner, everyone else through the gateway. The map Marek decided on is in docs/dispatch.md and is switched on
+# by setting the env variable, not by deploying this code.
+DEFAULT_WAKE_TARGETS = "claude-*=spawner; fleetclaude=spawner; *=gateway"
 DIGEST_WINDOW = {"full": 30, "half": 30}  # minutes; every other pace: 180
 DIGEST_MAX_ITEMS = 50
 DIGEST_KEY = "dispatch_digest"
@@ -132,13 +144,22 @@ def wake_targets() -> list[tuple[str, str]]:
         pat, target = pat.strip().lower(), target.strip().lower()
         if not sep or not pat:
             continue
-        if target in ("spawner", "gateway", "none") or (target.startswith("digest:") and len(target) > 7):
+        if _valid_target(target):
             out.append((pat, target))
     return out
 
 
-def target_of(agent_id: str) -> str:
-    """Exact id first, then the longest matching pattern, then '*'; nothing matches = none."""
+def _valid_target(target: str) -> bool:
+    """'spawner', 'gateway', 'none', 'digest:<lead>', or 'spawner>gateway' / 'gateway>spawner' (target>fallback)."""
+    if ">" in target:
+        first, _, second = target.partition(">")
+        return first.strip() in ("spawner", "gateway") and second.strip() in ("spawner", "gateway") \
+            and first.strip() != second.strip()
+    return target in ("spawner", "gateway", "none") or (target.startswith("digest:") and len(target) > 7)
+
+
+def _target_raw(agent_id: str) -> str:
+    """The whole entry for the agent: exact id first, then the longest matching pattern, then '*'."""
     import fnmatch
     agent_id = agent_id.lower()
     best, best_len = "none", -1
@@ -150,6 +171,17 @@ def target_of(agent_id: str) -> str:
             if weight > best_len:
                 best, best_len = target, weight
     return best
+
+
+def target_of(agent_id: str) -> str:
+    """The primary target: exact id first, then the longest matching pattern, then '*'; nothing matches = none."""
+    return _target_raw(agent_id).split(">")[0].strip()
+
+
+def fallback_of(agent_id: str) -> str | None:
+    """The target to try when the primary one answers no_route or failed ('spawner>gateway'), else None."""
+    raw = _target_raw(agent_id)
+    return raw.split(">")[1].strip() if ">" in raw else None
 
 
 def kind_of(agent_id: str) -> str:
@@ -241,13 +273,27 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
                 continue  # recipient already answered: routed, waiting on someone else
             if store._agent_dispatch_blocked(policy, agent):
                 continue
-            if kind_of(agent) == "none":
-                continue
             if owner_only and row["from_agent"] not in OWNER_SENDERS:
                 continue
             d = conn.execute("SELECT * FROM dispatch_deliveries WHERE task_id=?", (row["id"],)).fetchone()
             d = _reset_if_claimed_since(conn, row, d)
             if d is not None and d["phase"] == "dead_letter":
+                continue
+            if kind_of(agent) == "none":
+                # Nobody is woken for this identity. It must not rot silently: past the claim deadline the task is
+                # dead-lettered, which marks the agent failing and reaches Kapitán's escalation. Not in dry run.
+                created = _parse(row["created_at"])
+                if not dry_run() and now - created > deadline:
+                    conn.execute(
+                        """INSERT INTO dispatch_deliveries(task_id, agent_id, attempts, phase, last_result, last_detail,
+                               updated_at) VALUES (?,?,0,'dead_letter','no_route','target none',?)
+                           ON CONFLICT(task_id) DO UPDATE SET phase='dead_letter', last_result='no_route',
+                               last_detail='target none', updated_at=excluded.updated_at""",
+                        (row["id"], agent, ts),
+                    )
+                    dead.append(row["id"])
+                else:
+                    later(created + deadline + timedelta(seconds=1))
                 continue
             attempts = d["attempts"] if d else 0
             too_old = now - _parse(row["created_at"]) > deadline and attempts >= MAX_ATTEMPTS - 1
@@ -272,7 +318,8 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
             if last and _parse(last) + window > now:
                 later(_parse(last) + window)
                 continue
-            agents.append({"agent": agent, "kind": kind_of(agent), "tasks": task_ids, "attempt": attempt_of[agent]})
+            agents.append({"agent": agent, "kind": kind_of(agent), "fallback": fallback_of(agent), "tasks": task_ids,
+                           "attempt": attempt_of[agent]})
 
         held_by_budget = []
         webhook = [a for a in agents if a["kind"] == "gateway"]
@@ -663,6 +710,20 @@ def _log_inventory(plan: dict) -> None:
             log.info(json.dumps({"message": line, "event": "dispatch.dry_task", "task": r["id"]}))
 
 
+def _wake_target(target: str, agent: str, tasks: list[str], attempt: int) -> tuple[str, str]:
+    if target == "spawner":
+        out = wake_claude(agent, tasks)
+        return out.get("result", "no_route"), out.get("outcome", "")
+    return wake_via_gateway(agent, tasks, attempt), "gateway"
+
+
+def _digest_leads(entries_by_lead: dict[str, list[dict]]) -> list[str]:
+    """Every lead that has a digest target, so urgent gated tasks are noticed even when nothing else is due."""
+    leads = set(entries_by_lead)
+    leads |= {t.split(":", 1)[1] for _, t in wake_targets() if t.startswith("digest:")}
+    return sorted(leads)
+
+
 def tick(now: datetime | None = None) -> dict:
     """One pass: ask what is due, wake each agent once, record the outcome."""
     plan = due(now)
@@ -674,9 +735,14 @@ def tick(now: datetime | None = None) -> dict:
     for entry in plan["agents"]:
         if entry["kind"].startswith("digest:"):
             digests.setdefault(entry["kind"].split(":", 1)[1], []).append(entry)
-    for lead, entries in sorted(digests.items()):
+    held_digests = []
+    for lead in _digest_leads(digests):
+        entries = digests.get(lead, [])
         digest = build_digest(lead, entries, plan["pace"], now_dt)
         if not digest["send"]:
+            continue
+        if not dry_run() and _budget_left(now_dt, plan["pace"]) < 1:
+            held_digests.append(lead)  # the fleet cap holds digests too; nothing is remembered, so it is retried
             continue
         if dry_run():
             result = "dry_run"
@@ -698,13 +764,18 @@ def tick(now: datetime | None = None) -> dict:
         if entry["kind"].startswith("digest:"):
             continue
         if dry_run():
-            result, detail = "dry_run", entry["kind"]
-        elif entry["kind"] == "spawner":
-            out = wake_claude(agent, tasks)
-            result, detail = out.get("result", "no_route"), out.get("outcome", "")
+            result, detail = "dry_run", entry["kind"] + (f">{entry['fallback']}" if entry.get("fallback") else "")
         else:
-            result = wake_via_gateway(agent, tasks, entry["attempt"])
-            detail = "gateway"
+            result, detail = _wake_target(entry["kind"], agent, tasks, entry["attempt"])
+            fb = entry.get("fallback")
+            if result in ("no_route", "failed") and fb:
+                if _budget_left(now_dt, plan["pace"]) < 1:
+                    detail += f"; fallback {fb} held by the fleet cap"
+                else:
+                    res2, det2 = _wake_target(fb, agent, tasks, entry["attempt"])
+                    detail += f"; fallback {fb}: {res2}"
+                    if res2 == "woke" or res2 == "failed":
+                        result = res2
         report(agent, tasks, result, detail, now)
         done.append({"agent": agent, "result": result, "tasks": len(tasks)})
     failures = [{"agent": d["agent"], "why": "buzení selhalo", "tasks": next(
@@ -727,7 +798,7 @@ def tick(now: datetime | None = None) -> dict:
                                         f"woken={summary} deadLettered={len(plan['deadLettered'])}",
                              "event": "dispatch.tick", "woken": done, "deadLettered": plan["deadLettered"],
                              "dryRun": dry_run(), "pace": plan["pace"]}))
-    return {**plan, "results": done, "dryRun": dry_run(), "escalation": escalation}
+    return {**plan, "results": done, "heldDigests": held_digests, "dryRun": dry_run(), "escalation": escalation}
 
 
 async def run_forever() -> None:  # pragma: no cover - exercised in deployment, tick() is tested

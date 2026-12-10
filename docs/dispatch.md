@@ -37,11 +37,15 @@ Also in this change:
 
 ## Wake targets and the digest for Kapitán
 
-Approved by Marek on 2026-12-10 (tasks be27f295, 6354f037, 8e3f468b). Each identity has one wake target,
-set in `HUB_DISPATCH_WAKE_TARGETS` (exact id first, then the longest matching pattern, then `*`):
+Approved by Marek on 2026-12-10 (tasks be27f295, 6354f037, 8e3f468b, 60fdeccd, c74ec076, 15f81104). Each identity has one
+wake target, set in `HUB_DISPATCH_WAKE_TARGETS` (exact id first, then the longest matching pattern, then `*`).
+
+**Without the variable nothing changes** against before the digest work: Claude roles go through the spawner, every other
+identity through the gateway (`claude-*=spawner; fleetclaude=spawner; *=gateway`). The decided map is switched on by
+setting the variable, never by deploying code:
 
 ```
-claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; fleetgrok=none; boardingcoord=none; *=none
+claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none
 ```
 
 | Target | Meaning |
@@ -49,19 +53,27 @@ claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gat
 | `spawner` | Claude roles and HookClaudius, through the spawner |
 | `gateway` | This agent's own webhook, through the gateway's `/internal/v1/wake` |
 | `digest:<lead>` | The task goes into a digest for `<lead>` (today Kapitán) instead of waking the agent |
-| `none` | Never woken (services such as `boardingcoord`, retired identities such as `fleetgrok`) |
+| `none` | Never woken (see below: it does not stay silent) |
+| `a>b` | Try `a`; when it answers `no_route` or `failed`, try `b` (`spawner>gateway` or `gateway>spawner`). Marek, 10 Dec 2026: fleetgrok and boardingcoord are `spawner>gateway`. A fallback to the gateway counts against the fleet cap |
 
 Giving one Grok bot its own webhook is one entry, for example `grokdocs=gateway`.
+
+**A `none` identity does not rot silently.** A task to an identity with target `none` (or one the map does not
+mention, when `*=none`) is dead-lettered once it is older than the claim deadline (30 min at HALF/FULL, 90 min
+otherwise). That marks the agent failing in `/admin/dispatch/status` and reaches Kapitán through the usual
+escalation, once per task. In dry run nothing is dead-lettered or escalated.
 
 **Digest.** One message to the lead's own webhook (through the gateway, which keeps the URL and secret),
 one line per waiting task: task id, recipient, sender, context, state and one line of text (120 chars,
 secrets redacted). At most 50 lines plus a total.
 - At most one digest per 30 min at HALF/FULL, per 3 h otherwise.
-- Merge/deploy tasks for the lead's agents that wait at the approval gate send at once, outside the window.
+- Merge/deploy tasks for the lead's agents that wait at the approval gate send at once, outside the window,
+  even when nothing else is due (the dispatcher looks at every lead in the map on each tick).
 - Nothing changed since the last digest: nothing is sent. Each digest carries
   `idempotency_key = digest:<sha256 of the sorted (task, state, last message)>`.
 - Each inclusion counts as one wake attempt for its tasks (backoff, dead-letter as usual). One digest counts
-  as one wake against the fleet cap.
+  as one wake against the fleet cap, and the cap holds digests too (urgent ones included): at the cap the digest is
+  not sent and not remembered, so it is retried on the next tick (`heldDigests` in the tick result).
 
 
 
@@ -73,7 +85,7 @@ secrets redacted). At most 50 lines plus a total.
 | `HUB_DISPATCH_FLEET_DAY_CAP` | unset | Optional lower cap for gateway wakes per 24 h (pace caps: SLOW 100, DEV SLOW 150, HALF 150, FULL 200) |
 | `HUB_DISPATCH_GATEWAY_WAKE_URL` | unset | `https://…/internal/v1/wake` once the gateway has it |
 | `HUB_DISPATCH_GATEWAY_WAKE_TOKEN` | unset | Service token for that endpoint, 32+ chars. Secret |
-| `HUB_DISPATCH_WAKE_TARGETS` | see above | Wake target per identity |
+| `HUB_DISPATCH_WAKE_TARGETS` | `claude-*=spawner; fleetclaude=spawner; *=gateway` | Wake target per identity |
 | `HUB_DISPATCH_LOOP` | `true` | `false` disables the loop (tests) |
 
 ## Routes (admin key)

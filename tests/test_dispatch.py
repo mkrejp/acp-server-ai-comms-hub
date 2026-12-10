@@ -281,15 +281,25 @@ def test_admin_bulk_cancel_and_purge(c):
 
 # --- wake targets and the digest for Kapitán (be27f295 / 6354f037) -------------------------
 
+KNOWN = ("fleetclaude:claude, claude-hook:claude, grokkapitan:grok, grokdocs:grok, fleetgrok:grok, "
+         "boardingcoord:service, dobbiedot:chatgpt, codex:agent")
+REC_MAP = ("claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; "
+           "fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none")
+
+
 def test_wake_target_map_defaults(env):
     env.delenv("HUB_DISPATCH_WAKE_TARGETS")
     from app import dispatch
     t = dispatch.target_of
+    # No env: the behaviour from before the digest work (Claude roles spawn, everyone else the gateway).
     assert t("claude-ragw") == "spawner" and t("fleetclaude") == "spawner"
-    assert t("grokdocs") == "digest:grokkapitan" and t("grokkapitan") == "gateway"
-    assert t("fleetgrok") == "none" and t("boardingcoord") == "none" and t("dobbiedot") == "none"
-    env.setenv("HUB_DISPATCH_WAKE_TARGETS", dispatch.DEFAULT_WAKE_TARGETS + "; grokdocs=gateway; bad; x=nope")
-    assert t("grokdocs") == "gateway" and t("grokucetni") == "digest:grokkapitan"
+    assert t("grokdocs") == "gateway" and t("fleetgrok") == "gateway" and t("boardingcoord") == "gateway"
+    # The decided map is opt-in through the env variable; fleetgrok and boardingcoord are never none.
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", REC_MAP + "; grokdocs=gateway; bad; x=nope; y=spawner>spawner")
+    assert t("grokdocs") == "gateway" and t("grokucetni") == "digest:grokkapitan" and t("dobbiedot") == "none"
+    assert t("fleetgrok") == "spawner" and dispatch.fallback_of("fleetgrok") == "gateway"
+    assert t("boardingcoord") == "spawner" and dispatch.fallback_of("boardingcoord") == "gateway"
+    assert dispatch.fallback_of("grokdocs") is None and t("y") == "none"
 
 
 @pytest.fixture()
@@ -361,3 +371,90 @@ def test_digest_dry_run_sends_nothing(digest_env, c):
     send(c, "codex", "grokdocs")
     out = dispatch.tick(at(0))
     assert sent == [] and out["results"][0]["result"] == "dry_run"
+
+
+def test_fallback_spawner_then_gateway(env, fires):
+    env.setenv("HUB_KNOWN_AGENTS", KNOWN)
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", REC_MAP)
+    from app import dispatch
+    from app.main import app
+    gw = []
+    env.setattr(dispatch, "wake_via_gateway", lambda a, t, n: gw.append(a) or "woke")
+    with TestClient(app) as c:
+        send(c, "codex", "fleetgrok")
+        send(c, "codex", "boardingcoord")
+        out = dispatch.tick(at(0))
+    # No spawn route for either: the spawner answers no_route, the gateway fallback wakes them.
+    assert sorted(gw) == ["boardingcoord", "fleetgrok"]
+    assert {r["agent"]: r["result"] for r in out["results"]} == {"boardingcoord": "woke", "fleetgrok": "woke"}
+
+
+def test_fallback_failed_stays_failed_and_respects_cap(env, fires):
+    env.setenv("HUB_KNOWN_AGENTS", KNOWN)
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", REC_MAP)
+    env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "1")
+    from app import dispatch
+    from app.main import app
+    gw = []
+    env.setattr(dispatch, "wake_via_gateway", lambda a, t, n: gw.append(a) or "failed")
+    with TestClient(app) as c:
+        send(c, "codex", "fleetgrok")
+        send(c, "codex", "boardingcoord")
+        out = dispatch.tick(at(0))
+    # One gateway wake fits under the cap; the second fallback is held, not sent.
+    assert len(gw) == 1
+    results = {r["agent"]: r["result"] for r in out["results"]}
+    assert sorted(results.values()) == ["failed", "no_route"]
+
+
+def test_none_target_task_is_dead_lettered_and_escalated(env, fires):
+    env.setenv("HUB_KNOWN_AGENTS", KNOWN)
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", REC_MAP)
+    from app import dispatch
+    from app.main import app
+    with TestClient(app) as c:
+        t = send(c, "grokdocs", "dobbiedot")["id"]
+        assert dispatch.tick(at(0))["deadLettered"] == []            # still within the claim deadline
+        out = dispatch.tick(at(100))                                  # past it (90 min at this pace)
+        assert out["deadLettered"] == [t] and out["escalation"]
+        assert dispatch.tick(at(200))["deadLettered"] == []           # once, not every tick
+        st = c.get("/admin/dispatch/status", headers={"Authorization": f"Bearer {ADMIN}"}).json()
+        assert any(a["agent"] == "dobbiedot" for a in st["alerts"])
+
+
+def test_none_target_dry_run_has_no_side_effects(env, fires):
+    env.setenv("HUB_KNOWN_AGENTS", KNOWN)
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", REC_MAP)
+    env.setenv("HUB_DISPATCH_DRY_RUN", "true")
+    from app import dispatch
+    from app.main import app
+    with TestClient(app) as c:
+        send(c, "grokdocs", "dobbiedot")
+        assert dispatch.tick(at(300))["deadLettered"] == []
+
+
+def test_urgent_gated_task_triggers_a_digest_by_itself(digest_env, c):
+    from app import dispatch
+    sent = []
+    digest_env.setattr(dispatch, "send_digest_via_gateway", lambda d: sent.append(d) or "woke")
+    send(c, "codex", "grokdocs", text="merge it", intent="merge")    # gated at once: no other task is due
+    assert dispatch.due(at(0))["agents"] == []
+    dispatch.tick(at(0))
+    assert len(sent) == 1 and sent[0]["urgent"] is True and sent[0]["items"][0]["to"] == "grokdocs"
+    dispatch.tick(at(1))
+    assert len(sent) == 1                                              # unchanged, not resent
+
+
+def test_digest_counts_against_the_fleet_cap(digest_env, c):
+    digest_env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "1")
+    from app import dispatch, store
+    sent = []
+    digest_env.setattr(dispatch, "send_digest_via_gateway", lambda d: sent.append(d) or "woke")
+    send(c, "codex", "grokdocs")
+    dispatch.tick(at(0))
+    assert len(sent) == 1
+    send(c, "codex", "grokucetni")
+    out = dispatch.tick(at(40))                                        # window over, cap (1) used up
+    assert len(sent) == 1 and out["heldDigests"] == ["grokkapitan"]
+    with store.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM dispatch_wakes WHERE result='woke'").fetchone()[0] == 1
