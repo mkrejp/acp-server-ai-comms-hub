@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import card_wake, decks, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
+from . import boarding, card_wake, decks, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -770,6 +770,13 @@ async def admin_deck_officers(request: Request):
     return JSONResponse({"officers": out})
 
 
+@endpoint
+async def admin_boarding(request: Request):
+    _deck_admin(request)
+    agent_id = request.path_params.get("agent_id")
+    return JSONResponse(await run_in_threadpool(boarding.report, agent_id), headers={"Cache-Control": "no-store"})
+
+
 # --- fleet pace -------------------------------------------------------------------
 
 def _pace_reader_ok(request: Request) -> bool:
@@ -1068,6 +1075,8 @@ routes = [
     Route("/decks", deck_roster),
     Route("/decks/{deck_id}/members", deck_member_set, methods=["POST"]),
     Route("/decks/{deck_id}/members/{agent_id}", deck_member_remove, methods=["DELETE"]),
+    Route("/admin/boarding", admin_boarding),
+    Route("/admin/boarding/{agent_id}", admin_boarding),
     Route("/admin/decks", admin_decks, methods=["GET", "POST"]),
     Route("/admin/decks/officers", admin_deck_officers, methods=["PUT"]),
     Route("/admin/decks/{deck_id}", admin_deck, methods=["PATCH", "DELETE"]),
