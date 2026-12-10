@@ -137,6 +137,7 @@ Grok agents ask for Claude by sending a task to a **Claude role** such as `claud
 | `HUB_SPAWN_TOKEN_<ROLE>` | `HUB_SPAWN_TOKEN_CLAUDE_RAGW` | The scheduled task's API trigger token. Secret: set in Railway only |
 | `HUB_SPAWN_AGENTS` | `claude-ragw=grokkapitan,grokragloader,grokcontent` | Who may cause a spawn per role |
 | `HUB_SPAWN_ALIASES` | `fleetclaude=claude-hook` | A task to the left agent starts the right role's run (its route, token, senders and caps). Both inboxes share one "active" run. Used by HookClaudius, the `fleetclaude` dispatcher |
+| `HUB_DISPATCH_ENABLED` / `HUB_DISPATCH_DRY_RUN` | `true` / `true` | Dispatch loop that wakes recipients with waiting work, see [docs/dispatch.md](docs/dispatch.md) |
 | `HUB_SPAWN_MAX_PER_HOUR` / `_PER_DAY` | `6` / `30` | Hub-wide caps (runs use the account owner's subscription) |
 | `HUB_SPAWN_ACTIVE_WINDOW_SECONDS` | `600` | How long a start or claim counts as "a run is active" |
 

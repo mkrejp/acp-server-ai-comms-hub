@@ -1,0 +1,225 @@
+"""Dispatch (webhook-tasks-consumer): what is due, backoff, dead-letter, routed, Claude wakes, heartbeat."""
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from starlette.testclient import TestClient
+
+GATEWAY = "gateway-key-0123456789-abcdefghijklmnop"
+ADMIN = "admin-key-0123456789-abcdefghijklmnopqrstuv"
+FIRE = "https://api.anthropic.com/v1/claude_code/routines/trig_01HOOKHOOKHOOKHOOKHOOKHO/fire"
+TOKEN = "sk-ant-oat01-hook-token-xxxxxxxxxxxxxxxx"
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    for k, v in {
+        "HUB_DB_PATH": str(tmp_path / "hub.sqlite3"),
+        "HUB_GATEWAY_KEY": GATEWAY,
+        "HUB_ADMIN_KEY": ADMIN,
+        "HUB_KNOWN_AGENTS": "fleetclaude:claude, claude-hook:claude, grokkapitan:grok, grokdocs:grok",
+        "HUB_AGENT_DELEGATES": "fleetclaude=claude-*",
+        "HUB_SPAWN_ENABLED": "true",
+        "HUB_SPAWN_ROUTES": f"claude-hook={FIRE}",
+        "HUB_SPAWN_TOKEN_CLAUDE_HOOK": TOKEN,
+        "HUB_SPAWN_AGENTS": "claude-hook=grokkapitan",
+        "HUB_SPAWN_ALIASES": "fleetclaude=claude-hook",
+        "HUB_DISPATCH_ENABLED": "true",
+        "HUB_DISPATCH_LOOP": "false",
+        "HUB_DISPATCH_DRY_RUN": "false",
+    }.items():
+        monkeypatch.setenv(k, v)
+    return monkeypatch
+
+
+@pytest.fixture()
+def fires(env):
+    calls = []
+
+    def fake(url, token, text):
+        calls.append(text)
+        return {"claude_code_session_id": "s", "claude_code_session_url": "https://claude.ai/code/s"}
+
+    from app import spawner
+    env.setattr(spawner, "_post_fire", fake)
+    return calls
+
+
+@pytest.fixture()
+def c(env):
+    from app.main import app
+    with TestClient(app) as client:
+        yield client
+
+
+def G(who):
+    return {"Authorization": f"Bearer {GATEWAY}", "X-Act-As": who}
+
+
+def send(c, who, to, text="do it", **meta):
+    msg = {"messageId": "m", "role": "ROLE_USER", "parts": [{"text": text}]}
+    if meta:
+        msg["metadata"] = meta
+    r = c.post(f"/agents/{to}/a2a", json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+                                          "params": {"message": msg}}, headers=G(who))
+    return r.json()["result"]["task"]
+
+
+def at(minutes):
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
+
+
+def test_backoff_then_dead_letter_without_route(c, env):
+    from app import dispatch
+    t = send(c, "grokkapitan", "grokdocs")
+    out = dispatch.tick(at(0))
+    assert out["results"] == [{"agent": "grokdocs", "result": "no_route", "tasks": 1}]
+    assert dispatch.due(at(1))["agents"] == []          # backoff 3 min
+    assert dispatch.due(at(1))["nextDue"] is not None
+    for minutes in (20, 40):                             # past the coalescing window each time
+        assert dispatch.tick(at(minutes))["results"][0]["result"] == "no_route"
+    final = dispatch.tick(at(80))                        # past the claim deadline after 3 attempts
+    assert final["results"] == [] and final["deadLettered"] == [t["id"]]
+    later = dispatch.due(at(200))["agents"]
+    assert [a["agent"] for a in later] == ["grokkapitan"]  # only the escalation, grokdocs stays dead
+    assert later[0]["tasks"] == [final["escalation"]]
+    st = c.get("/admin/dispatch/status", headers={"Authorization": f"Bearer {ADMIN}"}).json()
+    row = next(a for a in st["agents"] if a["agent"] == "grokdocs")
+    assert row["deadLetter"] == [t["id"]]
+
+
+def test_dry_run_wakes_nobody_and_does_not_spend_attempts(c, env, fires):
+    env.setenv("HUB_DISPATCH_DRY_RUN", "true")
+    from app import dispatch
+    send(c, "grokkapitan", "fleetclaude")
+    fires.clear()                                        # the request path fired; the loop must not
+    from app import store
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    out = dispatch.tick(at(0))
+    assert out["results"][0]["result"] == "dry_run" and fires == []
+    assert dispatch.status()["wakesToday"] == 0
+
+
+def test_fleetclaude_wakes_hookclaudius_once(c, env, fires):
+    from app import dispatch
+    t1 = send(c, "grokkapitan", "fleetclaude")
+    assert t1["metadata"]["hub"]["spawn"] == "spawned"   # the request path already fired
+    fires.clear()
+    from app import store
+    with store.tx() as conn:                             # pretend the run ended without touching it
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    out = dispatch.tick(at(0))
+    assert out["results"] == [{"agent": "fleetclaude", "result": "woke", "tasks": 1}]
+    assert len(fires) == 1 and "to=fleetclaude" in fires[0]
+    send(c, "grokkapitan", "fleetclaude")                # new work inside the window: coalesced
+    assert dispatch.due(at(5))["agents"] == []
+
+
+def test_routed_task_is_not_woken_again(c, env):
+    from app import dispatch
+    t = send(c, "grokkapitan", "grokdocs")
+    msg = {"messageId": "r", "role": "ROLE_AGENT", "parts": [{"text": "routed to Claude/x"}], "taskId": t["id"]}
+    c.post("/agents/grokdocs/a2a", json={"jsonrpc": "2.0", "id": 2, "method": "SendMessage",
+                                          "params": {"message": msg}}, headers=G("grokdocs"))
+    assert dispatch.due(at(0))["agents"] == []
+    assert dispatch.status()["agents"][0]["routed"] == 1
+
+
+def test_expired_lease_is_due_again_and_claim_resets(c, env):
+    from app import dispatch, store
+    t = send(c, "grokkapitan", "grokdocs")
+    dispatch.tick(at(0))
+    c.post(f"/tasks/{t['id']}/claim", json={"leaseSeconds": 60}, headers=G("grokdocs"))
+    assert dispatch.due(at(0.5))["agents"] == []         # live lease
+    with store.tx() as conn:
+        conn.execute("UPDATE tasks SET lease_until='2000-01-01T00:00:00.000000Z' WHERE id=?", (t["id"],))
+    due = dispatch.due(at(30))
+    assert due["agents"][0]["tasks"] == [t["id"]] and due["agents"][0]["attempt"] == 1
+
+
+def test_stop_only_wakes_for_marek(c, env):
+    from app import dispatch, store
+    from app import pace
+    send(c, "grokkapitan", "grokdocs")
+    store.update_pace(lambda doc: {**doc, "levers": {**doc["levers"], **pace.PRESETS["stop"]}})
+    plan = dispatch.due(at(0))
+    assert plan["pace"] == "stop" and plan["agents"] == []
+
+
+def test_heartbeat_renews_lease(c, env):
+    from app import store
+    t = send(c, "grokkapitan", "grokdocs")
+    c.post(f"/tasks/{t['id']}/claim", json={"leaseSeconds": 60}, headers=G("grokdocs"))
+    before = store.get_task(t["id"], "grokdocs")["metadata"]["hub"]["leaseUntil"]
+    c.post(f"/tasks/{t['id']}/events", json={"state": "TASK_STATE_WORKING"}, headers=G("grokdocs"))
+    after = store.get_task(t["id"], "grokdocs")["metadata"]["hub"]["leaseUntil"]
+    assert after > before
+
+
+def test_idempotency_key_returns_same_task(c, env):
+    a = send(c, "grokkapitan", "grokdocs", idempotencyKey="board:x:1")
+    b = send(c, "grokkapitan", "grokdocs", idempotencyKey="board:x:1")
+    assert a["id"] == b["id"]
+    assert send(c, "grokkapitan", "grokdocs", idempotencyKey="board:x:2")["id"] != a["id"]
+
+
+def test_disabled_answers_404(c, env):
+    env.setenv("HUB_DISPATCH_ENABLED", "false")
+    r = c.get("/admin/dispatch/status", headers={"Authorization": f"Bearer {ADMIN}"})
+    assert r.status_code == 404
+
+
+def test_failed_hookclaudius_wake_escalates_and_marks_failing(c, env):
+    from app import dispatch, spawner, store
+
+    def boom(url, token, text):
+        raise OSError("down")
+
+    env.setattr(spawner, "_post_fire", boom)
+    send(c, "grokkapitan", "fleetclaude")                 # the request path fails too
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    out = dispatch.tick(at(0))
+    assert out["results"][0]["result"] == "failed" and out["escalation"]
+    st = dispatch.status()
+    assert st["health"]["claude-hook"]["state"] == "failing"
+    assert [a["agent"] for a in st["alerts"]] == ["claude-hook"]
+    esc = store.get_task(out["escalation"], "grokkapitan")
+    assert esc["metadata"]["hub"]["to"] == "grokkapitan" and esc["metadata"]["hub"]["skill"] == "dispatch-escalation"
+    # a second failure inside the hour does not escalate again
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    assert dispatch.tick(at(20))["escalation"] is None
+    # a successful wake clears the alert
+    env.setattr(spawner, "_post_fire", lambda u, t, x: {"claude_code_session_url": "https://claude.ai/code/s"})
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    assert dispatch.tick(at(60))["results"][0]["result"] == "woke"
+    assert dispatch.status()["alerts"] == []
+
+
+def test_dead_letter_escalates_once(c, env):
+    from app import dispatch
+    t = send(c, "grokkapitan", "grokdocs")
+    for minutes in (0, 20, 40):
+        dispatch.tick(at(minutes))
+    out = dispatch.tick(at(80))
+    assert out["deadLettered"] == [t["id"]] and out["escalation"]
+    assert dispatch.status()["health"]["grokdocs"]["state"] == "failing"
+
+
+def test_fleet_cap_follows_pace(env):
+    from app import dispatch
+    assert [dispatch._fleet_day_cap(p) for p in ("slow", "dev_slow", "half", "full")] == [100, 100, 150, 200]
+    env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "120")
+    assert dispatch._fleet_day_cap("full") == 120 and dispatch._fleet_day_cap("slow") == 100
+
+
+def test_fleet_cap_follows_pace(c, env):
+    from app import dispatch
+    assert [dispatch._fleet_day_cap(p) for p in ("slow", "dev_slow", "half", "full")] == [100, 150, 150, 200]
+    env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "30")
+    assert dispatch._fleet_day_cap("full") == 30
+    env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "500")
+    assert dispatch._fleet_day_cap("slow") == 100
