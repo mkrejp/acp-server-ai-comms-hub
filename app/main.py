@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import boarding, boarding_coord, card_wake, decks, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
+from . import boarding, boarding_coord, card_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -410,6 +410,14 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
             raise HubError("INVALID_PARAMS", "helmWakeRequested must be boolean")
         meta["helmWakeRequested"] = requested_wake
         meta["helmWake"] = {"phase": "requested" if requested_wake else "queued", "at": store.now()}
+    idem = meta.pop("idempotencyKey", None)
+    if idem is not None and (not isinstance(idem, str) or not 0 < len(idem) <= 128):
+        raise HubError("INVALID_PARAMS", "idempotencyKey must be a string of 1-128 chars")
+    if idem:
+        existing = dispatch.find_idempotent(caller, idem)
+        if existing:
+            _log("task.idempotent", task=existing, by=caller)
+            return store.get_task(existing, caller, admin)
     gate = "secret" if secret else gates.detect_gate(skill, meta)
     task = store.create_task(
         caller,
@@ -420,6 +428,8 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
         gate=gate,
         metadata={k: v for k, v in meta.items() if k not in ("target",)},
     )
+    if idem:
+        dispatch.remember_idempotent(caller, idem, task["id"])
     _log("task.created", task=task["id"], frm=caller, to=target, gate=gate)
     return task
 
@@ -847,6 +857,24 @@ async def admin_boarding_welcome(request: Request):
 
 
 @endpoint
+async def admin_dispatch_status(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    if not dispatch.enabled():
+        raise HubError("NOT_FOUND", "Dispatch is not enabled", 404)
+    return JSONResponse(await run_in_threadpool(dispatch.status))
+
+
+@endpoint
+async def admin_dispatch_tick(request: Request):
+    who = _caller(request)
+    _require(who, "admin")
+    if not dispatch.enabled():
+        raise HubError("NOT_FOUND", "Dispatch is not enabled", 404)
+    return JSONResponse(await run_in_threadpool(dispatch.tick))
+
+
+@endpoint
 async def admin_boarding_status(request: Request):
     boarding_coord.require_enabled()
     _helm_admin(request)
@@ -1153,6 +1181,7 @@ async def lifespan(app):
     fleet_acl.init()
     decks.init()
     boarding.init()
+    dispatch.init()
     boarding_coord.init()
     documentator.init()
     roster, bad = _known_agents()
@@ -1177,7 +1206,14 @@ async def lifespan(app):
     if spawner.enabled() or spawner.routes():
         _log("spawner", **spawner.config_summary())
     _log("startup", version=VERSION, db=os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3"))
+    loop_task = None
+    if dispatch.enabled() and os.environ.get("HUB_DISPATCH_LOOP", "true").lower() != "false":
+        import asyncio
+        loop_task = asyncio.create_task(dispatch.run_forever())
+        _log("dispatch", dryRun=dispatch.dry_run(), tickSeconds=dispatch.tick_seconds())
     yield
+    if loop_task:
+        loop_task.cancel()
 
 
 routes = [
@@ -1209,6 +1245,8 @@ routes = [
     Route("/admin/boarding", admin_boarding),
     Route("/admin/boarding/verify", admin_boarding_verify),
     Route("/admin/boarding/status", admin_boarding_status),
+    Route("/admin/dispatch/status", admin_dispatch_status),
+    Route("/admin/dispatch/tick", admin_dispatch_tick, methods=["POST"]),
     Route("/admin/boarding/requests", admin_boarding_request, methods=["POST"]),
     Route("/admin/boarding/plans", admin_boarding_plans),
     Route("/admin/boarding/plans/{plan_id}", admin_boarding_plan),

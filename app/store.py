@@ -1056,6 +1056,11 @@ def post_event(
                WHERE id=?""",
             (new_state, new_gate, ts, clear_lease, clear_lease, task_id),
         )
+        if (not clear_lease and new_state == WORKING and caller == t["lease_owner"]
+                and _live_lease(t, caller, ts)):
+            # Heartbeat: progress from the lease holder renews the lease by the default length.
+            renew = int(os.environ.get("LEASE_SECONDS", "1800"))
+            conn.execute("UPDATE tasks SET lease_until=MAX(lease_until, ?) WHERE id=?", (_later(renew), task_id))
         _event(
             conn,
             task_id,

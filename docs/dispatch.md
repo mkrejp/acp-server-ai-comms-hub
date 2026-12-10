@@ -1,0 +1,65 @@
+# Dispatch (webhook-tasks-consumer)
+
+The hub wakes recipients that have work waiting, retries with backoff, and shows what is stuck.
+Approved by Marek on 2026-12-10 (design review "Solution design review: webhook-tasks-consumer", task ce8dab27):
+the dispatcher runs **inside acp-hub** (D1), and the hub runs always-on on the Coolify instance on
+EasyElephantVPS (Hostman, IP 153.52.100.24, limits 0.5 GB RAM, 2 vCPU, 5 GB volume).
+
+Off by default. With `HUB_DISPATCH_ENABLED` unset nothing runs and `/admin/dispatch/*` answers 404.
+
+## What it does every tick (120 s)
+
+1. **Due tasks.** A task is due when it is `SUBMITTED` with no gate, or `WORKING` with an expired lease, and:
+   - the recipient has not answered it yet. If the last message is from the recipient, the task counts as
+     **routed** (for example HookClaudius handed it to a Claude chat) and is not woken again;
+   - the recipient is not paused (`pausePolicy`);
+   - the pace allows it: at `STOP` and `STAND BY` only tasks from Marek (`admin`, `helm`) wake anyone.
+2. **One wake per agent.** All due tasks of an agent go into one wake, at most once per coalescing window:
+   5 min at FULL, 15 min at HALF, 30 min at SLOW, DEV SLOW, STAND BY and STOP.
+3. **How it wakes.**
+   - Claude roles, and `fleetclaude` through its alias (HookClaudius): the existing spawner. Tokens, sender
+     allowlist and caps stay as they are; a run that is already active counts as woken, never fired twice.
+   - Everyone else: the gateway's `/internal/v1/wake` (ids only; the gateway keeps webhook URLs and secrets).
+     Until that gateway endpoint exists, these wakes report `no_route`.
+4. **Backoff and dead-letter.** Attempts at 0, +3, +9, +27 min. After 4 attempts, or after the claim deadline
+   (30 min at HALF/FULL, 90 min otherwise) with 3 attempts made, the task is dead-lettered and shows red in
+   `GET /admin/dispatch/status`. A claim after a wake starts a fresh cycle.
+5. **Fleet cap.** At most `HUB_DISPATCH_FLEET_DAY_CAP` (default 40) gateway wakes per rolling 24 h.
+
+Also in this change:
+- **Heartbeat:** a `WORKING` update from the lease holder renews the lease (`LEASE_SECONDS`, default 1800).
+- **Idempotency:** `metadata.idempotencyKey` (1–128 chars) on a new task returns the existing task for the same
+  sender and key within 7 days.
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HUB_DISPATCH_ENABLED` | unset | `true` turns the loop and routes on |
+| `HUB_DISPATCH_DRY_RUN` | `true` | Decide and log, wake nobody, spend no attempts |
+| `HUB_DISPATCH_TICK_SECONDS` | `120` | Loop interval (minimum 30) |
+| `HUB_DISPATCH_FLEET_DAY_CAP` | `40` | Gateway wakes per 24 h (raise to 120 at HALF/FULL, D9) |
+| `HUB_DISPATCH_GATEWAY_WAKE_URL` | unset | `https://…/internal/v1/wake` once the gateway has it |
+| `HUB_DISPATCH_GATEWAY_WAKE_TOKEN` | unset | Service token for that endpoint, 32+ chars. Secret |
+| `HUB_DISPATCH_LOOP` | `true` | `false` disables the loop (tests) |
+
+## Routes (admin key)
+
+| Route | Purpose |
+| --- | --- |
+| `GET /admin/dispatch/status` | Per agent: pending, routed, working, expired leases, dead-lettered task ids, last result; `dispatcherSeenAt`, `wakesToday` |
+| `POST /admin/dispatch/tick` | Run one tick now (for Helm's Re-dispatch and for testing) |
+
+## Running on Coolify (EasyElephantVPS)
+
+The loop needs a process that stays up, so the hub moves from Railway (app sleep) to the Coolify instance.
+
+1. Coolify application from this repo, build pack Dockerfile, one replica only (SQLite has one writer).
+2. Limits: memory 512 MB, CPU 2. Persistent volume at `/data` (`HUB_DB_PATH=/data/hub.sqlite3`). Health check `GET /healthz`.
+3. Domain from Coolify (sslip.io on 153.52.100.24) or a custom one; Traefik issues the certificate.
+4. Copy the existing variables from Railway, then the SQLite file (hub stopped on both sides), then point the
+   gateway's hub URL at the new address.
+5. Start with `HUB_DISPATCH_ENABLED=true` and `HUB_DISPATCH_DRY_RUN=true` for 48 h, compare the logged
+   `dispatch.tick` decisions with reality, then set `HUB_DISPATCH_DRY_RUN=false`.
+
+Rollback: `HUB_DISPATCH_ENABLED=false`. Attempts stay in `dispatch_deliveries` and are ignored.

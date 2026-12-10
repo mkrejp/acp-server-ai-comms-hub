@@ -1,0 +1,435 @@
+"""Dispatch: reliable delivery and wake-up of task recipients (role webhook-tasks-consumer).
+
+Runs inside acp-hub (decision D1). The hub is deployed always-on (Coolify), so a small asyncio loop
+ticks every HUB_DISPATCH_TICK_SECONDS (default 120) and wakes recipients that have work waiting.
+Delivery state is derived from the tasks table; this module only records wake attempts.
+
+Configuration (nothing runs and /admin/dispatch/* answers 404 unless HUB_DISPATCH_ENABLED=true):
+
+    HUB_DISPATCH_ENABLED=true
+    HUB_DISPATCH_DRY_RUN=true             default: decide and log, wake nobody
+    HUB_DISPATCH_TICK_SECONDS=120
+    HUB_DISPATCH_FLEET_DAY_CAP=40         webhook wakes per rolling 24 h for the whole fleet
+    HUB_DISPATCH_GATEWAY_WAKE_URL=https://.../internal/v1/wake   (gateway PR; until then Grok
+    HUB_DISPATCH_GATEWAY_WAKE_TOKEN=<32+>                          agents count as no_route)
+
+A task is due for a wake when it is SUBMITTED (no gate) or WORKING with an expired lease, its
+recipient has not answered it yet (the last message is not from the recipient: that is "routed"),
+the recipient is not paused, and the pace allows it (STOP and STAND BY: only Marek's own tasks).
+Attempts back off 3/9/27 min; after 4 the task is dead-lettered and shows red in
+/admin/dispatch/status for Helm. One wake per agent per coalescing window covers all its due tasks.
+Claude roles (and fleetclaude through its alias, HookClaudius) are woken through the spawner, so
+their tokens and caps stay where they are; Grok agents through the gateway, which keeps the secrets.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+from . import spawner, store
+
+log = logging.getLogger("acp-hub")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS dispatch_deliveries (
+    task_id          TEXT PRIMARY KEY,
+    agent_id         TEXT NOT NULL,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    phase            TEXT NOT NULL DEFAULT 'pending',
+    last_attempt_at  TEXT,
+    next_attempt_at  TEXT,
+    last_result      TEXT,
+    last_detail      TEXT,
+    updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dispatch_deliveries_agent ON dispatch_deliveries(agent_id, last_attempt_at);
+CREATE TABLE IF NOT EXISTS dispatch_wakes (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id    TEXT NOT NULL,
+    result      TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dispatch_wakes_created ON dispatch_wakes(created_at);
+CREATE TABLE IF NOT EXISTS idempotency (
+    from_agent  TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    task_id     TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (from_agent, key)
+);
+"""
+
+BACKOFF_MINUTES = (3, 9, 27)
+MAX_ATTEMPTS = 4
+SEEN_KEY = "dispatch_seen"
+RESULTS = {"woke", "failed", "no_route", "dry_run"}
+# Coalescing window and claim deadline per pace, in minutes. STOP/STAND BY: only Marek's own tasks.
+WINDOW = {"full": 5, "half": 15, "slow": 30, "dev_slow": 30, "standby": 30, "stop": 30}
+CLAIM_DEADLINE = {"full": 30, "half": 30, "slow": 90, "dev_slow": 90, "standby": 90, "stop": 90}
+OWNER_SENDERS = {"admin", "helm"}
+KICK_TIMEOUT = 3
+
+
+def enabled() -> bool:
+    return os.environ.get("HUB_DISPATCH_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+
+
+def init() -> None:
+    with store.connect() as conn:
+        conn.executescript(SCHEMA)
+
+
+def _ts(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse(ts: str) -> datetime:
+    return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+
+
+def _fleet_day_cap() -> int:
+    try:
+        return max(0, int(os.environ.get("HUB_DISPATCH_FLEET_DAY_CAP", "40")))
+    except ValueError:
+        return 40
+
+
+def kind_of(agent_id: str) -> str:
+    """'claude' when the hub can start a run for the agent itself (route or alias), else 'webhook'."""
+    role = spawner.aliases().get(agent_id, agent_id)
+    return "claude" if role in spawner.routes() else "webhook"
+
+
+# --- idempotency -------------------------------------------------------------
+
+def find_idempotent(from_agent: str, key: str) -> str | None:
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT task_id FROM idempotency WHERE from_agent=? AND key=? AND created_at>?",
+            (from_agent, key, store._ago(7 * 86400)),
+        ).fetchone()
+        return row["task_id"] if row else None
+
+
+def remember_idempotent(from_agent: str, key: str, task_id: str) -> None:
+    with store.tx() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO idempotency(from_agent, key, task_id, created_at) VALUES (?,?,?,?)",
+            (from_agent, key, task_id, store.now()),
+        )
+
+
+# --- what is due ---------------------------------------------------------------
+
+def _candidates(conn, ts: str) -> list:
+    return conn.execute(
+        """SELECT t.id, t.to_agent, t.from_agent, t.state, t.lease_until, t.created_at,
+                  (SELECT role FROM messages m WHERE m.task_id=t.id ORDER BY seq DESC LIMIT 1) AS last_role
+             FROM tasks t
+            WHERE t.gate IS NULL
+              AND (t.state=? OR (t.state=? AND t.lease_until IS NOT NULL AND t.lease_until<?))
+              AND t.to_agent NOT IN ('admin')""",
+        (store.SUBMITTED, store.WORKING, ts),
+    ).fetchall()
+
+
+def _reset_if_claimed_since(conn, row, d) -> object:
+    """A claim after the last attempt means the agent got it: start a fresh delivery cycle."""
+    if d is None or not d["last_attempt_at"]:
+        return d
+    claimed = conn.execute(
+        "SELECT 1 FROM events WHERE task_id=? AND type='claimed' AND created_at>? LIMIT 1",
+        (row["id"], d["last_attempt_at"]),
+    ).fetchone()
+    if claimed:
+        conn.execute("DELETE FROM dispatch_deliveries WHERE task_id=?", (row["id"],))
+        return None
+    return d
+
+
+def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
+    """Agents to wake now, each with its due task ids, plus when to ask again (nextDue)."""
+    now = now or datetime.now(timezone.utc)
+    ts = _ts(now)
+    with store.tx() as conn:
+        policy = store._read_pace(conn)
+        pace_name = policy.get("pace") or "half"
+        window = timedelta(minutes=WINDOW.get(pace_name, 15))
+        deadline = timedelta(minutes=CLAIM_DEADLINE.get(pace_name, 30))
+        owner_only = pace_name in ("stop", "standby")
+        wakes_day = conn.execute(
+            "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
+            (_ts(now - timedelta(days=1)),),
+        ).fetchone()[0]
+        budget_left = max(0, _fleet_day_cap() - wakes_day)
+
+        per_agent: dict[str, list[str]] = {}
+        attempt_of: dict[str, int] = {}
+        next_due: datetime | None = None
+        dead: list[str] = []
+
+        def later(t: datetime) -> None:
+            nonlocal next_due
+            if t > now and (next_due is None or t < next_due):
+                next_due = t
+
+        for lease_row in conn.execute(
+            "SELECT lease_until FROM tasks WHERE state=? AND lease_until>=? AND gate IS NULL", (store.WORKING, ts)
+        ):
+            later(_parse(lease_row["lease_until"]) + timedelta(seconds=1))
+
+        for row in _candidates(conn, ts):
+            agent = row["to_agent"]
+            if row["state"] == store.SUBMITTED and row["last_role"] == store.ROLE_AGENT:
+                continue  # recipient already answered: routed, waiting on someone else
+            if store._agent_dispatch_blocked(policy, agent):
+                continue
+            if owner_only and row["from_agent"] not in OWNER_SENDERS:
+                continue
+            d = conn.execute("SELECT * FROM dispatch_deliveries WHERE task_id=?", (row["id"],)).fetchone()
+            d = _reset_if_claimed_since(conn, row, d)
+            if d is not None and d["phase"] == "dead_letter":
+                continue
+            attempts = d["attempts"] if d else 0
+            too_old = now - _parse(row["created_at"]) > deadline and attempts >= MAX_ATTEMPTS - 1
+            if attempts >= MAX_ATTEMPTS or (too_old and d is not None and d["next_attempt_at"] and _parse(d["next_attempt_at"]) <= now):
+                conn.execute(
+                    "UPDATE dispatch_deliveries SET phase='dead_letter', updated_at=? WHERE task_id=?", (ts, row["id"])
+                )
+                dead.append(row["id"])
+                continue
+            if d is not None and d["next_attempt_at"] and _parse(d["next_attempt_at"]) > now:
+                later(_parse(d["next_attempt_at"]))
+                continue
+            per_agent.setdefault(agent, []).append(row["id"])
+            attempt_of[agent] = max(attempt_of.get(agent, 0), attempts + 1)
+
+        agents = []
+        for agent, task_ids in sorted(per_agent.items()):
+            last = conn.execute(
+                "SELECT MAX(created_at) FROM dispatch_wakes WHERE agent_id=? AND result IN ('woke','failed')",
+                (agent,),
+            ).fetchone()[0]
+            if last and _parse(last) + window > now:
+                later(_parse(last) + window)
+                continue
+            agents.append({"agent": agent, "kind": kind_of(agent), "tasks": task_ids, "attempt": attempt_of[agent]})
+
+        held_by_budget = []
+        webhook = [a for a in agents if a["kind"] == "webhook"]
+        if len(webhook) > budget_left:  # Claude runs have their own caps in the spawner
+            held_by_budget = [a["agent"] for a in webhook[budget_left:]]
+            agents = [a for a in agents if a["agent"] not in held_by_budget]
+            later(now + timedelta(hours=1))
+
+        if mark_seen:
+            conn.execute(
+                "INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at, "
+                "updated_by=excluded.updated_by",
+                (SEEN_KEY, json.dumps({"at": ts}), ts, "dispatcher"),
+            )
+    for task_id in dead:
+        log.info(json.dumps({"event": "dispatch.dead_lettered", "task": task_id}))
+    return {
+        "now": ts,
+        "pace": pace_name,
+        "agents": agents,
+        "deadLettered": dead,
+        "heldByBudget": held_by_budget,
+        "nextDue": _ts(next_due) if next_due else None,
+    }
+
+
+# --- reporting -------------------------------------------------------------------
+
+def report(agent: str, task_ids: list[str], result: str, detail: str = "", now: datetime | None = None) -> dict:
+    if result not in RESULTS:
+        raise store.HubError("INVALID_PARAMS", "result must be one of " + ", ".join(sorted(RESULTS)))
+    if not isinstance(task_ids, list) or not task_ids or len(task_ids) > 200:
+        raise store.HubError("INVALID_PARAMS", "tasks must be a non-empty list (max 200)")
+    now = now or datetime.now(timezone.utc)
+    ts = _ts(now)
+    detail = (detail or "")[:200]
+    out = []
+    with store.tx() as conn:
+        for task_id in task_ids:
+            row = conn.execute("SELECT to_agent FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row or row["to_agent"] != agent:
+                continue
+            d = conn.execute("SELECT * FROM dispatch_deliveries WHERE task_id=?", (task_id,)).fetchone()
+            attempts = d["attempts"] if d else 0
+            if result != "dry_run":
+                attempts += 1
+            step = BACKOFF_MINUTES[min(max(attempts, 1), len(BACKOFF_MINUTES)) - 1]
+            phase = "dead_letter" if attempts >= MAX_ATTEMPTS else "pending"
+            conn.execute(
+                """INSERT INTO dispatch_deliveries(task_id, agent_id, attempts, phase, last_attempt_at,
+                       next_attempt_at, last_result, last_detail, updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(task_id) DO UPDATE SET attempts=excluded.attempts, phase=excluded.phase,
+                       last_attempt_at=excluded.last_attempt_at, next_attempt_at=excluded.next_attempt_at,
+                       last_result=excluded.last_result, last_detail=excluded.last_detail,
+                       updated_at=excluded.updated_at""",
+                (task_id, agent, attempts, phase, ts, _ts(now + timedelta(minutes=step)), result, detail, ts),
+            )
+            out.append({"task": task_id, "attempts": attempts, "phase": phase})
+        if result != "dry_run":
+            conn.execute(
+                "INSERT INTO dispatch_wakes(agent_id, result, created_at) VALUES (?,?,?)", (agent, result, ts)
+            )
+    log.info(json.dumps({"event": "dispatch.report", "agent": agent, "result": result, "tasks": len(out)}))
+    return {"agent": agent, "result": result, "tasks": out}
+
+
+# --- waking a Claude role --------------------------------------------------------
+
+def wake_claude(agent: str, task_ids: list[str]) -> dict:
+    """Start (or reuse) the agent's Claude run through the spawner. Never fires twice for one run."""
+    if kind_of(agent) != "claude":
+        return {"agent": agent, "outcome": "no_route"}
+    for task_id in task_ids:
+        try:
+            with store.connect() as conn:
+                task = store._task_dict(conn, store._load(conn, task_id))
+        except store.HubError:
+            continue
+        if (task.get("metadata") or {}).get("hub", {}).get("to") != agent:
+            continue
+        _, outcome = spawner.maybe_spawn(task)
+        if outcome in ("spawned", "active"):
+            return {"agent": agent, "task": task_id, "outcome": outcome, "result": "woke"}
+        if outcome in ("not_ready",):
+            continue
+        return {"agent": agent, "task": task_id, "outcome": outcome,
+                "result": "failed" if outcome in ("failed", "error") else "no_route"}
+    return {"agent": agent, "outcome": "not_ready", "result": "no_route"}
+
+
+# --- status for Helm --------------------------------------------------------------
+
+def status() -> dict:
+    now = datetime.now(timezone.utc)
+    ts = _ts(now)
+    with store.connect() as conn:
+        seen = conn.execute("SELECT value_json FROM settings WHERE key=?", (SEEN_KEY,)).fetchone()
+        rows = conn.execute(
+            """SELECT t.id, t.to_agent, t.state, t.created_at, t.lease_until, d.attempts, d.phase, d.last_result,
+                      d.last_attempt_at,
+                      (SELECT role FROM messages m WHERE m.task_id=t.id ORDER BY seq DESC LIMIT 1) AS last_role
+                 FROM tasks t LEFT JOIN dispatch_deliveries d ON d.task_id=t.id
+                WHERE t.state IN (?,?) AND t.gate IS NULL""",
+            (store.SUBMITTED, store.WORKING),
+        ).fetchall()
+        wakes_day = conn.execute(
+            "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
+            (_ts(now - timedelta(days=1)),),
+        ).fetchone()[0]
+    agents: dict[str, dict] = {}
+    for r in rows:
+        a = agents.setdefault(r["to_agent"], {"agent": r["to_agent"], "kind": kind_of(r["to_agent"]), "pending": 0,
+                                               "routed": 0, "working": 0, "leaseExpired": 0, "deadLetter": [],
+                                               "oldestPendingAt": None, "lastResult": None})
+        if r["state"] == store.WORKING:
+            if r["lease_until"] and r["lease_until"] < ts:
+                a["leaseExpired"] += 1
+            else:
+                a["working"] += 1
+            continue
+        if r["phase"] == "dead_letter":
+            a["deadLetter"].append(r["id"])
+        elif r["last_role"] == store.ROLE_AGENT:
+            a["routed"] += 1
+        else:
+            a["pending"] += 1
+            if a["oldestPendingAt"] is None or r["created_at"] < a["oldestPendingAt"]:
+                a["oldestPendingAt"] = r["created_at"]
+        if r["last_result"]:
+            a["lastResult"] = r["last_result"]
+    return {
+        "enabled": enabled(),
+        "dispatcherSeenAt": json.loads(seen["value_json"]).get("at") if seen else None,
+        "wakesToday": wakes_day,
+        "fleetDayCap": _fleet_day_cap(),
+        "agents": sorted(agents.values(), key=lambda a: (-len(a["deadLetter"]), -a["pending"], a["agent"])),
+    }
+
+
+# --- the loop -------------------------------------------------------------------------
+
+def dry_run() -> bool:
+    return os.environ.get("HUB_DISPATCH_DRY_RUN", "true").strip().lower() not in {"0", "false", "no"}
+
+
+def tick_seconds() -> int:
+    try:
+        return max(30, int(os.environ.get("HUB_DISPATCH_TICK_SECONDS", "120")))
+    except ValueError:
+        return 120
+
+
+def _gateway_target() -> tuple[str, str] | None:
+    url = (os.environ.get("HUB_DISPATCH_GATEWAY_WAKE_URL") or "").strip()
+    token = (os.environ.get("HUB_DISPATCH_GATEWAY_WAKE_TOKEN") or "").strip()
+    if not url.startswith("https://") or len(token) < 32:
+        return None
+    return url, token
+
+
+def wake_via_gateway(agent: str, task_ids: list[str], attempt: int) -> str:
+    """POST ids only to the gateway's wake endpoint; the gateway holds the agent's webhook secret."""
+    target = _gateway_target()
+    if not target:
+        return "no_route"
+    url, token = target
+    body = json.dumps({"v": 2, "recipient": agent, "task_ids": task_ids, "attempt": attempt,
+                       "wake_id": f"{agent}-{int(time.time())}"}).encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.build_opener(spawner._NoRedirect()).open(req, timeout=10) as resp:
+            return "woke" if 200 <= resp.status < 300 else "failed"
+    except urllib.error.HTTPError as e:
+        return "no_route" if e.code == 404 else "failed"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return "failed"
+
+
+def tick(now: datetime | None = None) -> dict:
+    """One pass: ask what is due, wake each agent once, record the outcome."""
+    plan = due(now)
+    done = []
+    for entry in plan["agents"]:
+        agent, tasks = entry["agent"], entry["tasks"]
+        if dry_run():
+            result, detail = "dry_run", entry["kind"]
+        elif entry["kind"] == "claude":
+            out = wake_claude(agent, tasks)
+            result, detail = out.get("result", "no_route"), out.get("outcome", "")
+        else:
+            result = wake_via_gateway(agent, tasks, entry["attempt"])
+            detail = "gateway"
+        report(agent, tasks, result, detail, now)
+        done.append({"agent": agent, "result": result, "tasks": len(tasks)})
+    if done or plan["deadLettered"]:
+        log.info(json.dumps({"event": "dispatch.tick", "woken": done, "deadLettered": plan["deadLettered"],
+                             "dryRun": dry_run(), "pace": plan["pace"]}))
+    return {**plan, "results": done, "dryRun": dry_run()}
+
+
+async def run_forever() -> None:  # pragma: no cover - exercised in deployment, tick() is tested
+    import asyncio
+
+    from starlette.concurrency import run_in_threadpool
+
+    while True:
+        try:
+            await run_in_threadpool(tick)
+        except Exception:
+            log.exception("dispatch tick failed")
+        await asyncio.sleep(tick_seconds())
