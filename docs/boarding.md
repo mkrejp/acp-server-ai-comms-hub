@@ -87,7 +87,7 @@ nothing to do, so approving the same plan again is harmless. One `deck_audit` ro
 | Fleet ACL | refuses to run or execute unless `FLEET_ACL_MODE` is `off` |
 | Concurrency | one run at a time (120 s lease) |
 | Model calls | at most 3 per request; `HUB_BOARDING_DAY_CAP` per rolling 24 h (default 10, hard max 30, invalid = 0), counted at reservation; also bounded by the pace `maxHour` / `maxDay` |
-| Output | 800 tokens, JSON-schema response format, temperature 0 |
+| Output | 1600 tokens (a thinking model spends part of this on reasoning), JSON-schema response format, temperature 0 |
 | Pace and pause | no run while pace `spawn` is false, `maxHour`/`maxDay` is 0, or `boardingcoord` is paused / stop / standby |
 | Failure | no automatic retry. Provider errors and invalid output leave the request in `INPUT_REQUIRED` with the reason; the requester can reply to try again within the per-request limit. |
 | Checkpoints | every attempt in `boarding_attempts`: prompt hash, brief hash, model, outcome, token usage |
