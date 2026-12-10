@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import time
+import uuid
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -68,6 +69,11 @@ CREATE TABLE IF NOT EXISTS idempotency (
 BACKOFF_MINUTES = (3, 9, 27)
 MAX_ATTEMPTS = 4
 SEEN_KEY = "dispatch_seen"
+HEALTH_KEY = "dispatch_health"
+ESCALATION_KEY = "dispatch_escalated"
+ESCALATE_TO = "grokkapitan"
+ESCALATION_SKILL = "dispatch-escalation"
+ESCALATION_EVERY = {"full": 60, "half": 60}  # minutes; every other pace: 180
 RESULTS = {"woke", "failed", "no_route", "dry_run"}
 # Coalescing window and claim deadline per pace, in minutes. STOP/STAND BY: only Marek's own tasks.
 WINDOW = {"full": 5, "half": 15, "slow": 30, "dev_slow": 30, "standby": 30, "stop": 30}
@@ -247,6 +253,71 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
     }
 
 
+# --- health and escalation (D3) ------------------------------------------------------
+
+def _get_json(conn, key: str, default):
+    row = conn.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+    try:
+        return json.loads(row["value_json"]) if row else default
+    except ValueError:
+        return default
+
+
+def _put_json(conn, key: str, value, ts: str) -> None:
+    conn.execute(
+        "INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at, "
+        "updated_by=excluded.updated_by",
+        (key, json.dumps(value), ts, "dispatch"),
+    )
+
+
+def health_key(agent: str) -> str:
+    """Health is kept per waking role: fleetclaude's wakes are HookClaudius (claude-hook)."""
+    return spawner.aliases().get(agent, agent)
+
+
+def _set_health(conn, agent: str, ok: bool, reason: str, task_ids: list[str], ts: str) -> bool:
+    """Record ok/failing for the agent's waking role. Returns True when it just turned failing."""
+    health = _get_json(conn, HEALTH_KEY, {})
+    key = health_key(agent)
+    prev = health.get(key, {}).get("state")
+    if ok:
+        health[key] = {"state": "ok", "since": ts if prev != "ok" else health[key].get("since", ts)}
+    else:
+        since = health.get(key, {}).get("since", ts) if prev == "failing" else ts
+        health[key] = {"state": "failing", "since": since, "reason": reason[:120], "tasks": task_ids[:20]}
+    _put_json(conn, HEALTH_KEY, health, ts)
+    return not ok and prev != "failing"
+
+
+def _escalate(conn, pace_name: str, items: list[dict], ts: str, now: datetime) -> str | None:
+    """One summary task to the fleet lead, rate-limited by pace. Returns the task id or None."""
+    if not items or dry_run():
+        return None
+    last = _get_json(conn, ESCALATION_KEY, {}).get("at")
+    every = timedelta(minutes=ESCALATION_EVERY.get(pace_name, 180))
+    if last and _parse(last) + every > now:
+        return None
+    if not conn.execute("SELECT 1 FROM agents WHERE id=?", (ESCALATE_TO,)).fetchone():
+        return None
+    lines = [f"- {i['agent']}: {i['why']} (úkoly: {', '.join(t[:8] for t in i['tasks'][:5])})" for i in items[:20]]
+    text = ("Dispečer hubu: tyto úkoly se nepodařilo doručit. Stav je v Helmu (Dispatch). "
+            "Prosím rozhodni nebo předej Markovi.\n" + "\n".join(lines))
+    task_id = str(uuid.uuid4())
+    conn.execute(
+        """INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
+                             created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (task_id, "dispatch-escalation", "hub", ESCALATE_TO, ESCALATION_SKILL, store.SUBMITTED, None,
+         json.dumps({"dispatch": {"items": items[:20]}}), ts, ts),
+    )
+    store._insert_message(conn, task_id, "hub", store.ROLE_USER,
+                          {"messageId": str(uuid.uuid4()), "role": store.ROLE_USER, "parts": [{"text": text}]})
+    store._event(conn, task_id, "hub", "created", {"to": ESCALATE_TO, "state": store.SUBMITTED, "gate": None})
+    _put_json(conn, ESCALATION_KEY, {"at": ts, "task": task_id}, ts)
+    return task_id
+
+
 # --- reporting -------------------------------------------------------------------
 
 def report(agent: str, task_ids: list[str], result: str, detail: str = "", now: datetime | None = None) -> dict:
@@ -283,6 +354,10 @@ def report(agent: str, task_ids: list[str], result: str, detail: str = "", now: 
             conn.execute(
                 "INSERT INTO dispatch_wakes(agent_id, result, created_at) VALUES (?,?,?)", (agent, result, ts)
             )
+            if result == "woke":
+                _set_health(conn, agent, True, "", task_ids, ts)
+            elif result == "failed" or any(o["phase"] == "dead_letter" for o in out):
+                _set_health(conn, agent, False, f"{result}: {detail}", task_ids, ts)
     log.info(json.dumps({"event": "dispatch.report", "agent": agent, "result": result, "tasks": len(out)}))
     return {"agent": agent, "result": result, "tasks": out}
 
@@ -330,6 +405,8 @@ def status() -> dict:
             "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
             (_ts(now - timedelta(days=1)),),
         ).fetchone()[0]
+        health = _get_json(conn, HEALTH_KEY, {})
+        escalated = _get_json(conn, ESCALATION_KEY, {})
     agents: dict[str, dict] = {}
     for r in rows:
         a = agents.setdefault(r["to_agent"], {"agent": r["to_agent"], "kind": kind_of(r["to_agent"]), "pending": 0,
@@ -357,6 +434,9 @@ def status() -> dict:
         "wakesToday": wakes_day,
         "fleetDayCap": _fleet_day_cap(),
         "agents": sorted(agents.values(), key=lambda a: (-len(a["deadLetter"]), -a["pending"], a["agent"])),
+        "health": health,
+        "alerts": [{"agent": k, **v} for k, v in sorted(health.items()) if v.get("state") == "failing"],
+        "lastEscalation": escalated or None,
     }
 
 
@@ -416,10 +496,24 @@ def tick(now: datetime | None = None) -> dict:
             detail = "gateway"
         report(agent, tasks, result, detail, now)
         done.append({"agent": agent, "result": result, "tasks": len(tasks)})
+    failures = [{"agent": d["agent"], "why": "buzení selhalo", "tasks": next(
+        e["tasks"] for e in plan["agents"] if e["agent"] == d["agent"])} for d in done if d["result"] == "failed"]
+    escalation = None
+    if plan["deadLettered"] or failures:
+        now_dt = now or datetime.now(timezone.utc)
+        with store.tx() as conn:
+            dead_items = []
+            for task_id in plan["deadLettered"]:
+                row = conn.execute("SELECT to_agent FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if row:
+                    _set_health(conn, row["to_agent"], False, "dead_letter", [task_id], _ts(now_dt))
+                    dead_items.append({"agent": row["to_agent"], "why": "nikdo nepřevzal (dead-letter)",
+                                       "tasks": [task_id]})
+            escalation = _escalate(conn, plan["pace"], failures + dead_items, _ts(now_dt), now_dt)
     if done or plan["deadLettered"]:
         log.info(json.dumps({"event": "dispatch.tick", "woken": done, "deadLettered": plan["deadLettered"],
                              "dryRun": dry_run(), "pace": plan["pace"]}))
-    return {**plan, "results": done, "dryRun": dry_run()}
+    return {**plan, "results": done, "dryRun": dry_run(), "escalation": escalation}
 
 
 async def run_forever() -> None:  # pragma: no cover - exercised in deployment, tick() is tested

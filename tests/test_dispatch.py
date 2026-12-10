@@ -80,7 +80,9 @@ def test_backoff_then_dead_letter_without_route(c, env):
         assert dispatch.tick(at(minutes))["results"][0]["result"] == "no_route"
     final = dispatch.tick(at(80))                        # past the claim deadline after 3 attempts
     assert final["results"] == [] and final["deadLettered"] == [t["id"]]
-    assert dispatch.due(at(200))["agents"] == []
+    later = dispatch.due(at(200))["agents"]
+    assert [a["agent"] for a in later] == ["grokkapitan"]  # only the escalation, grokdocs stays dead
+    assert later[0]["tasks"] == [final["escalation"]]
     st = c.get("/admin/dispatch/status", headers={"Authorization": f"Bearer {ADMIN}"}).json()
     row = next(a for a in st["agents"] if a["agent"] == "grokdocs")
     assert row["deadLetter"] == [t["id"]]
@@ -166,3 +168,42 @@ def test_disabled_answers_404(c, env):
     env.setenv("HUB_DISPATCH_ENABLED", "false")
     r = c.get("/admin/dispatch/status", headers={"Authorization": f"Bearer {ADMIN}"})
     assert r.status_code == 404
+
+
+def test_failed_hookclaudius_wake_escalates_and_marks_failing(c, env):
+    from app import dispatch, spawner, store
+
+    def boom(url, token, text):
+        raise OSError("down")
+
+    env.setattr(spawner, "_post_fire", boom)
+    send(c, "grokkapitan", "fleetclaude")                 # the request path fails too
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    out = dispatch.tick(at(0))
+    assert out["results"][0]["result"] == "failed" and out["escalation"]
+    st = dispatch.status()
+    assert st["health"]["claude-hook"]["state"] == "failing"
+    assert [a["agent"] for a in st["alerts"]] == ["claude-hook"]
+    esc = store.get_task(out["escalation"], "grokkapitan")
+    assert esc["metadata"]["hub"]["to"] == "grokkapitan" and esc["metadata"]["hub"]["skill"] == "dispatch-escalation"
+    # a second failure inside the hour does not escalate again
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    assert dispatch.tick(at(20))["escalation"] is None
+    # a successful wake clears the alert
+    env.setattr(spawner, "_post_fire", lambda u, t, x: {"claude_code_session_url": "https://claude.ai/code/s"})
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    assert dispatch.tick(at(60))["results"][0]["result"] == "woke"
+    assert dispatch.status()["alerts"] == []
+
+
+def test_dead_letter_escalates_once(c, env):
+    from app import dispatch
+    t = send(c, "grokkapitan", "grokdocs")
+    for minutes in (0, 20, 40):
+        dispatch.tick(at(minutes))
+    out = dispatch.tick(at(80))
+    assert out["deadLettered"] == [t["id"]] and out["escalation"]
+    assert dispatch.status()["health"]["grokdocs"]["state"] == "failing"

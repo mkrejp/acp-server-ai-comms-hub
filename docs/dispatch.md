@@ -24,7 +24,11 @@ Off by default. With `HUB_DISPATCH_ENABLED` unset nothing runs and `/admin/dispa
 4. **Backoff and dead-letter.** Attempts at 0, +3, +9, +27 min. After 4 attempts, or after the claim deadline
    (30 min at HALF/FULL, 90 min otherwise) with 3 attempts made, the task is dead-lettered and shows red in
    `GET /admin/dispatch/status`. A claim after a wake starts a fresh cycle.
-5. **Fleet cap.** At most `HUB_DISPATCH_FLEET_DAY_CAP` (default 40) gateway wakes per rolling 24 h.
+5. **Failures (D3).** When a wake fails or a task is dead-lettered, the waking role is marked `failing` in
+   `health` (for `fleetclaude` that is HookClaudius, `claude-hook`), Helm gets it in `alerts`, and
+   `grokkapitan` gets one summary task (skill `dispatch-escalation`), at most once per hour at HALF/FULL and
+   once per 3 hours otherwise. The next successful wake sets the role back to `ok`.
+6. **Fleet cap.** At most `HUB_DISPATCH_FLEET_DAY_CAP` (default 40) gateway wakes per rolling 24 h.
 
 Also in this change:
 - **Heartbeat:** a `WORKING` update from the lease holder renews the lease (`LEASE_SECONDS`, default 1800).
@@ -47,7 +51,7 @@ Also in this change:
 
 | Route | Purpose |
 | --- | --- |
-| `GET /admin/dispatch/status` | Per agent: pending, routed, working, expired leases, dead-lettered task ids, last result; `dispatcherSeenAt`, `wakesToday` |
+| `GET /admin/dispatch/status` | Per agent: pending, routed, working, expired leases, dead-lettered task ids, last result; `health`, `alerts`, `lastEscalation`, `dispatcherSeenAt`, `wakesToday` |
 | `POST /admin/dispatch/tick` | Run one tick now (for Helm's Re-dispatch and for testing) |
 
 ## Running on Coolify (EasyElephantVPS)
@@ -61,5 +65,7 @@ The loop needs a process that stays up, so the hub moves from Railway (app sleep
    gateway's hub URL at the new address.
 5. Start with `HUB_DISPATCH_ENABLED=true` and `HUB_DISPATCH_DRY_RUN=true` for 48 h, compare the logged
    `dispatch.tick` decisions with reality, then set `HUB_DISPATCH_DRY_RUN=false`.
+
+Triage of unaddressed board messages (D5) is a later PR: on as soon as it works, and only at FULL.
 
 Rollback: `HUB_DISPATCH_ENABLED=false`. Attempts stay in `dispatch_deliveries` and are ignored.
