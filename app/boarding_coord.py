@@ -14,7 +14,7 @@ Modelled on the Documentator pilot (``app/documentator.py``):
   failure. ``verify`` steps are read-only and run at once.
 * Limits: ``HUB_BOARDING_ENABLED=true`` plus ``HUB_BOARDING_LLM_KEY`` / ``_BASE_URL`` / ``_MODEL``; refuses to run
   unless ``FLEET_ACL_MODE`` is off; one concurrent run; at most 3 model calls per request and ``HUB_BOARDING_DAY_CAP``
-  (default 10, hard max 30) per rolling 24 h, counted at reservation; 800 output tokens; Helm pace and pause apply.
+  (default 10, hard max 30) per rolling 24 h, counted at reservation; 1600 output tokens; Helm pace and pause apply.
   Every attempt is checkpointed with prompt hash, model, outcome and token usage. No automatic retry.
 
 boardingcoord is not a deck officer and has no placement authority of its own.
@@ -44,7 +44,7 @@ DISPLAY_NAME = "BoardingCoordinator"
 SKILL = "boarding-v1"
 LEASE_OWNER = "pilot:boardingcoord"
 MAX_CONTEXT_BYTES = 8192
-MAX_OUTPUT_TOKENS = 800
+MAX_OUTPUT_TOKENS = 1600
 MAX_CALLS_PER_REQUEST = 3
 DEFAULT_DAY_CAP, HARD_DAY_CAP = 10, 30
 PLAN_TTL_SECONDS = 24 * 3600

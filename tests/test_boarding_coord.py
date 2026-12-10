@@ -553,3 +553,22 @@ def test_provider_error_is_logged_with_the_diagnosis_only(coord_client, caplog):
     assert task_state(c, task) == store.INPUT_REQUIRED
     line = next(r.getMessage() for r in caplog.records if "boarding.provider_error" in r.getMessage())
     assert "finish_reason=length" in line and "mock-only" not in caplog.text and "Onboard newbie" not in caplog.text
+
+
+def test_provider_request_asks_for_1600_output_tokens(monkeypatch):
+    """The cap is part of the request body; a thinking model needs room for reasoning plus the plan."""
+    import io
+    sent = {}
+
+    class Opener:
+        def open(self, request, timeout):
+            sent.update(json.loads(request.data))
+            raise OSError("stop here")
+
+    monkeypatch.setenv("HUB_BOARDING_LLM_KEY", "mock-only")
+    monkeypatch.setenv("HUB_BOARDING_LLM_BASE_URL", "https://llm.example/v1")
+    monkeypatch.setenv("HUB_BOARDING_LLM_MODEL", "m")
+    monkeypatch.setattr(coord, "build_opener", lambda *a, **k: Opener())
+    with pytest.raises(OSError):
+        coord._generate("context")
+    assert sent["max_tokens"] == 1600 == coord.MAX_OUTPUT_TOKENS
