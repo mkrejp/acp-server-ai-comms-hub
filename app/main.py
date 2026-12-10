@@ -865,6 +865,28 @@ async def admin_dispatch_status(request: Request):
     return JSONResponse(await run_in_threadpool(dispatch.status))
 
 
+async def _admin_bulk(request: Request, fn):
+    who = _caller(request)
+    _require(who, "admin")
+    data = await _json(request)
+    dry = data.pop("dryRun", True)
+    if not isinstance(dry, bool):
+        raise HubError("INVALID_PARAMS", "dryRun must be true or false")
+    return JSONResponse(await run_in_threadpool(fn, data, who["agent_id"], dry))
+
+
+@endpoint
+async def admin_tasks_cancel(request: Request):
+    """Admin: cancel live tasks by ids or filter. Body: {ids|from|to|contextId|state|olderThanHours, dryRun}."""
+    return await _admin_bulk(request, store.admin_cancel_many)
+
+
+@endpoint
+async def admin_tasks_purge(request: Request):
+    """Admin: permanently delete finished tasks by ids or filter. Same body; dryRun defaults to true."""
+    return await _admin_bulk(request, store.admin_purge_many)
+
+
 @endpoint
 async def admin_dispatch_tick(request: Request):
     who = _caller(request)
@@ -1247,6 +1269,8 @@ routes = [
     Route("/admin/boarding/status", admin_boarding_status),
     Route("/admin/dispatch/status", admin_dispatch_status),
     Route("/admin/dispatch/tick", admin_dispatch_tick, methods=["POST"]),
+    Route("/admin/tasks/cancel", admin_tasks_cancel, methods=["POST"]),
+    Route("/admin/tasks/purge", admin_tasks_purge, methods=["POST"]),
     Route("/admin/boarding/requests", admin_boarding_request, methods=["POST"]),
     Route("/admin/boarding/plans", admin_boarding_plans),
     Route("/admin/boarding/plans/{plan_id}", admin_boarding_plan),

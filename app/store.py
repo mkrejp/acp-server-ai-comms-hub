@@ -1088,6 +1088,106 @@ def cancel(task_id: str, caller: str, admin: bool = False) -> dict:
         return _task_dict(conn, _load(conn, task_id))
 
 
+ADMIN_BULK_LIMIT = 500
+
+
+def _admin_select(conn: sqlite3.Connection, sel: dict, *, terminal: bool) -> list[sqlite3.Row]:
+    """Tasks picked by an admin selector: explicit ids, or at least one of from/to/contextId/state/olderThanHours.
+
+    An empty selector is refused, so a bulk call can never mean "every task". terminal=False picks only tasks
+    that can still be canceled; terminal=True only finished ones (purge never touches live work).
+    """
+    ids = sel.get("ids")
+    where, args = [], []
+    if ids is not None:
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+            raise HubError("INVALID_PARAMS", "ids must be a non-empty list of task ids")
+        if len(ids) > ADMIN_BULK_LIMIT:
+            raise HubError("INVALID_PARAMS", f"At most {ADMIN_BULK_LIMIT} ids per call")
+        where.append(f"id IN ({','.join('?' * len(ids))})")
+        args += ids
+    for key, col in (("from", "from_agent"), ("to", "to_agent"), ("contextId", "context_id"), ("state", "state")):
+        v = sel.get(key)
+        if v is not None:
+            if not isinstance(v, str) or not v:
+                raise HubError("INVALID_PARAMS", f"{key} must be a non-empty string")
+            where.append(f"{col}=?")
+            args.append(v)
+    hrs = sel.get("olderThanHours")
+    if hrs is not None:
+        if isinstance(hrs, bool) or not isinstance(hrs, (int, float)) or hrs < 0:
+            raise HubError("INVALID_PARAMS", "olderThanHours must be a number >= 0")
+        where.append("updated_at < ?")
+        args.append(_ago(int(hrs * 3600)))
+    if not where:
+        raise HubError("INVALID_PARAMS", "Give ids or at least one of from, to, contextId, state, olderThanHours")
+    marks = ",".join("?" * len(TERMINAL))
+    where.append(f"state {'IN' if terminal else 'NOT IN'} ({marks})")
+    args += sorted(TERMINAL)
+    return conn.execute(
+        f"SELECT * FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at LIMIT ?", args + [ADMIN_BULK_LIMIT + 1]
+    ).fetchall()
+
+
+def _admin_summary(rows: list[sqlite3.Row]) -> list[dict]:
+    # Metadata only, never message text.
+    return [{"id": r["id"], "from": r["from_agent"], "to": r["to_agent"], "contextId": r["context_id"],
+             "state": r["state"], "skill": r["skill"], "updatedAt": r["updated_at"]} for r in rows]
+
+
+def admin_cancel_many(sel: dict, actor: str, dry_run: bool = True) -> dict:
+    """Cancel every live task the selector matches (admin). dry_run (the default) only lists them."""
+    with tx() as conn:
+        rows = _admin_select(conn, sel, terminal=False)
+        capped = len(rows) > ADMIN_BULK_LIMIT
+        rows = rows[:ADMIN_BULK_LIMIT]
+        if not dry_run:
+            ts = now()
+            for r in rows:
+                conn.execute(
+                    "UPDATE tasks SET state=?, gate=NULL, lease_owner=NULL, lease_until=NULL, updated_at=? WHERE id=?",
+                    (CANCELED, ts, r["id"]),
+                )
+                _event(conn, r["id"], actor, "canceled", {"bulk": True, "was": r["state"]})
+        return {"dryRun": dry_run, "count": len(rows), "capped": capped, "tasks": _admin_summary(rows)}
+
+
+_PURGE_SIDE_TABLES = (
+    ("dispatch_deliveries", "task_id"),
+    ("idempotency", "task_id"),
+    ("spawns", "task_id"),
+    ("events", "task_id"),
+)
+
+
+def admin_purge_many(sel: dict, actor: str, dry_run: bool = True) -> dict:
+    """Permanently delete finished tasks (completed, failed, canceled, rejected) the selector matches (admin).
+
+    Messages, artifacts and approvals go with them (ON DELETE CASCADE), as do the task's events and dispatch/spawn/
+    idempotency rows. One metadata-only `purged` event is kept per task as the audit trail. Live tasks are never
+    deleted: cancel them first. dry_run (the default) only lists what would go.
+    """
+    with tx() as conn:
+        rows = _admin_select(conn, sel, terminal=True)
+        capped = len(rows) > ADMIN_BULK_LIMIT
+        rows = rows[:ADMIN_BULK_LIMIT]
+        if not dry_run:
+            ts = now()
+            for r in rows:
+                for table, col in _PURGE_SIDE_TABLES:
+                    try:
+                        conn.execute(f"DELETE FROM {table} WHERE {col}=?", (r["id"],))
+                    except sqlite3.OperationalError:  # table not created (dispatch off)
+                        pass
+                conn.execute("DELETE FROM tasks WHERE id=?", (r["id"],))
+                conn.execute(
+                    "INSERT INTO events(task_id, actor, type, payload_json, created_at) VALUES (?,?,?,?,?)",
+                    (r["id"], actor, "purged",
+                     json.dumps({"from": r["from_agent"], "to": r["to_agent"], "was": r["state"]}), ts),
+                )
+        return {"dryRun": dry_run, "count": len(rows), "capped": capped, "tasks": _admin_summary(rows)}
+
+
 def decide(task_id: str, decider: str, decision: str, reason: str | None = None, *,
            separation_actor: str | None = None) -> dict:
     if decision not in ("approve", "reject"):
