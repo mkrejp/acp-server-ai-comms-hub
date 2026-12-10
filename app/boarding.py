@@ -12,12 +12,13 @@ import json
 import re
 import sqlite3
 
-from . import decks, store
+from . import agent_profile, card_wake, decks, dispatch, store
 
 DONE, PENDING, NA, MANUAL, ATTENTION = "done", "pending", "na", "manual", "attention"
-CORE = ("registered", "deck", "brief", "inbox")
+CORE = ("registered", "deck", "brief", "inbox", "wake")  # wake: required since Marek, 10 Dec 2026
 GATEWAY_ID = re.compile(r"[a-z][a-z0-9]{1,47}\Z")
-CHECK_IDS = frozenset({"registered", "key", "deck", "welcome", "brief", "inbox", "pace", "pause", "gateway", "webhook"})
+CHECK_IDS = frozenset({"registered", "key", "deck", "welcome", "brief", "inbox", "pace", "pause", "gateway", "webhook",
+                       "wake"})
 MANUAL_ITEMS = ("gateway", "webhook")  # what a human can confirm; the Hub cannot see either
 # Verification wording: pass / fail / unobservable.
 VERDICT = {DONE: "pass", NA: "pass", PENDING: "fail", ATTENTION: "fail", MANUAL: "unobservable"}
@@ -30,6 +31,9 @@ NEXT_ACTION = {
     "pace": "Ask the agent to read the fleet pace (MCP fleet_speed_get, then fleet_speed_ack).",
     "pause": "Ask the agent to acknowledge its pause order (MCP a2a_pause_ack).",
     "gateway": "Mint the gateway token and set its variables (manual steps), then confirm it here.",
+    "wake": ("Give the agent a wake path: a Claude role route, a gateway webhook (MCP_WEBHOOK_URL_<ID>), "
+             "a waker agent (boarding field wakeVia), or mark it not wakeable with <id>=none in "
+             "HUB_DISPATCH_WAKE_TARGETS."),
 }
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS boarding_manual (
@@ -59,7 +63,26 @@ def _table_exists(conn, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def _checkpoints(conn: sqlite3.Connection, agent: sqlite3.Row, default_deck: str | None) -> list[dict]:
+def _wake_step(agent_id: str, hooked) -> dict:
+    """Required: Helm's Wake up (and the dispatcher) can reach the agent, or it is deliberately unwakeable."""
+    label = "Wake path"
+    route = card_wake.resolve(agent_id, require_enabled=False, hooked=hooked)
+    if route is not None:
+        if route.transport == "via":
+            detail = f"Woken by {route.role} (its {route.path} route)"
+        else:
+            detail = {"claude": f"Claude run ({route.role or agent_id})", "gateway": "Gateway webhook",
+                      "webhook": "Own webhook", "github_pr": "GitHub PR signal"}.get(route.transport, route.transport)
+        if route.path == "gateway" and hooked is None:
+            return _step("wake", label, MANUAL, detail + ": the gateway did not confirm a webhook")
+        return _step("wake", label, DONE, detail)
+    if any(pat == agent_id and target == "none" for pat, target in dispatch.wake_targets()):
+        return _step("wake", label, DONE, "Deliberately not wakeable (HUB_DISPATCH_WAKE_TARGETS)")
+    return _step("wake", label, PENDING, "No wake path yet")
+
+
+def _checkpoints(conn: sqlite3.Connection, agent: sqlite3.Row, default_deck: str | None,
+                 hooked=card_wake._UNSET) -> list[dict]:
     agent_id = agent["id"]
     out = [_step("registered", "Registered on the Hub", DONE, agent["kind"], agent["created_at"])]
 
@@ -142,12 +165,17 @@ def _checkpoints(conn: sqlite3.Connection, agent: sqlite3.Row, default_deck: str
                          c["confirmed_at"]))
     else:
         out.append(_step("gateway", "Gateway token configured", MANUAL, "Set by the operator; see manual steps"))
-    if "webhook" in confirmed:
+    if hooked is card_wake._UNSET:
+        hooked = card_wake.gateway_hooked()
+    if hooked is not None and card_wake.env_key(agent_id) in hooked:
+        out.append(_step("webhook", "Wake-up webhook (optional)", DONE, "Reported by the gateway"))
+    elif "webhook" in confirmed:
         c = confirmed["webhook"]
         out.append(_step("webhook", "Wake-up webhook (optional)", DONE, f"Confirmed by {c['confirmed_by']}",
                          c["confirmed_at"]))
     else:
         out.append(_step("webhook", "Wake-up webhook (optional)", MANUAL, "Only the gateway environment can confirm it"))
+    out.append(_wake_step(agent_id, hooked))
     return out
 
 
@@ -199,9 +227,12 @@ def report(agent_id: str | None = None) -> dict:
         if agent_id is not None and not rows:
             raise store.HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
         result = []
+        hooked = card_wake.gateway_hooked()
+        profiles = agent_profile.all_profiles()
         for agent in rows:
-            steps = _checkpoints(conn, agent, default)
+            steps = _checkpoints(conn, agent, default, hooked)
             entry = _summary(agent, steps)
+            entry.update(profiles.get(agent["id"], {"chatUrl": None, "wakeVia": None}))
             if agent_id is not None:
                 entry["checkpoints"] = steps
                 entry["manualSteps"] = manual_steps(agent["id"], agent["display_name"])

@@ -985,7 +985,7 @@ def post_event(
             raise HubError("TASK_TERMINAL", f"Task is already {t['state']}", 409)
         is_worker = caller == t["to_agent"] or admin
         is_requester = caller == t["from_agent"]
-        if t["skill"] == "helm-inbox-check":
+        if t["skill"] in ("helm-inbox-check", "helm-wake-relay"):
             if caller != t["to_agent"]:
                 raise HubError("FORBIDDEN", "Only the assigned agent may report its inbox status", 403)
             parts = (message or {}).get("parts", [])

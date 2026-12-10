@@ -147,7 +147,7 @@ def test_verify_report_uses_pass_fail_unobservable(decks_client):
     (row,) = c.get("/admin/boarding/verify?agents=newbie", headers=H(ADMIN)).json()["agents"]
     for cid in ("deck", "welcome", "brief", "inbox", "pace", "gateway"):
         assert _verdict(row, cid) == "pass", cid  # gateway is inferred from the inbox read
-    assert row["nextAction"] is None
+    assert _verdict(row, "wake") == "fail" and row["nextAction"].startswith("Give the agent a wake path")
 
 
 def test_fixed_paths_are_not_mistaken_for_agent_ids(decks_client):

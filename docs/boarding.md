@@ -15,13 +15,14 @@ The tables (`boarding_manual`, `boarding_plans`, `boarding_attempts`) are create
 
 The checklist itself is in [decks.md](decks.md#onboarding-checkpoints) (`GET /admin/boarding`,
 `GET /admin/boarding/{agent}`; ids `registered`, `key`, `deck`, `welcome`, `brief`, `inbox`, `pace`, `pause`,
-`gateway`, `webhook`). This PR adds:
+`gateway`, `webhook`, and since 10 Dec 2026 the **required** `wake`). This PR adds:
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
 | `GET /admin/boarding/verify[?agents=a,b]` | admin key | The verification report: every check as `pass` / `fail` / `unobservable` (`done` and `na` pass, `pending` and `attention` fail, `manual` is unobservable), the next human-readable action, totals and `awaitingPlacement`. No model. |
 | `POST /admin/boarding/{agent}/manual` | admin key | `{item: "gateway" \| "webhook", confirmed: bool}`: a human confirms what the Hub cannot see. The checkpoint then shows `done` with who and when. Stored in `boarding_manual`. |
 | `POST /admin/boarding/{agent}/welcome` | admin key | Queue the welcome task again, for example for agents placed by the initial layout. |
+| `POST /admin/boarding/{agent}/profile` | admin key | Optional fields `{chatUrl?, wakeVia?}`: a link to the agent's chat (shown on its Helm card) and the agent that wakes it. See [card-wake.md](card-wake.md#waker-relay-and-chat-link-boarding-fields). |
 
 The fixed paths `verify`, `status`, `requests` and `plans` are matched before `/admin/boarding/{agent}`, so an agent
 with one of those ids cannot be read through that one route (use `GET /admin/boarding` or `/verify?agents=`).
@@ -111,3 +112,16 @@ reconcile `usage` with Bookie's cost book.
 6. Add `HUB_BOARDING_SENDERS` only after the Helm canary, one officer at a time.
 
 Rollback: unset `HUB_BOARDING_ENABLED`. Plans and attempts stay in the volume and are ignored.
+
+## Wake path checkpoint (required)
+
+Approved by Marek on 2026-12-10. Checkpoint `wake` is part of `ready`:
+
+| Status | When |
+| --- | --- |
+| `done` | Helm's Wake up can reach the agent: an explicit card route, a waker (`wakeVia`), or its dispatch target (Claude role route, or a gateway webhook the gateway reports). Also `done` when `HUB_DISPATCH_WAKE_TARGETS` has the exact entry `<id>=none`: deliberately not wakeable. |
+| `manual` | Only a gateway route, and the gateway did not say whether the agent has a webhook. |
+| `pending` | No wake path. Next action: give it one of the above. |
+
+`webhook` is now `done` on its own when the gateway reports the agent's webhook. The boarding report also carries
+`chatUrl` and `wakeVia`.

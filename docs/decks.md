@@ -63,9 +63,10 @@ Same flag and admin key as the deck routes.
 | `pace` | pace_acks | self-reported sighting, a hint rather than proof |
 | `pause` | agent_pause_receipts | `pending` only while an individual order is unacknowledged |
 | `gateway` | inferred from `inbox` | `manual` until the agent reaches its inbox; `na` for roles |
-| `webhook` | not observable | always `manual` (gateway environment only) |
+| `webhook` | gateway `GET /internal/v1/wake-targets` | `done` when the gateway reports a webhook, else `manual` |
+| `wake` | card-wake routing | **required**; see [boarding.md](boarding.md#wake-path-checkpoint-required) |
 
-`ready` means registered, placed, brief read and inbox seen. `manualSteps` lists the operator's commands and the
+`ready` means registered, placed, brief read, inbox seen and a wake path (since 10 Dec 2026). `manualSteps` lists the operator's commands and the
 variable **names** to set (`MCP_TOKEN_<ID>_HASH`, ...); it never contains a value.
 
 ## Fleet ACL

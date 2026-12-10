@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import boarding, boarding_coord, card_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
+from . import agent_profile, boarding, boarding_coord, card_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -368,7 +368,7 @@ def _rpc_error(rid, code: int, message: str, reason: str | None = None) -> JSONR
 
 async def _with_spawn(task: dict) -> dict:
     """Start a Claude run for the task's role when policy allows; report the outcome on the task."""
-    if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL):
+    if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL):
         return task  # Helm messages never use ordinary auto-spawn, including later updates.
     task, outcome = await run_in_threadpool(spawner.maybe_spawn, task)
     if outcome not in ("disabled", "no_route", "not_ready"):
@@ -398,7 +398,7 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
         raise HubError("INVALID_PARAMS", "No target agent: use /agents/{id}/a2a or metadata.target")
     fleet_acl.guard(who, "a2a.send", "resource", f"agent:{target}")
     skill = meta.get("skill")
-    if skill == card_wake.SKILL:
+    if skill in (card_wake.SKILL, card_wake.RELAY_SKILL):
         raise HubError("FORBIDDEN", "Inbox check tasks can only be created by Helm's wake control", 403)
     # These are server-owned fields; ignore attempts to forge a wake outcome.
     requested_wake = meta.pop("helmWakeRequested", False)
@@ -856,6 +856,17 @@ async def admin_boarding_manual(request: Request):
 
 
 @endpoint
+async def admin_boarding_profile(request: Request):
+    """Optional boarding fields: chatUrl (link to the agent's chat) and wakeVia (the agent that wakes it)."""
+    decks.require_enabled()
+    _helm_admin(request)
+    data = await _json(request)
+    out = await run_in_threadpool(agent_profile.set_profile, request.path_params["agent_id"], data, "admin")
+    _log("boarding.profile", agent=out["agent"], fields=sorted(data), wakeVia=out["wakeVia"])
+    return JSONResponse(out)
+
+
+@endpoint
 async def admin_boarding_welcome(request: Request):
     decks.require_enabled()
     _helm_admin(request)
@@ -1148,14 +1159,25 @@ async def admin_card_wake(request: Request):
 async def admin_agent_pause_status(request: Request):
     _require(_caller(request), "admin")
     snapshot = await run_in_threadpool(store.agent_pause_snapshot, request.path_params.get("agent_id"))
-    wake_routes = card_wake.routes()
-    configured_agents = {agent["agent"] for agent in snapshot["agents"] if agent["agent"] in wake_routes}
-    wake_cooldowns = await run_in_threadpool(card_wake.cooldown_status, configured_agents)
+    def wake_routes():
+        hooked = card_wake.gateway_hooked()
+        return {a["agent"]: r for a in snapshot["agents"] if (r := card_wake.resolve(a["agent"], hooked=hooked))}
+
+    configured = await run_in_threadpool(wake_routes)
+    wake_cooldowns = await run_in_threadpool(card_wake.cooldown_status, {a: r.path for a, r in configured.items()})
+    profiles = await run_in_threadpool(agent_profile.all_profiles)
     for agent in snapshot["agents"]:
         agent_id = agent["agent"]
-        if agent_id in configured_agents:
+        for field, value in profiles.get(agent_id, {}).items():
+            if value:
+                agent[field] = value  # chatUrl, wakeVia: only when set in boarding
+        if agent_id in configured:
+            route = configured[agent_id]
             agent["cardWakeAvailable"] = True
-            agent["cardWakeCooldownSeconds"] = card_wake.cooldown_seconds(agent_id)
+            agent["cardWakeTransport"] = route.path
+            if route.transport == "via":
+                agent["cardWakeVia"] = route.role
+            agent["cardWakeCooldownSeconds"] = card_wake.cooldown_seconds(agent_id, route.path)
             agent["cardWakeAvailableAt"] = wake_cooldowns[agent_id]
 
     if documentator.configured():
@@ -1208,6 +1230,7 @@ async def lifespan(app):
     store.init()
     inbox_cadence.init()
     card_wake.init()
+    agent_profile.init()
     fleet_acl.init()
     decks.init()
     boarding.init()
@@ -1286,6 +1309,7 @@ routes = [
     Route("/admin/boarding/plans/{plan_id}/{decision}", admin_boarding_decide, methods=["POST"]),
     Route("/admin/boarding/{agent_id}", admin_boarding),
     Route("/admin/boarding/{agent_id}/manual", admin_boarding_manual, methods=["POST"]),
+    Route("/admin/boarding/{agent_id}/profile", admin_boarding_profile, methods=["POST"]),
     Route("/admin/boarding/{agent_id}/welcome", admin_boarding_welcome, methods=["POST"]),
     Route("/admin/decks", admin_decks, methods=["GET", "POST"]),
     Route("/admin/decks/officers", admin_deck_officers, methods=["PUT"]),
