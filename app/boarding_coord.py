@@ -32,6 +32,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -463,6 +464,37 @@ def reserve(task_id: str) -> tuple[Job | None, str]:
     return Job(seq, task_id, context, lease), "reserved"
 
 
+class _ProviderIssue(Exception):
+    """A provider reply the coordinator cannot use. The message is a fixed token, never provider text."""
+
+
+_TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,40}")
+
+
+def _diagnose(exc: BaseException) -> str:
+    """Operator hint for a failed provider call: the error class, HTTP status and short code only.
+
+    Never the provider's body, the prompt, headers or the key: bodies can echo the request.
+    """
+    parts = [f"kind={type(exc).__name__}"]
+    if isinstance(exc, HTTPError):
+        parts.append(f"status={exc.code}")
+        try:
+            err = (json.loads(exc.read(4096)) or {}).get("error") or {}
+            for field in ("status", "code"):
+                value = err.get(field) if isinstance(err, dict) else None
+                if isinstance(value, (str, int)) and _TOKEN.fullmatch(str(value)):
+                    parts.append(f"code={value}")
+                    break
+        except Exception:
+            pass
+    elif isinstance(exc, URLError):
+        parts.append(f"reason={type(exc.reason).__name__}")
+    elif isinstance(exc, _ProviderIssue):
+        parts.append(f"issue={exc}")
+    return " ".join(parts)
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -492,14 +524,15 @@ def _generate(context: str) -> tuple[Any, dict]:
                 break
             chunks.extend(chunk)
         if len(chunks) > 64 * 1024:
-            raise ValueError("provider response too large")
+            raise _ProviderIssue("response_too_large")
         reply = json.loads(chunks)
     choice = (reply.get("choices") or [{}])[0]
-    if choice.get("finish_reason") not in (None, "stop"):
-        raise ValueError("provider did not finish")
+    reason = choice.get("finish_reason")
+    if reason not in (None, "stop"):
+        raise _ProviderIssue("finish_reason=" + (reason if isinstance(reason, str) and _TOKEN.fullmatch(reason) else "?"))
     content = (choice.get("message") or {}).get("content")
     if not isinstance(content, str) or len(content.encode()) > 16000:
-        raise ValueError("invalid content")
+        raise _ProviderIssue("content_missing_or_too_large")
     reported = reply.get("usage") or {}
     usage = {k: reported[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
              if type(reported.get(k)) is int and reported[k] >= 0}
@@ -599,8 +632,10 @@ def run(job: Job) -> None:
             return
         try:
             raw, usage = _generate(job.context)
-        except Exception:
-            # Never log provider bodies, prompts or credentials. The attempt still counts.
+        except Exception as exc:
+            # Log only the error class, HTTP status and a short code. Never provider bodies, prompts or
+            # credentials. The attempt still counts.
+            log.warning("boarding.provider_error task=%s %s", job.task_id, _diagnose(exc))
             _finish(job, "provider_error", reason="the model provider failed")
             return
         if gates.redact_message({"parts": [{"text": json.dumps(raw, ensure_ascii=False)}]})[1]:

@@ -522,3 +522,34 @@ def test_brief_states_the_rules():
                    "cannot approve, merge, deploy, publish, call the network", "write to rag"):
         assert phrase in brief, phrase
     assert boarding.CHECK_IDS >= {"registered", "pace", "webhook"}
+
+
+def test_provider_failures_are_diagnosable_without_leaking_anything():
+    import io
+    from urllib.error import HTTPError, URLError
+
+    body = io.BytesIO(json.dumps({"error": {"status": "INVALID_ARGUMENT",
+                                            "message": "echoes the prompt: secret-sk-12345 Authorization: Bearer abc"}}).encode())
+    http = HTTPError("https://llm.example/v1/chat/completions", 400, "Bad Request", {}, body)
+    text = coord._diagnose(http)
+    assert text == "kind=HTTPError status=400 code=INVALID_ARGUMENT"
+    assert "secret" not in text and "Bearer" not in text
+    # A body that is not JSON, or has an unsafe code, adds nothing.
+    assert coord._diagnose(HTTPError("u", 502, "x", {}, io.BytesIO(b"<html>oops</html>"))) == "kind=HTTPError status=502"
+    unsafe = io.BytesIO(json.dumps({"error": {"code": "has spaces and secrets"}}).encode())
+    assert coord._diagnose(HTTPError("u", 429, "x", {}, unsafe)) == "kind=HTTPError status=429"
+    assert coord._diagnose(URLError(TimeoutError("timed out"))) == "kind=URLError reason=TimeoutError"
+    assert coord._diagnose(coord._ProviderIssue("finish_reason=length")) == "kind=_ProviderIssue issue=finish_reason=length"
+    assert coord._diagnose(RuntimeError("prompt text and key")) == "kind=RuntimeError"
+
+
+def test_provider_error_is_logged_with_the_diagnosis_only(coord_client, caplog):
+    import logging
+
+    c = coord_client
+    c.fake.outputs.append(coord._ProviderIssue("finish_reason=length"))
+    with caplog.at_level(logging.WARNING, logger="app.boarding_coord"):
+        task = ask(c)
+    assert task_state(c, task) == store.INPUT_REQUIRED
+    line = next(r.getMessage() for r in caplog.records if "boarding.provider_error" in r.getMessage())
+    assert "finish_reason=length" in line and "mock-only" not in caplog.text and "Onboard newbie" not in caplog.text
