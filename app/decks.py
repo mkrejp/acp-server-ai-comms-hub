@@ -281,6 +281,20 @@ def resolve_commsmate(deck_id: str) -> str | None:
     return (row["commsmate"] or row["leader"]) if row else None
 
 
+def route_target(ref: str) -> tuple[str, str]:
+    """Resolve a virtual recipient ``deck:<id>`` to ``(agent_id, deck_id)``: commsmate, else leader."""
+    require_enabled()
+    deck_id = ref.split(":", 1)[1].strip().lower()
+    with store.connect() as conn:
+        row = conn.execute("SELECT id, leader, commsmate FROM decks WHERE id=?", (deck_id,)).fetchone()
+    if row is None:
+        raise HubError("NOT_FOUND", f"Unknown deck '{deck_id}'", 404)
+    agent = row["commsmate"] or row["leader"]
+    if not agent:
+        raise HubError("INVALID_PARAMS", f"Deck '{deck_id}' has no commsmate or leader to receive messages")
+    return agent, row["id"]
+
+
 # --- officers --------------------------------------------------------------------
 
 def officers() -> list[str]:

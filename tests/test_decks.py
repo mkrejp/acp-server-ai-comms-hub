@@ -209,3 +209,31 @@ def test_resolve_commsmate_falls_back_to_leader(client, fleet):
     client.patch("/admin/decks/commsbridge", json={"commsmate": "grokdocs"}, headers=H(ADMIN))
     assert decks.resolve_commsmate("commsbridge") == "grokdocs"
     assert decks.resolve_commsmate("missing") is None
+
+
+def send_to(c, key, target, text="hello deck"):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+            "params": {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": text}]}}}
+    return c.post(f"/agents/{target}/a2a", json=body, headers=H(key))
+
+
+def test_deck_recipient_goes_to_commsmate_then_leader(client, fleet):
+    d = client.post("/admin/decks", json={"name": "Relay"}, headers=H(ADMIN)).json()["id"]
+    # No members yet: nothing to receive the message.
+    assert send_to(client, fleet["stranger"], f"deck:{d}").status_code == 400
+    for a in ("grokbuilder", "grokdocs"):
+        client.post(f"/decks/{d}/members", json={"agent": a}, headers=H(ADMIN))
+    client.patch(f"/admin/decks/{d}", json={"leader": "grokbuilder"}, headers=H(ADMIN))
+    r = send_to(client, fleet["stranger"], f"deck:{d}")
+    assert r.status_code == 200, r.text
+    assert client.get("/mailbox", headers=H(fleet["grokbuilder"])).json()  # leader fallback got it
+    client.patch(f"/admin/decks/{d}", json={"commsmate": "grokdocs"}, headers=H(ADMIN))
+    assert send_to(client, fleet["stranger"], f"deck:{d}", "second").status_code == 200
+    docs_inbox = client.get("/mailbox", headers=H(fleet["grokdocs"])).text
+    assert "second" in docs_inbox and "second" not in client.get("/mailbox", headers=H(fleet["grokbuilder"])).text
+
+
+def test_unknown_deck_recipient_is_404_and_disabled_hub_ignores_it(client, fleet, tmp_path, monkeypatch):
+    assert send_to(client, fleet["stranger"], "deck:nope").status_code == 404
+    monkeypatch.delenv("HUB_DECKS_ENABLED")
+    assert send_to(client, fleet["stranger"], "deck:commsbridge").status_code == 404
