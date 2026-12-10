@@ -48,7 +48,7 @@ def test_flag_off_is_404(tmp_path, monkeypatch):
         assert c.get("/admin/boarding", headers=H(ADMIN)).status_code == 404
 
 
-def test_new_agent_walks_through_every_checkpoint(client):
+def test_new_agent_walks_through_every_checkpoint(client, monkeypatch):
     key = register(client, "freshbot")
     report, st = steps(client, "freshbot")
     assert st["registered"] == "done" and st["key"] == "done"
@@ -65,6 +65,11 @@ def test_new_agent_walks_through_every_checkpoint(client):
     assert client.post("/pace/ack", json={"agent": "freshbot", "version": 0}, headers=H(ADMIN)).status_code == 200
     report, st = steps(client, "freshbot")
     assert st["brief"] == "done" and st["inbox"] == "done" and st["pace"] == "done" and st["gateway"] == "done"
+    # The wake path is required (Marek, 10 Dec 2026): without one the agent is not ready.
+    assert st["wake"] == "pending" and report["ready"] is False and report["pending"] == ["wake"]
+    monkeypatch.setenv("HUB_DISPATCH_WAKE_TARGETS", "claude-*=spawner; freshbot=none; *=gateway")
+    report, st = steps(client, "freshbot")
+    assert st["wake"] == "done" and "Deliberately" in next(s for s in report["checkpoints"] if s["id"] == "wake")["detail"]
     assert report["ready"] is True and report["pending"] == []
 
 
