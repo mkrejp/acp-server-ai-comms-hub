@@ -27,6 +27,7 @@ def env(tmp_path, monkeypatch):
         "HUB_DISPATCH_ENABLED": "true",
         "HUB_DISPATCH_LOOP": "false",
         "HUB_DISPATCH_DRY_RUN": "false",
+        "HUB_DISPATCH_WAKE_TARGETS": "claude-*=spawner; fleetclaude=spawner; *=gateway",
     }.items():
         monkeypatch.setenv(k, v)
     return monkeypatch
@@ -277,3 +278,86 @@ def test_admin_bulk_cancel_and_purge(c):
         ev = conn.execute("SELECT type, payload_json FROM events WHERE task_id=?", (t1,)).fetchall()
         assert [e["type"] for e in ev] == ["purged"] and "one" not in ev[0]["payload_json"]
         assert conn.execute("SELECT COUNT(*) FROM messages WHERE task_id=?", (t1,)).fetchone()[0] == 0
+
+# --- wake targets and the digest for Kapitán (be27f295 / 6354f037) -------------------------
+
+def test_wake_target_map_defaults(env):
+    env.delenv("HUB_DISPATCH_WAKE_TARGETS")
+    from app import dispatch
+    t = dispatch.target_of
+    assert t("claude-ragw") == "spawner" and t("fleetclaude") == "spawner"
+    assert t("grokdocs") == "digest:grokkapitan" and t("grokkapitan") == "gateway"
+    assert t("fleetgrok") == "none" and t("boardingcoord") == "none" and t("dobbiedot") == "none"
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", dispatch.DEFAULT_WAKE_TARGETS + "; grokdocs=gateway; bad; x=nope")
+    assert t("grokdocs") == "gateway" and t("grokucetni") == "digest:grokkapitan"
+
+
+@pytest.fixture()
+def digest_env(env):
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", "grok*=digest:grokkapitan; grokkapitan=gateway; *=none")
+    env.setenv("HUB_KNOWN_AGENTS", "fleetclaude:claude, grokkapitan:grok, grokdocs:grok, grokucetni:grok, codex:agent")
+    return env
+
+
+def test_digest_groups_grok_tasks_and_respects_window(digest_env, c):
+    from app import dispatch, store
+    sent = []
+    digest_env.setattr(dispatch, "send_digest_via_gateway", lambda d: sent.append(d) or "woke")
+    a = send(c, "codex", "grokdocs", text="please review docs")
+    b = send(c, "codex", "grokucetni", text="ledger check")
+    out = dispatch.tick(at(0))
+    assert len(sent) == 1 and sent[0]["lead"] == "grokkapitan" and sent[0]["total"] == 2
+    assert {i["to"] for i in sent[0]["items"]} == {"grokdocs", "grokucetni"}
+    import json as _json
+    leaked = dispatch._one_line(_json.dumps([{"text": "token sk-ant-api03-" + "x" * 40}]))
+    assert "x" * 40 not in leaked
+    assert {r["via"] for r in out["results"]} == {"grokkapitan"}
+    assert dispatch.status()["wakesToday"] == 1           # one digest = one wake
+    # a new task inside the window (HALF: 30 min) waits; after the window it goes out
+    send(c, "codex", "grokdocs", text="another")
+    dispatch.tick(at(10))
+    assert len(sent) == 1
+    dispatch.tick(at(45))
+    assert len(sent) == 2 and sent[1]["total"] == 3
+    assert sent[1]["idempotency_key"] != sent[0]["idempotency_key"]
+
+
+def test_digest_unchanged_is_not_resent(digest_env, c):
+    from app import dispatch
+    sent = []
+    digest_env.setattr(dispatch, "send_digest_via_gateway", lambda d: sent.append(d) or "woke")
+    send(c, "codex", "grokdocs")
+    dispatch.tick(at(0))
+    from app import store
+    with store.tx() as conn:                               # make the task due again with nothing changed
+        conn.execute("UPDATE dispatch_deliveries SET next_attempt_at='2000-01-01T00:00:00.000000Z'")
+    dispatch.tick(at(60))
+    assert len(sent) == 1
+
+
+def test_digest_urgent_merge_skips_window(digest_env, c):
+    from app import dispatch
+    sent = []
+    digest_env.setattr(dispatch, "send_digest_via_gateway", lambda d: sent.append(d) or "woke")
+    send(c, "codex", "grokdocs")
+    dispatch.tick(at(0))
+    send(c, "codex", "grokucetni", text="merge it", intent="merge")   # gated: waits for Marek
+    dispatch.tick(at(5))
+    assert len(sent) == 2 and sent[1]["urgent"] is True
+    assert any(i.get("urgent") and "merge" in i["state"] for i in sent[1]["items"])
+
+
+def test_none_targets_are_never_woken(digest_env, c):
+    from app import dispatch
+    send(c, "grokdocs", "codex")
+    assert dispatch.due(at(0))["agents"] == []
+
+
+def test_digest_dry_run_sends_nothing(digest_env, c):
+    digest_env.setenv("HUB_DISPATCH_DRY_RUN", "true")
+    from app import dispatch
+    sent = []
+    digest_env.setattr(dispatch, "send_digest_via_gateway", lambda d: sent.append(d) or "woke")
+    send(c, "codex", "grokdocs")
+    out = dispatch.tick(at(0))
+    assert sent == [] and out["results"][0]["result"] == "dry_run"

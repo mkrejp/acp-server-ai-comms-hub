@@ -35,7 +35,35 @@ Also in this change:
 - **Idempotency:** `metadata.idempotencyKey` (1–128 chars) on a new task returns the existing task for the same
   sender and key within 7 days.
 
-## Configuration
+## Wake targets and the digest for Kapitán
+
+Approved by Marek on 2026-12-10 (tasks be27f295, 6354f037, 8e3f468b). Each identity has one wake target,
+set in `HUB_DISPATCH_WAKE_TARGETS` (exact id first, then the longest matching pattern, then `*`):
+
+```
+claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; fleetgrok=none; boardingcoord=none; *=none
+```
+
+| Target | Meaning |
+| --- | --- |
+| `spawner` | Claude roles and HookClaudius, through the spawner |
+| `gateway` | This agent's own webhook, through the gateway's `/internal/v1/wake` |
+| `digest:<lead>` | The task goes into a digest for `<lead>` (today Kapitán) instead of waking the agent |
+| `none` | Never woken (services such as `boardingcoord`, retired identities such as `fleetgrok`) |
+
+Giving one Grok bot its own webhook is one entry, for example `grokdocs=gateway`.
+
+**Digest.** One message to the lead's own webhook (through the gateway, which keeps the URL and secret),
+one line per waiting task: task id, recipient, sender, context, state and one line of text (120 chars,
+secrets redacted). At most 50 lines plus a total.
+- At most one digest per 30 min at HALF/FULL, per 3 h otherwise.
+- Merge/deploy tasks for the lead's agents that wait at the approval gate send at once, outside the window.
+- Nothing changed since the last digest: nothing is sent. Each digest carries
+  `idempotency_key = digest:<sha256 of the sorted (task, state, last message)>`.
+- Each inclusion counts as one wake attempt for its tasks (backoff, dead-letter as usual). One digest counts
+  as one wake against the fleet cap.
+
+
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -45,6 +73,7 @@ Also in this change:
 | `HUB_DISPATCH_FLEET_DAY_CAP` | unset | Optional lower cap for gateway wakes per 24 h (pace caps: SLOW 100, DEV SLOW 150, HALF 150, FULL 200) |
 | `HUB_DISPATCH_GATEWAY_WAKE_URL` | unset | `https://…/internal/v1/wake` once the gateway has it |
 | `HUB_DISPATCH_GATEWAY_WAKE_TOKEN` | unset | Service token for that endpoint, 32+ chars. Secret |
+| `HUB_DISPATCH_WAKE_TARGETS` | see above | Wake target per identity |
 | `HUB_DISPATCH_LOOP` | `true` | `false` disables the loop (tests) |
 
 ## Routes (admin key)
