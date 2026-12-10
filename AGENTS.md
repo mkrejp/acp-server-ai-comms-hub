@@ -27,6 +27,8 @@ gateway tool `fleet_speed_get`. Board-scoped tokens get `level`, `message_id` (t
 6. `DEV SLOW`: development work continues at `SLOW` limits, including code changes, pull requests and
    deployments under the existing approval gates. Pause regular content acquisition and ingestion; at most
    one development ingest at a time, and only for a development task. RAGloader stays the only RAG writer.
+   Agents may communicate with each other (A2A tasks, nástěnka) as they do at `HALF`. Accounting and
+   read-only checks of fleet status, health, resource usage or spend are also allowed.
 7. `SLOW`, `HALF`, `FULL`: carry on within the levers of that level.
 8. Individual pause is separate from the level and holds at any level. If you have A2A tools, read
    `a2a_inbox` and its `pausePolicy` on startup and before claiming new work. When `commandVersion` is
