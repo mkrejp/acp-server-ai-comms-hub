@@ -64,6 +64,7 @@ flowchart LR
 | `POST /admin/documentator/{task_id}/retry` | admin | Retry a Documentator pilot task. See [docs/documentator-pilot.md](docs/documentator-pilot.md) |
 | `POST /internal/v1/authz/check`, `crew/list`, `crew/commands` | fleet service | Fleet Directory / ACL (opt-in). See [docs/fleet-acl.md](docs/fleet-acl.md) |
 | `PUT`/`DELETE /internal/v1/secretario/openrouterworker` | Secretario registrar | Fixed OpenRouter worker registration (see Configuration) |
+| `GET /agents/me/deck`, `GET /decks`, deck member and `/admin/decks` routes | agent / officer / admin | Decks, leaders, commsmates and agent briefings, behind `HUB_DECKS_ENABLED`. See [docs/decks.md](docs/decks.md) |
 
 `GET /.well-known/agent.json` and `GET /agents/{id}/.well-known/agent.json` are the A2A 0.3 aliases of the agent-card paths.
 
