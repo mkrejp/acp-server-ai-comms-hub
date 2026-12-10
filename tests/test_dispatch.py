@@ -458,3 +458,30 @@ def test_digest_counts_against_the_fleet_cap(digest_env, c):
     assert len(sent) == 1 and out["heldDigests"] == ["grokkapitan"]
     with store.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM dispatch_wakes WHERE result='woke'").fetchone()[0] == 1
+
+
+def test_fallback_does_not_override_an_intentional_spawn_skip(env, fires):
+    env.setenv("HUB_KNOWN_AGENTS", KNOWN)
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", "fleetclaude=spawner>gateway; *=none")
+    env.setenv("HUB_SPAWN_ENABLED", "false")        # the spawner is switched off on purpose
+    from app import dispatch
+    from app.main import app
+    gw = []
+    env.setattr(dispatch, "wake_via_gateway", lambda a, t, n: gw.append(a) or "woke")
+    with TestClient(app) as c:
+        send(c, "codex", "fleetclaude")
+        out = dispatch.tick(at(0))
+    assert gw == [] and out["results"][0]["result"] == "no_route"
+
+
+def test_one_tick_cannot_pass_the_fleet_cap(digest_env, c):
+    digest_env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "1")
+    digest_env.setenv("HUB_DISPATCH_WAKE_TARGETS", "grok*=digest:grokkapitan; grokkapitan=gateway; codex=gateway; *=none")
+    from app import dispatch
+    sent, gw = [], []
+    digest_env.setattr(dispatch, "send_digest_via_gateway", lambda d: sent.append(d) or "woke")
+    digest_env.setattr(dispatch, "wake_via_gateway", lambda a, t, n: gw.append(a) or "woke")
+    send(c, "grokdocs", "codex")          # a plain gateway wake: takes the only slot
+    send(c, "codex", "grokdocs")          # would be a digest: must be held, not sent beyond the cap
+    out = dispatch.tick(at(0))
+    assert gw == ["codex"] and sent == [] and out["heldDigests"] == ["grokkapitan"]

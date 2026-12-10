@@ -54,7 +54,7 @@ claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gat
 | `gateway` | This agent's own webhook, through the gateway's `/internal/v1/wake` |
 | `digest:<lead>` | The task goes into a digest for `<lead>` (today Kapitán) instead of waking the agent |
 | `none` | Never woken (see below: it does not stay silent) |
-| `a>b` | Try `a`; when it answers `no_route` or `failed`, try `b` (`spawner>gateway` or `gateway>spawner`). Marek, 10 Dec 2026: fleetgrok and boardingcoord are `spawner>gateway`. A fallback to the gateway counts against the fleet cap |
+| `a>b` | Try `a`; when it answers `no_route` or `failed`, try `b` (`spawner>gateway` or `gateway>spawner`). Marek, 10 Dec 2026: fleetgrok and boardingcoord are `spawner>gateway`. The fallback only takes over when the first target has no route or really failed, never when it was skipped on purpose (spawner switched off, paused, no token, run budget, sender not allowed). It counts against the fleet cap, and one tick can never go past the cap |
 
 Giving one Grok bot its own webhook is one entry, for example `grokdocs=gateway`.
 

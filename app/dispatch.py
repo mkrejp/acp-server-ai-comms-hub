@@ -710,6 +710,11 @@ def _log_inventory(plan: dict) -> None:
             log.info(json.dumps({"message": line, "event": "dispatch.dry_task", "task": r["id"]}))
 
 
+# The spawner skipped on purpose (switched off, paused, no token, run budget, sender not allowed, run already
+# active or the task not ready): that is not a missing route, so the fallback target must not take over.
+SPAWN_SKIPS = {"disabled", "paused", "no_token", "budget", "sender_not_allowed", "not_ready", "active"}
+
+
 def _wake_target(target: str, agent: str, tasks: list[str], attempt: int) -> tuple[str, str]:
     if target == "spawner":
         out = wake_claude(agent, tasks)
@@ -736,12 +741,15 @@ def tick(now: datetime | None = None) -> dict:
         if entry["kind"].startswith("digest:"):
             digests.setdefault(entry["kind"].split(":", 1)[1], []).append(entry)
     held_digests = []
+    # Gateway wakes that due() already reserved budget for; digests and fallbacks may only use what is left over,
+    # so one tick can never go past the fleet cap.
+    reserved = sum(1 for e in plan["agents"] if e["kind"] == "gateway")
     for lead in _digest_leads(digests):
         entries = digests.get(lead, [])
         digest = build_digest(lead, entries, plan["pace"], now_dt)
         if not digest["send"]:
             continue
-        if not dry_run() and _budget_left(now_dt, plan["pace"]) < 1:
+        if not dry_run() and _budget_left(now_dt, plan["pace"]) - reserved < 1:
             held_digests.append(lead)  # the fleet cap holds digests too; nothing is remembered, so it is retried
             continue
         if dry_run():
@@ -767,9 +775,11 @@ def tick(now: datetime | None = None) -> dict:
             result, detail = "dry_run", entry["kind"] + (f">{entry['fallback']}" if entry.get("fallback") else "")
         else:
             result, detail = _wake_target(entry["kind"], agent, tasks, entry["attempt"])
+            if entry["kind"] == "gateway":
+                reserved = max(0, reserved - 1)  # its wake is recorded now, so it no longer needs a reservation
             fb = entry.get("fallback")
-            if result in ("no_route", "failed") and fb:
-                if _budget_left(now_dt, plan["pace"]) < 1:
+            if result in ("no_route", "failed") and fb and detail not in SPAWN_SKIPS:
+                if _budget_left(now_dt, plan["pace"]) - reserved < 1:
                     detail += f"; fallback {fb} held by the fleet cap"
                 else:
                     res2, det2 = _wake_target(fb, agent, tasks, entry["attempt"])
