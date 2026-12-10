@@ -249,7 +249,8 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
                 (SEEN_KEY, json.dumps({"at": ts}), ts, "dispatcher"),
             )
     for task_id in dead:
-        log.info(json.dumps({"event": "dispatch.dead_lettered", "task": task_id}))
+        log.info(json.dumps({"message": f"dispatch.dead_lettered task={task_id}",
+                             "event": "dispatch.dead_lettered", "task": task_id}))
     return {
         "now": ts,
         "pace": pace_name,
@@ -365,7 +366,8 @@ def report(agent: str, task_ids: list[str], result: str, detail: str = "", now: 
                 _set_health(conn, agent, True, "", task_ids, ts)
             elif result == "failed" or any(o["phase"] == "dead_letter" for o in out):
                 _set_health(conn, agent, False, f"{result}: {detail}", task_ids, ts)
-    log.info(json.dumps({"event": "dispatch.report", "agent": agent, "result": result, "tasks": len(out)}))
+    log.info(json.dumps({"message": f"dispatch.report agent={agent} result={result} tasks={len(out)}",
+                         "event": "dispatch.report", "agent": agent, "result": result, "tasks": len(out)}))
     return {"agent": agent, "result": result, "tasks": out}
 
 
@@ -520,7 +522,10 @@ def tick(now: datetime | None = None) -> dict:
                                        "tasks": [task_id]})
             escalation = _escalate(conn, plan["pace"], failures + dead_items, _ts(now_dt), now_dt)
     if done or plan["deadLettered"]:
-        log.info(json.dumps({"event": "dispatch.tick", "woken": done, "deadLettered": plan["deadLettered"],
+        summary = " ".join(f"{d['agent']}:{d['result']}x{d['tasks']}" for d in done) or "-"
+        log.info(json.dumps({"message": f"dispatch.tick dryRun={dry_run()} pace={plan['pace']} "
+                                        f"woken={summary} deadLettered={len(plan['deadLettered'])}",
+                             "event": "dispatch.tick", "woken": done, "deadLettered": plan["deadLettered"],
                              "dryRun": dry_run(), "pace": plan["pace"]}))
     return {**plan, "results": done, "dryRun": dry_run(), "escalation": escalation}
 
@@ -533,6 +538,7 @@ async def run_forever() -> None:  # pragma: no cover - exercised in deployment, 
     while True:
         try:
             await run_in_threadpool(tick)
-        except Exception:
-            log.exception("dispatch tick failed")
+        except Exception as e:  # keep the loop alive; log one line the hub format shows
+            log.error(json.dumps({"message": f"dispatch.tick_failed {type(e).__name__}: {str(e)[:160]}",
+                                  "event": "dispatch.tick_failed"}))
         await asyncio.sleep(tick_seconds())
