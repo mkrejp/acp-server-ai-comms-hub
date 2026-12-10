@@ -28,7 +28,7 @@ Off by default. With `HUB_DISPATCH_ENABLED` unset nothing runs and `/admin/dispa
    `health` (for `fleetclaude` that is HookClaudius, `claude-hook`), Helm gets it in `alerts`, and
    `grokkapitan` gets one summary task (skill `dispatch-escalation`), at most once per hour at HALF/FULL and
    once per 3 hours otherwise. The next successful wake sets the role back to `ok`.
-6. **Fleet cap.** At most `HUB_DISPATCH_FLEET_DAY_CAP` (default 40) gateway wakes per rolling 24 h.
+6. **Fleet cap (D9).** Gateway wakes per rolling 24 h for the whole fleet: 100 at SLOW (and STAND BY/STOP), 150 at DEV SLOW, 150 at HALF, 200 at FULL. `HUB_DISPATCH_FLEET_DAY_CAP` can only lower it. Claude runs keep the spawner's caps.
 
 Also in this change:
 - **Heartbeat:** a `WORKING` update from the lease holder renews the lease (`LEASE_SECONDS`, default 1800).
@@ -42,7 +42,7 @@ Also in this change:
 | `HUB_DISPATCH_ENABLED` | unset | `true` turns the loop and routes on |
 | `HUB_DISPATCH_DRY_RUN` | `true` | Decide and log, wake nobody, spend no attempts |
 | `HUB_DISPATCH_TICK_SECONDS` | `120` | Loop interval (minimum 30) |
-| `HUB_DISPATCH_FLEET_DAY_CAP` | `40` | Gateway wakes per 24 h (raise to 120 at HALF/FULL, D9) |
+| `HUB_DISPATCH_FLEET_DAY_CAP` | unset | Optional lower cap for gateway wakes per 24 h (pace caps: SLOW 100, DEV SLOW 150, HALF 150, FULL 200) |
 | `HUB_DISPATCH_GATEWAY_WAKE_URL` | unset | `https://…/internal/v1/wake` once the gateway has it |
 | `HUB_DISPATCH_GATEWAY_WAKE_TOKEN` | unset | Service token for that endpoint, 32+ chars. Secret |
 | `HUB_DISPATCH_LOOP` | `true` | `false` disables the loop (tests) |

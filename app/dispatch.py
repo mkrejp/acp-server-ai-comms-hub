@@ -9,7 +9,7 @@ Configuration (nothing runs and /admin/dispatch/* answers 404 unless HUB_DISPATC
     HUB_DISPATCH_ENABLED=true
     HUB_DISPATCH_DRY_RUN=true             default: decide and log, wake nobody
     HUB_DISPATCH_TICK_SECONDS=120
-    HUB_DISPATCH_FLEET_DAY_CAP=40         webhook wakes per rolling 24 h for the whole fleet
+    HUB_DISPATCH_FLEET_DAY_CAP=<n>        optional: lowers the per-pace cap (100 SLOW/DEV SLOW, 150 HALF, 200 FULL)
     HUB_DISPATCH_GATEWAY_WAKE_URL=https://.../internal/v1/wake   (gateway PR; until then Grok
     HUB_DISPATCH_GATEWAY_WAKE_TOKEN=<32+>                          agents count as no_route)
 
@@ -99,11 +99,18 @@ def _parse(ts: str) -> datetime:
     return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
 
 
-def _fleet_day_cap() -> int:
+# D9 (Marek, 10 Dec 2026): gateway wakes per rolling 24 h for the whole fleet, by pace.
+FLEET_DAY_CAP = {"stop": 100, "standby": 100, "slow": 100, "dev_slow": 150, "half": 150, "full": 200}
+
+
+def _fleet_day_cap(pace_name: str = "half") -> int:
+    """The pace's cap; HUB_DISPATCH_FLEET_DAY_CAP, when set, can only lower it."""
+    cap = FLEET_DAY_CAP.get(pace_name, 100)
     try:
-        return max(0, int(os.environ.get("HUB_DISPATCH_FLEET_DAY_CAP", "40")))
+        override = os.environ.get("HUB_DISPATCH_FLEET_DAY_CAP")
+        return max(0, min(cap, int(override))) if override else cap
     except ValueError:
-        return 40
+        return cap
 
 
 def kind_of(agent_id: str) -> str:
@@ -173,7 +180,7 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
             "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
             (_ts(now - timedelta(days=1)),),
         ).fetchone()[0]
-        budget_left = max(0, _fleet_day_cap() - wakes_day)
+        budget_left = max(0, _fleet_day_cap(pace_name) - wakes_day)
 
         per_agent: dict[str, list[str]] = {}
         attempt_of: dict[str, int] = {}
@@ -405,7 +412,9 @@ def status() -> dict:
             "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
             (_ts(now - timedelta(days=1)),),
         ).fetchone()[0]
+        pace_name = store._read_pace(conn).get("pace") or "half"
         health = _get_json(conn, HEALTH_KEY, {})
+        pace_name = store._read_pace(conn).get("pace") or "half"
         escalated = _get_json(conn, ESCALATION_KEY, {})
     agents: dict[str, dict] = {}
     for r in rows:
@@ -432,7 +441,7 @@ def status() -> dict:
         "enabled": enabled(),
         "dispatcherSeenAt": json.loads(seen["value_json"]).get("at") if seen else None,
         "wakesToday": wakes_day,
-        "fleetDayCap": _fleet_day_cap(),
+        "fleetDayCap": _fleet_day_cap(pace_name),
         "agents": sorted(agents.values(), key=lambda a: (-len(a["deadLetter"]), -a["pending"], a["agent"])),
         "health": health,
         "alerts": [{"agent": k, **v} for k, v in sorted(health.items()) if v.get("state") == "failing"],

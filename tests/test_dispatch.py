@@ -207,3 +207,19 @@ def test_dead_letter_escalates_once(c, env):
     out = dispatch.tick(at(80))
     assert out["deadLettered"] == [t["id"]] and out["escalation"]
     assert dispatch.status()["health"]["grokdocs"]["state"] == "failing"
+
+
+def test_fleet_cap_follows_pace(env):
+    from app import dispatch
+    assert [dispatch._fleet_day_cap(p) for p in ("slow", "dev_slow", "half", "full")] == [100, 100, 150, 200]
+    env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "120")
+    assert dispatch._fleet_day_cap("full") == 120 and dispatch._fleet_day_cap("slow") == 100
+
+
+def test_fleet_cap_follows_pace(c, env):
+    from app import dispatch
+    assert [dispatch._fleet_day_cap(p) for p in ("slow", "dev_slow", "half", "full")] == [100, 150, 150, 200]
+    env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "30")
+    assert dispatch._fleet_day_cap("full") == 30
+    env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "500")
+    assert dispatch._fleet_day_cap("slow") == 100
