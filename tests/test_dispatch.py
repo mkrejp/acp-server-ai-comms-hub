@@ -236,3 +236,44 @@ def test_dry_run_logs_inventory_once(c, env, caplog):
         dispatch.tick(at(5))
     lines = [r.getMessage() for r in caplog.records if "dispatch.dry_task" in r.getMessage()]
     assert len(lines) == 1 and t["id"][:8] in lines[0] and "secret text" not in lines[0]
+
+
+# --- admin: bulk cancel and purge ---------------------------------------------
+
+def A():
+    return {"Authorization": f"Bearer {ADMIN}"}
+
+
+def test_admin_bulk_cancel_and_purge(c):
+    t1 = send(c, "grokdocs", "grokkapitan", "one")["id"]
+    t2 = send(c, "grokdocs", "grokkapitan", "two")["id"]
+    t3 = send(c, "grokkapitan", "grokdocs", "other sender")["id"]
+    # Refused: no selector, bad types, non-admin.
+    assert c.post("/admin/tasks/cancel", headers=A(), json={}).status_code == 400
+    assert c.post("/admin/tasks/cancel", headers=A(), json={"ids": "x"}).status_code == 400
+    assert c.post("/admin/tasks/cancel", headers=A(), json={"from": "grokdocs", "dryRun": "no"}).status_code == 400
+    assert c.post("/admin/tasks/cancel", headers=G("grokdocs"), json={"from": "grokdocs"}).status_code == 403
+    # Dry run is the default and changes nothing.
+    r = c.post("/admin/tasks/cancel", headers=A(), json={"from": "grokdocs"}).json()
+    assert r["dryRun"] is True and r["count"] == 2 and not {"text", "parts"} & set(r["tasks"][0])
+    assert c.get(f"/tasks/{t1}", headers=A()).json()["status"]["state"] != "TASK_STATE_CANCELED"
+    # Purge never touches live tasks.
+    assert c.post("/admin/tasks/purge", headers=A(), json={"ids": [t1], "dryRun": False}).json()["count"] == 0
+    assert c.get(f"/tasks/{t1}", headers=A()).status_code == 200
+    # Real cancel, by filter; the other sender's task stays.
+    r = c.post("/admin/tasks/cancel", headers=A(), json={"from": "grokdocs", "dryRun": False}).json()
+    assert r["count"] == 2 and not r["dryRun"]
+    assert c.get(f"/tasks/{t1}", headers=A()).json()["status"]["state"] == "TASK_STATE_CANCELED"
+    assert c.get(f"/tasks/{t3}", headers=A()).json()["status"]["state"] != "TASK_STATE_CANCELED"
+    # Already terminal: a second cancel finds nothing.
+    assert c.post("/admin/tasks/cancel", headers=A(), json={"ids": [t1], "dryRun": False}).json()["count"] == 0
+    # Purge the finished ones for good; one metadata-only audit event is left.
+    r = c.post("/admin/tasks/purge", headers=A(), json={"ids": [t1, t2, t3], "dryRun": False}).json()
+    assert r["count"] == 2
+    assert c.get(f"/tasks/{t1}", headers=A()).status_code == 404
+    assert c.get(f"/tasks/{t3}", headers=A()).status_code == 200
+    from app import store
+    with store.connect() as conn:
+        ev = conn.execute("SELECT type, payload_json FROM events WHERE task_id=?", (t1,)).fetchall()
+        assert [e["type"] for e in ev] == ["purged"] and "one" not in ev[0]["payload_json"]
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE task_id=?", (t1,)).fetchone()[0] == 0

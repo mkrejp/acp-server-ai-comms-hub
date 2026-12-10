@@ -53,6 +53,27 @@ Also in this change:
 | --- | --- |
 | `GET /admin/dispatch/status` | Per agent: pending, routed, working, expired leases, dead-lettered task ids, last result; `health`, `alerts`, `lastEscalation`, `dispatcherSeenAt`, `wakesToday` |
 | `POST /admin/dispatch/tick` | Run one tick now (for Helm's Re-dispatch and for testing) |
+| `POST /admin/tasks/cancel` | Cancel live tasks in bulk (see below) |
+| `POST /admin/tasks/purge` | Permanently delete finished tasks (see below) |
+
+### Cancel and delete tasks
+
+Besides the A2A `tasks/cancel` (one task, requester or admin), the admin key can clean up in bulk. Both routes take
+the same body and **default to a dry run**, which only lists what would change (metadata only, no message text):
+
+```json
+{"ids": ["<task id>", "..."], "from": "fleetclaude", "to": "grokdocs", "contextId": "...",
+ "state": "TASK_STATE_SUBMITTED", "olderThanHours": 48, "dryRun": false}
+```
+
+- Give `ids`, or at least one of `from`, `to`, `contextId`, `state`, `olderThanHours` (filters combine with AND).
+  An empty selector is refused, so a call can never mean "every task". At most 500 tasks per call (`capped: true`
+  if there were more; repeat the call).
+- `cancel` moves live tasks to CANCELED (clears gate and lease) and writes a `canceled` event. Finished tasks are skipped.
+- `purge` deletes only finished tasks (completed, failed, canceled, rejected): the task, its messages, artifacts,
+  approvals, events, and dispatch/spawn/idempotency rows. One metadata-only `purged` event (actor, from, to, old
+  state) stays as the audit trail. Live tasks are never deleted; cancel them first.
+- Set `"dryRun": false` to apply. This cannot be undone.
 
 ## Running on Coolify (EasyElephantVPS)
 
