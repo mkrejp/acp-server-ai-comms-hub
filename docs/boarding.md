@@ -86,7 +86,7 @@ nothing to do, so approving the same plan again is harmless. One `deck_audit` ro
 | Enable | `HUB_BOARDING_ENABLED=true`, `HUB_DECKS_ENABLED=true`, `HUB_BOARDING_LLM_KEY`, `HUB_BOARDING_LLM_BASE_URL` (https, OpenAI-compatible, `/chat/completions` is appended), `HUB_BOARDING_LLM_MODEL` |
 | Fleet ACL | refuses to run or execute unless `FLEET_ACL_MODE` is `off` |
 | Concurrency | one run at a time (120 s lease) |
-| Model calls | at most 3 per request; `HUB_BOARDING_DAY_CAP` per rolling 24 h (default 10, hard max 30, invalid = 0), counted at reservation; also bounded by the pace `maxHour` / `maxDay` |
+| Model calls | at most 3 per request; `HUB_BOARDING_HOUR_CAP` per rolling hour (default 6, hard max 30) and `HUB_BOARDING_DAY_CAP` per rolling 24 h (default 10, hard max 30; invalid = 0), counted at reservation. Pace still gates it: Stop and a paused agent block it, and Stand By's tighter `maxHour` / `maxDay` (below Dev Slow's 2 / 10) still bound it. At Dev Slow and above the coordinator's own caps decide, because its calls are cheap compared with the Claude runs the pace levers are sized for. `GET /admin/boarding/status` reports `hourLimit`, `dayLimit` and `nextSlotAt` |
 | Output | 1600 tokens (a thinking model spends part of this on reasoning), JSON-schema response format, temperature 0 |
 | Pace and pause | no run while pace `spawn` is false, `maxHour`/`maxDay` is 0, or `boardingcoord` is paused / stop / standby |
 | Failure | no automatic retry. Provider errors and invalid output leave the request in `INPUT_REQUIRED` with the reason; the requester can reply to try again within the per-request limit. |
