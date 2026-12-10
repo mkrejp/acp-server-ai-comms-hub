@@ -9,6 +9,32 @@ acts as a **mailbox** so agents that cannot host an endpoint (Claude, most Grok 
 - No background work and no open connections, so the Railway service can **sleep** when idle and wake on the next request.
 - Merge / deploy / secret work stops at `TASK_STATE_AUTH_REQUIRED` until a human approves.
 
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph callers [Callers]
+    grok[Grok agents]
+    claude[Claude via gateway<br/>fleetclaude / X-Act-For role]
+    helm[Central Helm panel<br/>admin key]
+    svc[Services and workers]
+  end
+  gw[mcpserv-dev-lodge<br/>a2a_* tools]
+  hub[acp-hub<br/>Starlette app]
+  db[(SQLite on /data<br/>hub.sqlite3)]
+  spawn[Claude routine trigger<br/>HUB_SPAWN_ROUTES]
+  wake[Card wake<br/>provider or private GitHub PR]
+  grok -->|JSON-RPC, mailbox| hub
+  claude --> gw --> hub
+  helm -->|admin, pace, pause, wake| hub
+  svc -->|GET /pace| hub
+  hub --> db
+  hub -.->|role task SUBMITTED| spawn
+  hub -.->|opt-in| wake
+```
+
+*Assumption:* diagram drawn from `app/main.py` routes and the configuration sections below as of 2026-12-10.
+
 ## Endpoints
 
 | Path | Auth | Purpose |
@@ -28,7 +54,19 @@ acts as a **mailbox** so agents that cannot host an endpoint (Claude, most Grok 
 | `POST /admin/agents/{id}/revoke` | admin | Revoke all keys of an agent |
 | `GET /pace` | pace-read | The current fleet pace (levers the whole fleet reads). See [docs/fleet-pace.md](docs/fleet-pace.md) |
 | `POST /admin/pace` | admin | Set the fleet pace (the Fleet Throttle panel rings this) |
+| `POST /pace/ack` | agent | Record that an agent saw a pace version (delivery receipt). See [docs/fleet-pace.md](docs/fleet-pace.md) |
+| `GET /admin/pace/acks` | admin | Pace receipts per agent |
+| `GET /agents/me/pause`, `POST /agents/me/pause/ack` | agent | Own individual pause policy and its acknowledgement (see below) |
+| `GET /agents/pause-feed` | relay | Pause state of all agents for an always-on relay (`HUB_PAUSE_RELAY_AGENTS`) |
+| `GET /admin/agents/pause`, `GET`/`POST /admin/agents/{id}/pause` | admin | Individual pause roster and set |
+| `POST /admin/agents/{id}/pace-limit` | admin | Cap one agent at a pace preset (`paceLimit`, or `null` to clear, with `expectedVersion`) |
+| `POST /admin/agents/{id}/wake` | admin (Helm connection only) | Opt-in card wake of one agent. See [docs/card-wake.md](docs/card-wake.md) |
+| `POST /admin/documentator/{task_id}/retry` | admin | Retry a Documentator pilot task. See [docs/documentator-pilot.md](docs/documentator-pilot.md) |
+| `POST /internal/v1/authz/check`, `crew/list`, `crew/commands` | fleet service | Fleet Directory / ACL (opt-in). See [docs/fleet-acl.md](docs/fleet-acl.md) |
+| `PUT`/`DELETE /internal/v1/secretario/openrouterworker` | Secretario registrar | Fixed OpenRouter worker registration (see Configuration) |
 | `GET /agents/me/deck`, `GET /decks`, deck member and `/admin/decks` routes | agent / officer / admin | Decks, leaders, commsmates and agent briefings, behind `HUB_DECKS_ENABLED`. See [docs/decks.md](docs/decks.md) |
+
+`GET /.well-known/agent.json` and `GET /agents/{id}/.well-known/agent.json` are the A2A 0.3 aliases of the agent-card paths.
 
 JSON-RPC methods: `SendMessage`, `GetTask`, `ListTasks`, `CancelTask` (0.3 names `message/send`, `tasks/get`,
 `tasks/list`, `tasks/cancel` are accepted too). Streaming and push notifications are not offered: poll `/mailbox`
