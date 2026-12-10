@@ -491,9 +491,36 @@ def wake_via_gateway(agent: str, task_ids: list[str], attempt: int) -> str:
         return "failed"
 
 
+_last_inventory: str | None = None
+
+
+def _log_inventory(plan: dict) -> None:
+    """Dry run only: one metadata line per due task (no message text), when the due set changes."""
+    global _last_inventory
+    ids = sorted(t for e in plan["agents"] for t in e["tasks"])
+    key = ",".join(ids)
+    if not ids or key == _last_inventory:
+        return
+    _last_inventory = key
+    with store.connect() as conn:
+        for task_id in ids:
+            r = conn.execute(
+                "SELECT id, to_agent, from_agent, context_id, state, skill, created_at FROM tasks WHERE id=?",
+                (task_id,),
+            ).fetchone()
+            if not r:
+                continue
+            line = (f"dispatch.dry_task id={r['id'][:8]} to={r['to_agent']} from={r['from_agent']} "
+                    f"ctx={(r['context_id'] or '')[:40]} state={r['state'].removeprefix('TASK_STATE_')} "
+                    f"skill={r['skill'] or '-'} created={r['created_at'][:16]}")
+            log.info(json.dumps({"message": line, "event": "dispatch.dry_task", "task": r["id"]}))
+
+
 def tick(now: datetime | None = None) -> dict:
     """One pass: ask what is due, wake each agent once, record the outcome."""
     plan = due(now)
+    if dry_run():
+        _log_inventory(plan)
     done = []
     for entry in plan["agents"]:
         agent, tasks = entry["agent"], entry["tasks"]
