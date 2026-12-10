@@ -84,7 +84,7 @@ A rung pace must reach every station within **5 minutes**. So:
 
 ## How each participant plugs in
 
-DEV SLOW is the orange Telegraph step between STAND BY and SLOW. Development work may continue at SLOW limits, including code changes, pull requests, and deployments under the existing approval gates. Pause regular content acquisition and ingestion. One development ingest at a time is allowed (`ingest: 1`) when a development agent needs it for a development task; RAGloader remains the only RAG writer. Agents keep this rule: the service only limits ingests to one at a time. Grok RAGLoader pauses its regular queue. Grok Knihovník pauses its searches. Grok Kapitán receives the order **Development allowed only**. Agents may communicate with each other (A2A tasks, nástěnka) as they do at HALF.
+DEV SLOW is the orange Telegraph step between STAND BY and SLOW. Development work may continue at SLOW limits, including code changes, pull requests, and deployments under the existing approval gates. Pause regular content acquisition and ingestion. One development ingest at a time is allowed (`ingest: 1`) when a development agent needs it for a development task; RAGloader remains the only RAG writer. Agents keep this rule: the service only limits ingests to one at a time. Grok RAGLoader pauses its regular queue. Grok Knihovník pauses its searches. Grok Kapitán receives the order **Development allowed only**. Agents may communicate with each other (A2A tasks, nástěnka) as they do at HALF. Accounting and read-only checks needed to determine fleet status, operational health, resource usage, or spend are also allowed during DEV SLOW; collecting and ingesting content stays paused.
 
 ### Services (enforced automatically — code change, see the per-repo PRs)
 
