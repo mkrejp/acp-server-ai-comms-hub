@@ -615,3 +615,20 @@ def test_stand_by_and_stop_still_bound_the_coordinator(coord_client, monkeypatch
 def test_next_slot_is_none_while_a_slot_is_free(coord_client):
     status = coord_client.get("/admin/boarding/status", headers=H(ADMIN)).json()
     assert status["nextSlotAt"] is None and status["usedLastHour"] == 0
+
+
+def test_provider_400_in_a_list_body_names_the_field_but_not_the_text():
+    import io
+    from urllib.error import HTTPError
+
+    message = ("Invalid JSON payload received. Unknown name \"additionalProperties\" at "
+               "'response_format.json_schema.schema.properties[0]': Cannot find field. Your input was: "
+               "supersecret-key-9 and the whole prompt")
+    body = io.BytesIO(json.dumps([{"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": message}}]).encode())
+    text = coord._diagnose(HTTPError("https://llm.example/v1/chat/completions", 400, "Bad Request", {}, body))
+    assert text == ("kind=HTTPError status=400 code=INVALID_ARGUMENT field=additionalProperties "
+                    "path=response_format.json_schema.schema.properties[0]")
+    assert "supersecret" not in text and "prompt" not in text
+    # A message that does not match the strict patterns adds nothing.
+    other = io.BytesIO(json.dumps([{"error": {"status": "INVALID_ARGUMENT", "message": "secret words here"}}]).encode())
+    assert coord._diagnose(HTTPError("u", 400, "x", {}, other)) == "kind=HTTPError status=400 code=INVALID_ARGUMENT"

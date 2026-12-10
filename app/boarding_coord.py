@@ -514,21 +514,37 @@ class _ProviderIssue(Exception):
 _TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,40}")
 
 
+_PATH = re.compile(r"[A-Za-z0-9_.\[\]]{1,80}")
+_BAD_NAME = re.compile(r"""Unknown name ["']([A-Za-z0-9_]{1,40})["']""")
+_BAD_PATH = re.compile(r"""\bat ['"]([A-Za-z0-9_.\[\]]{1,80})['"]""")
+
+
 def _diagnose(exc: BaseException) -> str:
     """Operator hint for a failed provider call: the error class, HTTP status and short code only.
 
-    Never the provider's body, the prompt, headers or the key: bodies can echo the request.
+    For a rejected request it also names the offending field (``field=`` and ``path=``), taken from the
+    provider's message by a strict pattern. Never the message text itself, the provider's body, the prompt,
+    headers or the key: bodies can echo the request.
     """
     parts = [f"kind={type(exc).__name__}"]
     if isinstance(exc, HTTPError):
         parts.append(f"status={exc.code}")
         try:
-            err = (json.loads(exc.read(4096)) or {}).get("error") or {}
-            for field in ("status", "code"):
-                value = err.get(field) if isinstance(err, dict) else None
-                if isinstance(value, (str, int)) and _TOKEN.fullmatch(str(value)):
-                    parts.append(f"code={value}")
-                    break
+            doc = json.loads(exc.read(4096))
+            if isinstance(doc, list) and doc:      # Gemini's OpenAI endpoint wraps errors in a list
+                doc = doc[0]
+            err = (doc or {}).get("error") or {}
+            if isinstance(err, dict):
+                for field in ("status", "code"):
+                    value = err.get(field)
+                    if isinstance(value, (str, int)) and _TOKEN.fullmatch(str(value)):
+                        parts.append(f"code={value}")
+                        break
+                message = err.get("message") if isinstance(err.get("message"), str) else ""
+                for label, pattern in (("field", _BAD_NAME), ("path", _BAD_PATH)):
+                    found = pattern.search(message)
+                    if found and _PATH.fullmatch(found.group(1)):
+                        parts.append(f"{label}={found.group(1)}")
         except Exception:
             pass
     elif isinstance(exc, URLError):
