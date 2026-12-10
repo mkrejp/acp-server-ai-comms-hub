@@ -14,7 +14,9 @@ Modelled on the Documentator pilot (``app/documentator.py``):
   failure. ``verify`` steps are read-only and run at once.
 * Limits: ``HUB_BOARDING_ENABLED=true`` plus ``HUB_BOARDING_LLM_KEY`` / ``_BASE_URL`` / ``_MODEL``; refuses to run
   unless ``FLEET_ACL_MODE`` is off; one concurrent run; at most 3 model calls per request and ``HUB_BOARDING_DAY_CAP``
-  (default 10, hard max 30) per rolling 24 h, counted at reservation; 1600 output tokens; Helm pace and pause apply.
+  (default 10, hard max 30) per rolling 24 h and ``HUB_BOARDING_HOUR_CAP`` (default 6, hard max 30) per rolling
+  hour, counted at reservation; 1600 output tokens; Helm pace and pause apply (Stop and paused agents block it, and
+  Stand By's tighter limits still bound it).
   Every attempt is checkpointed with prompt hash, model, outcome and token usage. No automatic retry.
 
 boardingcoord is not a deck officer and has no placement authority of its own.
@@ -30,6 +32,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -47,6 +50,10 @@ MAX_CONTEXT_BYTES = 8192
 MAX_OUTPUT_TOKENS = 1600
 MAX_CALLS_PER_REQUEST = 3
 DEFAULT_DAY_CAP, HARD_DAY_CAP = 10, 30
+DEFAULT_HOUR_CAP, HARD_HOUR_CAP = 6, 30
+# At or above Dev Slow's levers the coordinator's own caps govern; below them (Stand By) the pace's tighter
+# limits still apply, and at Stop (0) nothing runs.
+PACE_FLOOR_HOUR, PACE_FLOOR_DAY = 2, 10
 PLAN_TTL_SECONDS = 24 * 3600
 LEASE_SECONDS = 120
 MAX_STEPS = 20
@@ -161,6 +168,27 @@ def day_cap() -> int:
         return max(0, min(HARD_DAY_CAP, int(os.environ.get("HUB_BOARDING_DAY_CAP", DEFAULT_DAY_CAP))))
     except ValueError:
         return 0
+
+
+def hour_cap() -> int:
+    try:
+        return max(0, min(HARD_HOUR_CAP, int(os.environ.get("HUB_BOARDING_HOUR_CAP", DEFAULT_HOUR_CAP))))
+    except ValueError:
+        return 0
+
+
+def limits(levers: dict) -> tuple[int, int]:
+    """(per hour, per 24 h) the coordinator may call the model.
+
+    Its calls are cheap compared with the Claude runs that the pace levers were sized for, so above Dev Slow
+    the coordinator's own caps decide. A tighter pace (Stand By) still bounds it, and Stop blocks it entirely
+    in ``_pace_allows``. Pace and pause remain gates: this only stops the hourly Claude-run number from
+    throttling a cheap, human-approved flow.
+    """
+    max_hour, max_day = levers.get("maxHour", 0), levers.get("maxDay", 0)
+    hour = hour_cap() if max_hour >= PACE_FLOOR_HOUR else min(hour_cap(), max_hour)
+    day = day_cap() if max_day >= PACE_FLOOR_DAY else min(day_cap(), max_day)
+    return hour, day
 
 
 def senders() -> set[str]:
@@ -421,6 +449,21 @@ def _usage(conn) -> tuple[int, int]:
     return hour, day
 
 
+def _next_slot(conn, hour_limit: int, day_limit: int) -> str | None:
+    """When the earliest blocked window next frees a slot (None if a slot is free now or the limit is 0)."""
+    waits = []
+    for seconds, limit in ((3600, hour_limit), (86400, day_limit)):
+        if limit <= 0:
+            continue
+        stamps = [r[0] for r in conn.execute(
+            "SELECT created_at FROM boarding_attempts WHERE created_at > ? ORDER BY created_at", (store._ago(seconds),))]
+        if len(stamps) >= limit:
+            oldest_counting = stamps[len(stamps) - limit]
+            freed = datetime.strptime(oldest_counting, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+            waits.append(freed + timedelta(seconds=seconds))
+    return max(waits).strftime("%Y-%m-%dT%H:%M:%SZ") if waits else None
+
+
 def reserve(task_id: str) -> tuple[Job | None, str]:
     if not configured():
         return None, "disabled"
@@ -445,10 +488,10 @@ def reserve(task_id: str) -> tuple[Job | None, str]:
         if conn.execute("SELECT 1 FROM boarding_attempts WHERE outcome='reserved' AND lease_until >= ? LIMIT 1",
                         (ts,)).fetchone():
             return None, "busy"
-        policy = store._read_pace(conn)["levers"]
+        hour_limit, day_limit = limits(store._read_pace(conn)["levers"])
         hour, day = _usage(conn)
         per_task = conn.execute("SELECT COUNT(*) FROM boarding_attempts WHERE task_id=?", (task_id,)).fetchone()[0]
-        if hour >= policy["maxHour"] or day >= min(day_cap(), policy["maxDay"]) or per_task >= MAX_CALLS_PER_REQUEST:
+        if hour >= hour_limit or day >= day_limit or per_task >= MAX_CALLS_PER_REQUEST:
             return None, "budget"
         lease = store._later(LEASE_SECONDS)
         conn.execute("UPDATE boarding_attempts SET outcome='interrupted' WHERE task_id=? AND outcome='reserved'",
@@ -896,6 +939,8 @@ def status() -> dict:
         busy = bool(conn.execute("SELECT 1 FROM boarding_attempts WHERE outcome='reserved' AND lease_until >= ?",
                                  (store.now(),)).fetchone())
         pace_ok = _pace_allows(conn)
+        hour_limit, day_limit = limits(store._read_pace(conn)["levers"])
+        next_slot = _next_slot(conn, hour_limit, day_limit)
         recent = [dict(r) for r in conn.execute(
             "SELECT seq, task_id AS taskId, created_at AS at, model, outcome, usage_json AS usage FROM "
             "boarding_attempts ORDER BY seq DESC LIMIT 10")]
@@ -906,6 +951,7 @@ def status() -> dict:
     return {
         "agent": ROLE, "displayName": DISPLAY_NAME, "skill": SKILL, "configured": configured(),
         "notReady": not_ready_reasons(), "model": _model() or None, "briefSha": BRIEF_SHA,
-        "dayCap": day_cap(), "usedLastHour": hour, "usedLast24h": day, "busy": busy, "paceAllows": pace_ok,
+        "dayCap": day_cap(), "hourCap": hour_cap(), "hourLimit": hour_limit, "dayLimit": day_limit,
+        "usedLastHour": hour, "usedLast24h": day, "nextSlotAt": next_slot, "busy": busy, "paceAllows": pace_ok,
         "allowlistedSenders": sorted(senders()), "pendingPlans": pending, "recentAttempts": recent,
     }

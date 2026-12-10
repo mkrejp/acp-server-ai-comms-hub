@@ -27,7 +27,8 @@ def _env(monkeypatch, tmp_path, **extra):
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://hub.example")
     monkeypatch.delenv("FLEET_ACL_MODE", raising=False)
     for k in ("HUB_DECKS_ENABLED", "HUB_BOARDING_ENABLED", "HUB_BOARDING_LLM_KEY", "HUB_BOARDING_LLM_BASE_URL",
-              "HUB_BOARDING_LLM_MODEL", "HUB_BOARDING_SENDERS", "HUB_BOARDING_DAY_CAP"):
+              "HUB_BOARDING_LLM_MODEL", "HUB_BOARDING_SENDERS", "HUB_BOARDING_DAY_CAP",
+              "HUB_BOARDING_HOUR_CAP"):
         monkeypatch.delenv(k, raising=False)
     for k, v in extra.items():
         monkeypatch.setenv(k, v)
@@ -572,3 +573,45 @@ def test_provider_request_asks_for_1600_output_tokens(monkeypatch):
     with pytest.raises(OSError):
         coord._generate("context")
     assert sent["max_tokens"] == 1600 == coord.MAX_OUTPUT_TOKENS
+
+
+def test_limits_follow_own_caps_above_dev_slow_and_pace_below_it(monkeypatch):
+    monkeypatch.setenv("HUB_BOARDING_DAY_CAP", "30")
+    monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "6")
+    assert coord.limits({"maxHour": 2, "maxDay": 10}) == (6, 30)      # Dev Slow / Slow
+    assert coord.limits({"maxHour": 12, "maxDay": 80}) == (6, 30)     # Full: own caps still the ceiling
+    assert coord.limits({"maxHour": 1, "maxDay": 4}) == (1, 4)        # Stand By stays tight
+    assert coord.limits({"maxHour": 0, "maxDay": 0}) == (0, 0)        # Stop
+    monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "999")
+    assert coord.hour_cap() == coord.HARD_HOUR_CAP
+    monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "lots")
+    assert coord.hour_cap() == 0
+
+
+def test_hourly_cap_is_independent_of_the_pace_hour_lever(coord_client, monkeypatch):
+    c = coord_client
+    monkeypatch.setenv("HUB_BOARDING_DAY_CAP", "30")
+    monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "3")
+    assert c.post("/admin/pace", json={"pace": "dev_slow"}, headers=H(ADMIN)).status_code == 200  # 2 per hour
+    for _ in range(3):
+        assert ask(c)["metadata"]["hub"]["boarding"] == "reserved"
+    refused = ask(c)
+    assert refused["metadata"]["hub"]["boarding"] == "budget" and len(c.fake.calls) == 3
+    status = c.get("/admin/boarding/status", headers=H(ADMIN)).json()
+    assert status["hourCap"] == 3 and status["hourLimit"] == 3 and status["usedLastHour"] == 3
+    assert status["nextSlotAt"] and status["nextSlotAt"].endswith("Z")
+
+
+def test_stand_by_and_stop_still_bound_the_coordinator(coord_client, monkeypatch):
+    c = coord_client
+    monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "6")
+    assert c.post("/admin/pace", json={"pace": "standby"}, headers=H(ADMIN)).status_code == 200  # 1 per hour
+    assert ask(c)["metadata"]["hub"]["boarding"] == "reserved"
+    assert ask(c)["metadata"]["hub"]["boarding"] == "budget"
+    assert c.post("/admin/pace", json={"pace": "stop"}, headers=H(ADMIN)).status_code == 200
+    assert ask(c)["metadata"]["hub"]["boarding"] == "paused"
+
+
+def test_next_slot_is_none_while_a_slot_is_free(coord_client):
+    status = coord_client.get("/admin/boarding/status", headers=H(ADMIN)).json()
+    assert status["nextSlotAt"] is None and status["usedLastHour"] == 0
