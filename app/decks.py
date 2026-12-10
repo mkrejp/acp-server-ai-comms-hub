@@ -205,6 +205,24 @@ def _member(row: sqlite3.Row, names: dict[str, str], deck: sqlite3.Row | None, *
     return out
 
 
+def team(deck_id: str) -> dict:
+    """Conventional names for a deck's team: derived from the id, nothing stored."""
+    return {"thread": f"team-{deck_id}"[:64].rstrip("-_"), "taskContext": f"deck-{deck_id}"}
+
+
+def _open_tasks(conn, deck_id: str, *, listing: bool, limit: int = 20) -> dict:
+    marks = ",".join("?" for _ in store.TERMINAL)
+    args = (f"deck-{deck_id}", WELCOME_SKILL, *sorted(store.TERMINAL))  # welcome notices are not work
+    count = conn.execute(f"SELECT COUNT(*) FROM tasks WHERE context_id=? AND COALESCE(skill,'')!=? "
+                         f"AND state NOT IN ({marks})", args).fetchone()[0]
+    out = {"openTaskCount": count}
+    if listing:
+        out["openTasks"] = [dict(r) for r in conn.execute(
+            f"SELECT id, state, to_agent AS 'to', created_at AS createdAt FROM tasks WHERE context_id=? "
+            f"AND COALESCE(skill,'')!=? AND state NOT IN ({marks}) ORDER BY created_at DESC LIMIT ?", (*args, limit))]
+    return out
+
+
 def _snapshot(conn, *, context: bool) -> dict:
     names = _names(conn)
     members: dict[str, list[sqlite3.Row]] = {}
@@ -224,6 +242,7 @@ def _snapshot(conn, *, context: bool) -> dict:
             "id": deck["id"], "name": deck["name"], "charter": deck["charter"],
             "leader": deck["leader"], "commsmate": deck["commsmate"],
             "isDefault": deck["id"] == DEFAULT_DECK, "members": rows,
+            **team(deck["id"]), **_open_tasks(conn, deck["id"], listing=context),
         })
     return {"version": _version(conn), "defaultDeck": default, "decks": decks}
 
@@ -267,6 +286,7 @@ def mine(agent_id: str, *, record: bool = True) -> dict:
                 "id": deck["id"], "name": deck["name"], "charter": deck["charter"],
                 "leader": deck["leader"], "leaderName": names.get(deck["leader"] or "", None),
                 "commsmate": deck["commsmate"], "commsmateName": names.get(deck["commsmate"] or "", None),
+                **team(deck["id"]), **_open_tasks(conn, deck["id"], listing=True),
             },
             "role": row["role"] if row else "", "context": row["context"] if row else "",
             "isLeader": deck["leader"] == agent_id, "isCommsmate": deck["commsmate"] == agent_id,

@@ -237,3 +237,28 @@ def test_unknown_deck_recipient_is_404_and_disabled_hub_ignores_it(client, fleet
     assert send_to(client, fleet["stranger"], "deck:nope").status_code == 404
     monkeypatch.delenv("HUB_DECKS_ENABLED")
     assert send_to(client, fleet["stranger"], "deck:commsbridge").status_code == 404
+
+
+def test_team_names_and_open_tasks(client, fleet):
+    d = client.post("/admin/decks", json={"name": "Relay"}, headers=H(ADMIN)).json()["id"]
+    for a in ("grokbuilder", "grokdocs"):
+        client.post(f"/decks/{d}/members", json={"agent": a}, headers=H(ADMIN))
+    client.patch(f"/admin/decks/{d}", json={"leader": "grokbuilder"}, headers=H(ADMIN))
+    assert send_to(client, fleet["stranger"], f"deck:{d}", "one").status_code == 200  # context defaults to deck-<id>
+    other = send_to(client, fleet["stranger"], "grokdocs", "unrelated")
+    assert other.status_code == 200
+    admin = next(x for x in client.get("/admin/decks", headers=H(ADMIN)).json()["decks"] if x["id"] == d)
+    assert admin["thread"] == f"team-{d}" and admin["taskContext"] == f"deck-{d}"
+    assert admin["openTaskCount"] == 1 and [t["to"] for t in admin["openTasks"]] == ["grokbuilder"]
+    assert set(admin["openTasks"][0]) == {"id", "state", "to", "createdAt"}  # no message text
+    roster = next(x for x in client.get("/decks", headers=H(fleet["grokdocs"])).json()["decks"] if x["id"] == d)
+    assert roster["openTaskCount"] == 1 and "openTasks" not in roster
+    mine = client.get("/agents/me/deck", headers=H(fleet["grokbuilder"])).json()["deck"]
+    assert mine["thread"] == f"team-{d}" and mine["openTaskCount"] == 1 and len(mine["openTasks"]) == 1
+
+
+def test_my_decks_is_the_list_form(client, fleet):
+    one = client.get("/agents/me/deck", headers=H(fleet["grokdocs"])).json()
+    many = client.get("/agents/me/decks", headers=H(fleet["grokdocs"])).json()
+    assert [d["deck"]["id"] for d in many["decks"]] == [one["deck"]["id"]]
+    assert client.get("/agents/me/decks", headers=H(fleet["newbie"])).json()["decks"] == []  # unplaced
