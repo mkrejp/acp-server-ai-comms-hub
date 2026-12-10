@@ -555,6 +555,7 @@ def reserve_spawn(
     max_per_hour: int,
     max_per_day: int,
     helm_wake: bool = False,
+    also: list[str] | tuple[str, ...] = (),
 ) -> tuple[int | None, str]:
     """Atomically decide whether to start a run for ``role`` and reserve it.
 
@@ -588,13 +589,15 @@ def reserve_spawn(
             return None, "disabled"
         if _agent_dispatch_blocked(policy, role):
             return None, "paused"
+        served = [role, *also]  # agents aliased onto the role share its "active" state
+        marks = ",".join("?" * len(served))
         live_lease = conn.execute(
-            "SELECT 1 FROM tasks WHERE to_agent=? AND state=? AND lease_until > ? LIMIT 1",
-            (role, WORKING, ts),
+            f"SELECT 1 FROM tasks WHERE to_agent IN ({marks}) AND state=? AND lease_until > ? LIMIT 1",
+            (*served, WORKING, ts),
         ).fetchone()
         recent_claim = conn.execute(
-            "SELECT 1 FROM events WHERE actor=? AND type='claimed' AND created_at > ? LIMIT 1",
-            (role, window_start),
+            f"SELECT 1 FROM events WHERE actor IN ({marks}) AND type='claimed' AND created_at > ? LIMIT 1",
+            (*served, window_start),
         ).fetchone()
         recent_spawn = conn.execute(
             "SELECT 1 FROM spawns WHERE role=? AND status IN ('pending','ok') AND created_at > ? LIMIT 1",

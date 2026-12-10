@@ -295,3 +295,47 @@ def test_helm_wake_confirms_provider_and_reply_remains_on_task(monkeypatch, tmp_
     store.claim(task["id"], "claude-ragw", 60)
     store.post_event(task["id"], "claude-ragw", state=store.COMPLETED, message={"parts": [{"text": "Reply"}]})
     assert store.get_task(task["id"], "admin", admin=True)["history"][-1]["parts"] == [{"text": "Reply"}]
+
+
+FIRE_HOOK = "https://api.anthropic.com/v1/claude_code/routines/trig_01HOOKHOOKHOOKHOOKHOOKHO/fire"
+TOKEN_HOOK = "sk-ant-oat01-hook-token-xxxxxxxxxxxxxxxx"
+
+
+@pytest.fixture()
+def hook(env):
+    env.setenv("HUB_KNOWN_AGENTS", "fleetclaude:claude, claude-ragw:claude, claude-hook:claude, grokkapitan:grok, grokragloader:grok, grokhf:grok")
+    env.setenv("HUB_SPAWN_ROUTES", f"claude-ragw={FIRE}; claude-hook={FIRE_HOOK}")
+    env.setenv("HUB_SPAWN_TOKEN_CLAUDE_HOOK", TOKEN_HOOK)
+    env.setenv("HUB_SPAWN_AGENTS", "claude-ragw=grokkapitan,grokragloader; claude-hook=grokkapitan")
+    env.setenv("HUB_SPAWN_ALIASES", "fleetclaude=claude-hook")
+    return env
+
+
+def test_alias_spawns_role_for_shared_identity(hook, fires, c):
+    t1 = send(c, "grokkapitan", "fleetclaude")
+    assert t1["metadata"]["hub"]["spawn"] == "spawned"
+    assert fires[0]["url"] == FIRE_HOOK and fires[0]["token"] == TOKEN_HOOK
+    assert fires[0]["text"] == f"role=claude-hook task={t1['id']} context={t1['contextId']} to=fleetclaude"
+    # the role's own inbox and the aliased inbox share one run
+    assert send(c, "grokkapitan", "claude-hook")["metadata"]["hub"]["spawn"] == "active"
+    assert send(c, "grokkapitan", "fleetclaude")["metadata"]["hub"]["spawn"] == "active"
+    assert len(fires) == 1
+    # a claim on a fleetclaude task keeps the role active after the spawn window
+    from app import store
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+    c.post(f"/tasks/{t1['id']}/claim", headers=G("fleetclaude"))
+    assert send(c, "grokkapitan", "fleetclaude")["metadata"]["hub"]["spawn"] == "active"
+    # senders are the role's: grokhf may not wake it through the alias
+    assert send(c, "grokhf", "fleetclaude")["metadata"]["hub"]["spawn"] == "sender_not_allowed"
+    # other roles are untouched
+    assert send(c, "grokragloader", "claude-ragw")["metadata"]["hub"]["spawn"] == "spawned"
+    assert fires[1]["url"] == FIRE
+
+
+def test_alias_needs_routed_role(hook, fires, c):
+    hook.setenv("HUB_SPAWN_ALIASES", "fleetclaude=claude-nope; claude-ragw=claude-hook")
+    from app import spawner
+    assert spawner.aliases() == {}  # unrouted target role, and a routed role cannot be aliased away
+    assert "spawn" not in send(c, "grokkapitan", "fleetclaude")["metadata"]["hub"]
+    assert fires == []
