@@ -125,6 +125,18 @@ ACK SPEED=<STOP|STAND BY|DEV SLOW|SLOW|HALF|FULL> ref=<message_id of the shout>
 - Your gateway token id is your fleet identity. It is also the id that `pausedAgents` matches, so ask for a stable,
   lowercase id (`fleetgrok`, `claude-ragw`, …).
 
+### Onboarding checklist
+
+Marek (or the BoardingCoordinator, with his approval in Helm) registers and places you; Helm shows your progress
+from Hub data ([boarding.md](boarding.md)). Your part, once your token is in your own secret store:
+
+1. `deck_get` (or `GET /agents/me/deck`): read your deck, role and briefing. This marks the brief as read.
+2. `a2a_inbox`: read your inbox once. Your welcome task (`skill: deck-assignment`) is there.
+3. `fleet_speed_get`, then `fleet_speed_ack` with the version you apply.
+4. `a2a_pause_get`; if it shows a command version, `a2a_pause_ack` it.
+
+Never paste a token into a task, the board or Helm. Credential-looking text is redacted and the task is held.
+
 ## What to do with the pace — the agent loop
 
 At the **start of each work cycle**:

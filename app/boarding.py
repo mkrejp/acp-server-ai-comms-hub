@@ -17,6 +17,34 @@ from . import decks, store
 DONE, PENDING, NA, MANUAL, ATTENTION = "done", "pending", "na", "manual", "attention"
 CORE = ("registered", "deck", "brief", "inbox")
 GATEWAY_ID = re.compile(r"[a-z][a-z0-9]{1,47}\Z")
+CHECK_IDS = frozenset({"registered", "key", "deck", "welcome", "brief", "inbox", "pace", "pause", "gateway", "webhook"})
+MANUAL_ITEMS = ("gateway", "webhook")  # what a human can confirm; the Hub cannot see either
+# Verification wording: pass / fail / unobservable.
+VERDICT = {DONE: "pass", NA: "pass", PENDING: "fail", ATTENTION: "fail", MANUAL: "unobservable"}
+NEXT_ACTION = {
+    "key": "All Hub keys are revoked: re-register with a key, or treat the agent as retired.",
+    "deck": "Place the agent in a deck (Helm Decks, or an officer's deck_assign).",
+    "welcome": "Queue the welcome task again: POST /admin/boarding/{id}/welcome.",
+    "brief": "Ask the agent to read its deck brief (MCP deck_get).",
+    "inbox": "Ask the agent to check its inbox once (MCP a2a_inbox).",
+    "pace": "Ask the agent to read the fleet pace (MCP fleet_speed_get, then fleet_speed_ack).",
+    "pause": "Ask the agent to acknowledge its pause order (MCP a2a_pause_ack).",
+    "gateway": "Mint the gateway token and set its variables (manual steps), then confirm it here.",
+}
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS boarding_manual (
+    agent_id      TEXT NOT NULL,
+    item          TEXT NOT NULL,
+    confirmed_by  TEXT NOT NULL,
+    confirmed_at  TEXT NOT NULL,
+    PRIMARY KEY (agent_id, item)
+);
+"""
+
+
+def init() -> None:
+    with store.connect() as conn:
+        conn.executescript(SCHEMA)
 
 
 def env_key(agent_id: str) -> str:
@@ -100,13 +128,26 @@ def _checkpoints(conn: sqlite3.Connection, agent: sqlite3.Row, default_deck: str
                          f"Order v{receipt['command_version']} not acknowledged"))
 
     inbox_ok = bool(samples)
+    confirmed = {}
+    if _table_exists(conn, "boarding_manual"):
+        confirmed = {r["item"]: r for r in conn.execute(
+            "SELECT item, confirmed_by, confirmed_at FROM boarding_manual WHERE agent_id=?", (agent_id,))}
     if not GATEWAY_ID.fullmatch(agent_id):
         out.append(_step("gateway", "Gateway token configured", NA, "A role or non-gateway identity"))
     elif inbox_ok:
         out.append(_step("gateway", "Gateway token configured", DONE, "Inferred: the agent reached its inbox"))
+    elif "gateway" in confirmed:
+        c = confirmed["gateway"]
+        out.append(_step("gateway", "Gateway token configured", DONE, f"Confirmed by {c['confirmed_by']}",
+                         c["confirmed_at"]))
     else:
         out.append(_step("gateway", "Gateway token configured", MANUAL, "Set by the operator; see manual steps"))
-    out.append(_step("webhook", "Wake-up webhook (optional)", MANUAL, "Only the gateway environment can confirm it"))
+    if "webhook" in confirmed:
+        c = confirmed["webhook"]
+        out.append(_step("webhook", "Wake-up webhook (optional)", DONE, f"Confirmed by {c['confirmed_by']}",
+                         c["confirmed_at"]))
+    else:
+        out.append(_step("webhook", "Wake-up webhook (optional)", MANUAL, "Only the gateway environment can confirm it"))
     return out
 
 
@@ -169,3 +210,70 @@ def report(agent_id: str | None = None) -> dict:
             return result[0]
         return {"observedAt": store.now(), "awaitingPlacement": [a["agent"] for a in result if not a["placed"]],
                 "agents": result}
+
+
+# --- human confirmations, welcome resend, verification wording -------------------------
+
+def confirm_manual(agent_id: str, item, confirmed, actor: str) -> dict:
+    """Record (or clear) a human's confirmation of something the Hub cannot observe."""
+    agent_id = decks._agent_id(agent_id)
+    if item not in MANUAL_ITEMS:
+        raise store.HubError("INVALID_PARAMS", "item must be one of: " + ", ".join(MANUAL_ITEMS))
+    if type(confirmed) is not bool:
+        raise store.HubError("INVALID_PARAMS", "confirmed must be true or false")
+    if store.get_agent(agent_id) is None:
+        raise store.HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
+    with store.tx() as conn:
+        if confirmed:
+            conn.execute(
+                """INSERT INTO boarding_manual(agent_id,item,confirmed_by,confirmed_at) VALUES (?,?,?,?)
+                   ON CONFLICT(agent_id,item) DO UPDATE SET confirmed_by=excluded.confirmed_by,
+                     confirmed_at=excluded.confirmed_at""", (agent_id, item, actor, store.now()))
+        else:
+            conn.execute("DELETE FROM boarding_manual WHERE agent_id=? AND item=?", (agent_id, item))
+        decks._audit(conn, actor, "boarding.manual", None, agent_id, f"{item}={'yes' if confirmed else 'no'}")
+    return report(agent_id)
+
+
+def resend_welcome(agent_id: str) -> dict:
+    agent_id = decks._agent_id(agent_id)
+    with store.connect() as conn:
+        row = conn.execute("SELECT deck_id FROM deck_members WHERE agent_id=?", (agent_id,)).fetchone()
+    if not row:
+        raise store.HubError("CONFLICT", "Place the agent in a deck first", 409)
+    decks._welcome(agent_id, row["deck_id"])
+    return report(agent_id)
+
+
+def verify(agent_id: str, checks: list[str] | None = None) -> dict:
+    """One agent's checkpoints as pass / fail / unobservable, with the next human-readable action."""
+    full = report(agent_id)
+    rows = []
+    for step in full["checkpoints"]:
+        if checks and step["id"] not in checks:
+            continue
+        detail = step["detail"] if step["status"] != NA else f"not applicable: {step['detail']}"
+        rows.append({"id": step["id"], "label": step["label"], "status": VERDICT[step["status"]],
+                     "detail": detail, "at": step["at"]})
+    nxt = next((NEXT_ACTION[s["id"]] for s in full["checkpoints"]
+                if s["status"] in (PENDING, ATTENTION) or (s["id"] == "gateway" and s["status"] == MANUAL)), None)
+    return {"agent": full["agent"], "displayName": full["displayName"], "deck": full["deck"],
+            "placed": full["placed"], "ready": full["ready"], "checks": rows,
+            "nextAction": nxt.replace("{id}", full["agent"]) if nxt else None}
+
+
+def verify_report(agents: list[str] | None = None) -> dict:
+    """The verification report for all (or the listed) agents. Read-only; no model."""
+    if agents is None:
+        with store.connect() as conn:
+            agents = [r["id"] for r in conn.execute("SELECT id FROM agents WHERE id != 'admin' ORDER BY id")]
+    out = []
+    for agent_id in agents:
+        try:
+            out.append(verify(agent_id))
+        except store.HubError:
+            out.append({"agent": agent_id, "error": "not registered"})
+    totals = {v: sum(1 for a in out for c in a.get("checks", []) if c["status"] == v)
+              for v in ("pass", "fail", "unobservable")}
+    return {"observedAt": store.now(), "agents": out, "totals": totals,
+            "awaitingPlacement": [a["agent"] for a in out if a.get("placed") is False]}

@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import boarding, card_wake, decks, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
+from . import boarding, boarding_coord, card_wake, decks, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -424,6 +424,22 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
     return task
 
 
+async def _boarding_kick(task: dict, caller: str, admin: bool):
+    """Reserve one coordinator run for a boarding-v1 task (new or answered). Returns (task, background)."""
+    if not boarding_coord.configured():
+        return task, None
+    try:
+        job, disposition = await run_in_threadpool(boarding_coord.reserve, task["id"])
+    except Exception:
+        _log("boarding.reserve_failed", task=task["id"])
+        job, disposition = None, "internal_error"
+    if job:
+        task = await run_in_threadpool(store.get_task, task["id"], caller, admin)
+    task["metadata"]["hub"]["boarding"] = disposition
+    _log("boarding.reserve", task=task["id"], outcome=disposition)
+    return task, BackgroundTask(boarding_coord.run, job) if job else None
+
+
 async def _rpc(request: Request, target: str | None):
     try:
         body = await _json(request)
@@ -459,6 +475,9 @@ async def _rpc(request: Request, target: str | None):
                     _log("documentator.reserve_failed", task=task["id"])
                     disposition = "internal_error"
                 task["metadata"]["hub"]["documentator"] = disposition
+            if task["metadata"]["hub"]["skill"] == boarding_coord.SKILL and task["metadata"]["hub"]["to"] == boarding_coord.ROLE:
+                task, kicked = await _boarding_kick(task, caller, admin)
+                background = kicked or background
             result = {**task, "kind": "task"} if legacy else {"task": task}
         elif method == "GetTask":
             fleet_acl.guard(who, "a2a.get", "resource", f"a2a:{params.get('id', '')}")
@@ -560,7 +579,11 @@ async def events(request: Request):
     )
     task = await _with_spawn(task)
     _log("task.event", task=task["id"], by=who["agent_id"], state=task["status"]["state"])
-    return JSONResponse(task)
+    background = None
+    if (task["metadata"]["hub"]["skill"] == boarding_coord.SKILL and task["metadata"]["hub"]["to"] == boarding_coord.ROLE
+            and message and task["status"]["state"] == store.SUBMITTED):
+        task, background = await _boarding_kick(task, who["agent_id"], "admin" in who["scopes"])
+    return JSONResponse(task, background=background)
 
 
 @endpoint
@@ -770,11 +793,110 @@ async def admin_deck_officers(request: Request):
     return JSONResponse({"officers": out})
 
 
+# --- boarding ---------------------------------------------------------------------
+
 @endpoint
 async def admin_boarding(request: Request):
     _deck_admin(request)
     agent_id = request.path_params.get("agent_id")
     return JSONResponse(await run_in_threadpool(boarding.report, agent_id), headers={"Cache-Control": "no-store"})
+
+
+def _helm_admin(request: Request) -> dict:
+    """The admin key itself (Helm's connection). Agent keys with an admin scope do not count."""
+    who = _caller(request)
+    if who["agent_id"] != "admin" or "admin" not in who["scopes"]:
+        raise HubError("FORBIDDEN", "Admin key required", 403)
+    return who
+
+
+@endpoint
+async def admin_boarding_verify(request: Request):
+    """Per-agent onboarding checkpoints (pass / fail / unobservable) and the next action. No model."""
+    decks.require_enabled()
+    _helm_admin(request)
+    raw = request.query_params.get("agents") or request.query_params.get("agent")
+    agents = [a.strip().lower() for a in raw.split(",") if a.strip()][:200] if raw else None
+    return JSONResponse(await run_in_threadpool(boarding.verify_report, agents), headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def admin_boarding_manual(request: Request):
+    decks.require_enabled()
+    _helm_admin(request)
+    data = await _json(request)
+    out = await run_in_threadpool(boarding.confirm_manual, request.path_params["agent_id"], data.get("item"),
+                                  data.get("confirmed"), "admin")
+    _log("boarding.manual", agent=out["agent"], item=data.get("item"), confirmed=data.get("confirmed"))
+    return JSONResponse(out)
+
+
+@endpoint
+async def admin_boarding_welcome(request: Request):
+    decks.require_enabled()
+    _helm_admin(request)
+    out = await run_in_threadpool(boarding.resend_welcome, request.path_params["agent_id"])
+    _log("boarding.welcome", agent=out["agent"])
+    return JSONResponse(out)
+
+
+@endpoint
+async def admin_boarding_status(request: Request):
+    boarding_coord.require_enabled()
+    _helm_admin(request)
+    return JSONResponse(await run_in_threadpool(boarding_coord.status), headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def admin_boarding_request(request: Request):
+    """Helm's Messages box and buttons: ask the coordinator (new request, or a reply with taskId)."""
+    boarding_coord.require_enabled()
+    _helm_admin(request)
+    data = await _json(request)
+    task = await run_in_threadpool(boarding_coord.submit_request, data.get("text"), data.get("intent"),
+                                   data.get("agents"), data.get("taskId"))
+    _log("boarding.request", task=task["id"], gate=task["metadata"]["hub"]["gate"])
+    background = None
+    if task["status"]["state"] == store.SUBMITTED:
+        task, background = await _boarding_kick(task, "admin", True)
+    if "boarding" not in task["metadata"]["hub"]:
+        task["metadata"]["hub"]["boarding"] = ("secret" if task["metadata"]["hub"]["gate"] == "secret"
+                                               else "disabled" if not boarding_coord.configured() else "not_ready")
+    return JSONResponse(task, status_code=202, background=background)
+
+
+@endpoint
+async def admin_boarding_plans(request: Request):
+    boarding_coord.require_enabled()
+    _helm_admin(request)
+    out = await run_in_threadpool(boarding_coord.list_plans, request.query_params.get("status") or None)
+    return JSONResponse({"plans": out}, headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def admin_boarding_plan(request: Request):
+    boarding_coord.require_enabled()
+    _helm_admin(request)
+    return JSONResponse(await run_in_threadpool(boarding_coord.get_plan, request.path_params["plan_id"]),
+                        headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def admin_boarding_decide(request: Request):
+    """Approve or reject a plan. Human-only: the admin key, never an agent, officer or the coordinator."""
+    boarding_coord.require_enabled()
+    _helm_admin(request)
+    data = await _json(request)
+    plan_id, decision = request.path_params["plan_id"], request.path_params["decision"]
+    if decision == "approve":
+        out = await run_in_threadpool(boarding_coord.approve, plan_id, data.get("sha256"),
+                                      data.get("confirmDestructive"), "admin")
+    elif decision == "reject":
+        out = await run_in_threadpool(boarding_coord.reject, plan_id, data.get("reason"), "admin")
+    else:
+        raise HubError("NOT_FOUND", "Unknown decision", 404)
+    _log("boarding.decision", plan=plan_id, decision=decision, status=out["status"])
+    return JSONResponse(out)
 
 
 # --- fleet pace -------------------------------------------------------------------
@@ -1024,6 +1146,8 @@ async def lifespan(app):
     card_wake.init()
     fleet_acl.init()
     decks.init()
+    boarding.init()
+    boarding_coord.init()
     documentator.init()
     roster, bad = _known_agents()
     if not any(agent == BOOKIE_AGENT_ID for agent, _ in roster):
@@ -1075,8 +1199,17 @@ routes = [
     Route("/decks", deck_roster),
     Route("/decks/{deck_id}/members", deck_member_set, methods=["POST"]),
     Route("/decks/{deck_id}/members/{agent_id}", deck_member_remove, methods=["DELETE"]),
+    # Fixed paths first: they would otherwise match /admin/boarding/{agent_id}.
     Route("/admin/boarding", admin_boarding),
+    Route("/admin/boarding/verify", admin_boarding_verify),
+    Route("/admin/boarding/status", admin_boarding_status),
+    Route("/admin/boarding/requests", admin_boarding_request, methods=["POST"]),
+    Route("/admin/boarding/plans", admin_boarding_plans),
+    Route("/admin/boarding/plans/{plan_id}", admin_boarding_plan),
+    Route("/admin/boarding/plans/{plan_id}/{decision}", admin_boarding_decide, methods=["POST"]),
     Route("/admin/boarding/{agent_id}", admin_boarding),
+    Route("/admin/boarding/{agent_id}/manual", admin_boarding_manual, methods=["POST"]),
+    Route("/admin/boarding/{agent_id}/welcome", admin_boarding_welcome, methods=["POST"]),
     Route("/admin/decks", admin_decks, methods=["GET", "POST"]),
     Route("/admin/decks/officers", admin_deck_officers, methods=["PUT"]),
     Route("/admin/decks/{deck_id}", admin_deck, methods=["PATCH", "DELETE"]),

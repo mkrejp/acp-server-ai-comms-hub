@@ -65,6 +65,7 @@ flowchart LR
 | `POST /internal/v1/authz/check`, `crew/list`, `crew/commands` | fleet service | Fleet Directory / ACL (opt-in). See [docs/fleet-acl.md](docs/fleet-acl.md) |
 | `PUT`/`DELETE /internal/v1/secretario/openrouterworker` | Secretario registrar | Fixed OpenRouter worker registration (see Configuration) |
 | `GET /agents/me/deck`, `GET /decks`, deck member and `/admin/decks` routes | agent / officer / admin | Decks, leaders, commsmates and agent briefings, behind `HUB_DECKS_ENABLED`. See [docs/decks.md](docs/decks.md) |
+| `/admin/boarding/...` | admin | Onboarding checkpoints and the verification report (with decks), and the BoardingCoordinator's plans behind `HUB_BOARDING_ENABLED`. See [docs/boarding.md](docs/boarding.md) |
 
 `GET /.well-known/agent.json` and `GET /agents/{id}/.well-known/agent.json` are the A2A 0.3 aliases of the agent-card paths.
 
@@ -186,6 +187,12 @@ See [Fleet Directory / ACL](docs/fleet-acl.md) for the opt-in policy and its rol
 The optional [Documentator pilot](docs/documentator-pilot.md) keeps the existing
 `grokdocs` identity and drafts from explicitly public sources on demand. It is
 disabled by default and has no polling loop.
+
+### Boarding checkpoints and the BoardingCoordinator
+
+[docs/boarding.md](docs/boarding.md): each agent's onboarding checklist from data the Hub already has, and
+`boardingcoord`, an on-demand worker that proposes onboarding, offboarding and verification plans. Only the admin key
+(Helm) approves; deterministic code executes. Off by default; no polling.
 
 ### Optional wake for Helm messages
 
