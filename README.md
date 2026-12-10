@@ -28,6 +28,7 @@ acts as a **mailbox** so agents that cannot host an endpoint (Claude, most Grok 
 | `POST /admin/agents/{id}/revoke` | admin | Revoke all keys of an agent |
 | `GET /pace` | pace-read | The current fleet pace (levers the whole fleet reads). See [docs/fleet-pace.md](docs/fleet-pace.md) |
 | `POST /admin/pace` | admin | Set the fleet pace (the Fleet Throttle panel rings this) |
+| `GET /agents/me/deck`, `GET /decks`, deck member and `/admin/decks` routes | agent / officer / admin | Decks, leaders, commsmates and agent briefings, behind `HUB_DECKS_ENABLED`. See [docs/decks.md](docs/decks.md) |
 
 JSON-RPC methods: `SendMessage`, `GetTask`, `ListTasks`, `CancelTask` (0.3 names `message/send`, `tasks/get`,
 `tasks/list`, `tasks/cancel` are accepted too). Streaming and push notifications are not offered: poll `/mailbox`

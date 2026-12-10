@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import card_wake, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
+from . import card_wake, decks, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -610,6 +610,10 @@ async def admin_upsert_agent(request: Request):
     agent_id = (data.get("id") or "").strip()
     if not agent_id or not all(c.isalnum() or c in "-_" for c in agent_id) or len(agent_id) > 64:
         raise HubError("INVALID_PARAMS", "id must be 1-64 chars of letters, digits, - or _")
+    deck_id = data.get("deck")
+    if deck_id is not None:
+        decks.require_enabled()
+        await run_in_threadpool(decks.require_deck, deck_id)
     out = store.upsert_agent(
         agent_id,
         data.get("displayName") or agent_id,
@@ -621,6 +625,10 @@ async def admin_upsert_agent(request: Request):
         issue_key=data.get("issueKey", True),
     )
     _log("agent.upserted", agent=agent_id, key_issued=bool(out["key"]))
+    if deck_id is not None:
+        out["deck"] = await run_in_threadpool(
+            decks.assign, deck_id, agent_id, data.get("role"), data.get("context"), "admin")
+        _log("deck.assigned", agent=agent_id, deck=deck_id, by="admin")
     return JSONResponse(out)
 
 
@@ -655,6 +663,111 @@ async def secretario_worker(request: Request):
             await run_in_threadpool(pace.audit, saved)
         _log("secretario.worker_paused", agent=SECRETARIO_WORKER_ID)
     return Response(status_code=204)
+
+
+
+# --- decks ---------------------------------------------------------------------------
+
+def _deck_actor(who: dict) -> str:
+    return f"{who['actor']}>{who['agent_id']}" if who.get("actor") else who["agent_id"]
+
+
+def _deck_editor(who: dict) -> bool:
+    """Whether the caller may place agents: the admin key, or a listed officer. Returns is_officer."""
+    if who["agent_id"] == "admin":
+        return False
+    _require(who, "agents:read")
+    if not decks.is_officer(who["agent_id"]):
+        raise HubError("FORBIDDEN", "Only deck officers may place agents", 403)
+    fleet_acl.guard(who, "deck.assign")
+    return True
+
+
+@endpoint
+async def deck_mine(request: Request):
+    decks.require_enabled()
+    who = _caller(request)
+    _require(who, "agents:read")
+    if who["agent_id"] == "admin":
+        raise HubError("INVALID_PARAMS", "Use an agent key: the admin key has no deck")
+    fleet_acl.guard(who, "deck.read")
+    return JSONResponse(await run_in_threadpool(decks.mine, who["agent_id"]), headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def deck_roster(request: Request):
+    decks.require_enabled()
+    who = _caller(request)
+    _require(who, "agents:read")
+    if who["agent_id"] != "admin":
+        fleet_acl.guard(who, "deck.read")
+    return JSONResponse(await run_in_threadpool(decks.roster), headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def deck_member_set(request: Request):
+    decks.require_enabled()
+    who = _caller(request)
+    officer = _deck_editor(who)
+    data = await _json(request)
+    out = await run_in_threadpool(
+        decks.assign, request.path_params["deck_id"], data.get("agent"), data.get("role"), data.get("context"),
+        _deck_actor(who), officer=officer)
+    _log("deck.assigned", agent=out["agent"], deck=out["deck"], by=_deck_actor(who))
+    return JSONResponse(out)
+
+
+@endpoint
+async def deck_member_remove(request: Request):
+    decks.require_enabled()
+    who = _caller(request)
+    officer = _deck_editor(who)
+    out = await run_in_threadpool(
+        decks.remove, request.path_params["deck_id"], request.path_params["agent_id"], _deck_actor(who),
+        officer=officer)
+    _log("deck.removed", agent=out["agent"], deck=request.path_params["deck_id"], by=_deck_actor(who))
+    return JSONResponse(out)
+
+
+def _deck_admin(request: Request) -> dict:
+    decks.require_enabled()
+    who = _caller(request)
+    if who["agent_id"] != "admin":
+        raise HubError("FORBIDDEN", "Admin key required", 403)
+    return who
+
+
+@endpoint
+async def admin_decks(request: Request):
+    _deck_admin(request)
+    if request.method == "POST":
+        data = await _json(request)
+        out = await run_in_threadpool(decks.create_deck, data.get("name"), data.get("charter"), "admin")
+        _log("deck.created", deck=out["id"])
+        return JSONResponse(out, status_code=201)
+    return JSONResponse(await run_in_threadpool(decks.admin_view), headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def admin_deck(request: Request):
+    _deck_admin(request)
+    deck_id = request.path_params["deck_id"]
+    if request.method == "DELETE":
+        out = await run_in_threadpool(decks.delete_deck, deck_id, "admin")
+        _log("deck.deleted", deck=deck_id, moved=out["moved"])
+        return JSONResponse(out)
+    out = await run_in_threadpool(decks.update_deck, deck_id, await _json(request), "admin")
+    _log("deck.updated", deck=deck_id)
+    return JSONResponse(out)
+
+
+@endpoint
+async def admin_deck_officers(request: Request):
+    _deck_admin(request)
+    data = await _json(request)
+    out = await run_in_threadpool(decks.set_officers, data.get("agents"), "admin")
+    _log("deck.officers", officers=",".join(out))
+    return JSONResponse({"officers": out})
 
 
 # --- fleet pace -------------------------------------------------------------------
@@ -903,6 +1016,7 @@ async def lifespan(app):
     inbox_cadence.init()
     card_wake.init()
     fleet_acl.init()
+    decks.init()
     documentator.init()
     roster, bad = _known_agents()
     if not any(agent == BOOKIE_AGENT_ID for agent, _ in roster):
@@ -950,6 +1064,13 @@ routes = [
     Route("/admin/agents", admin_upsert_agent, methods=["POST"]),
     Route("/internal/v1/secretario/openrouterworker", secretario_worker, methods=["PUT", "DELETE"]),
     Route("/admin/agents/{agent_id}/revoke", admin_revoke, methods=["POST"]),
+    Route("/agents/me/deck", deck_mine),
+    Route("/decks", deck_roster),
+    Route("/decks/{deck_id}/members", deck_member_set, methods=["POST"]),
+    Route("/decks/{deck_id}/members/{agent_id}", deck_member_remove, methods=["DELETE"]),
+    Route("/admin/decks", admin_decks, methods=["GET", "POST"]),
+    Route("/admin/decks/officers", admin_deck_officers, methods=["PUT"]),
+    Route("/admin/decks/{deck_id}", admin_deck, methods=["PATCH", "DELETE"]),
     Route("/agents/me/pause", own_pause_policy),
     Route("/agents/me/pause/ack", own_pause_ack, methods=["POST"]),
     Route("/agents/pause-feed", relay_pause_policy),

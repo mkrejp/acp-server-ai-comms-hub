@@ -18,9 +18,9 @@ FLEET = "animarium"
 IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 PRINCIPAL = re.compile(r"(human:google:[A-Za-z0-9_-]{1,128}|(?:bot|service):[a-z][a-z0-9_-]{0,63})\Z")
 A2A_WORK = frozenset("a2a.agents a2a.inbox a2a.get a2a.send a2a.claim a2a.update a2a.cancel".split())
-CREW = A2A_WORK | frozenset("board.read board.write pace.read pace.ack agents.pause.read agents.pause.ack rag.read".split())
-HELM = frozenset("crew.read crew.manage crew.profile.write pace.read pace.write agents.pause board.read board.write board.notify billing.read billing.write billing.refresh".split())
-MCP = CREW | {"board.notify", "a2a.approve", "agents.pause.relay", "pace.ack.delegate", "pace.write"}
+CREW = A2A_WORK | frozenset("board.read board.write pace.read pace.ack agents.pause.read agents.pause.ack rag.read deck.read".split())
+HELM = frozenset("crew.read crew.manage crew.profile.write pace.read pace.write agents.pause board.read board.write board.notify billing.read billing.write billing.refresh deck.manage".split())
+MCP = CREW | {"board.notify", "a2a.approve", "agents.pause.relay", "pace.ack.delegate", "pace.write", "deck.assign"}
 WORKLOAD = frozenset("rag.read rag.ingest rag.console.read rag.audit.read rag.ingest.write rag.ingest.inspect rag.release.read rag.release.apply rag.release.rollback catalog.write geoserver.read geoserver.admin backup.write ocr.run billing.write deploy.execute".split())
 READER = frozenset("rag.read rag.console.read rag.audit.read rag.release.read rag.release.apply rag.release.rollback".split())
 INGESTER = frozenset("rag.console.read rag.audit.read rag.ingest.write rag.ingest.inspect".split())
@@ -28,8 +28,8 @@ ACTIONS = {"helm": HELM, "mcp": MCP, "workload": WORKLOAD, "workload-reader": RE
 PERMISSIONS = HELM | MCP | WORKLOAD
 ROLES = {
     "owner": PERMISSIONS - {"rag.ingest", "rag.ingest.write", "rag.release.apply", "rag.release.rollback", "deploy.execute", "a2a.approve", "billing.write", "catalog.write", "backup.write", "ocr.run", "agents.pause.relay", "pace.ack.delegate"},
-    "admin": CREW | {"crew.read", "crew.manage", "crew.profile.write"},
-    "officer": CREW | {"crew.profile.write"},
+    "admin": CREW | {"crew.read", "crew.manage", "crew.profile.write", "deck.assign"},
+    "officer": CREW | {"crew.profile.write", "deck.assign"},
     "operator": frozenset({"pace.read", "pace.write", "agents.pause", "board.notify"}),
     "approver": frozenset({"a2a.approve", "a2a.get", "a2a.inbox"}),
     "billing_viewer": frozenset({"billing.read"}),

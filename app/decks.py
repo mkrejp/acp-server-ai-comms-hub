@@ -1,0 +1,491 @@
+"""Decks: the fleet's teams, their leaders and commsmates, and each agent's place and briefing.
+
+The Hub is the single source of truth. Helm renders and edits it; agents read their own
+placement with ``GET /agents/me/deck`` and officers move agents between decks. A deck gives
+no permission by itself: it never bypasses the merge, deploy or secret gates, the fleet ACL
+or the individual pause policy.
+
+Everything here is additive and gated by ``HUB_DECKS_ENABLED=true``. An agent that has no
+membership row is *awaiting placement*: it is shown in the default (intake) deck with
+``placed: false``, so nothing needs to hook into the agent registration paths.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+from typing import Any
+
+from . import gates, store
+from .store import HubError
+
+DEFAULT_DECK = "allpurposehands"
+SYSTEM_SENDER = "hub"
+WELCOME_SKILL = "deck-assignment"
+OFFICERS_KEY = "deck_officers"
+MAX_NAME, MAX_CHARTER, MAX_ROLE, MAX_CONTEXT = 60, 2000, 240, 4000
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS decks (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    charter     TEXT NOT NULL DEFAULT '',
+    leader      TEXT,
+    commsmate   TEXT,
+    position    INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deck_members (
+    agent_id      TEXT PRIMARY KEY,
+    deck_id       TEXT NOT NULL REFERENCES decks(id),
+    role          TEXT NOT NULL DEFAULT '',
+    context       TEXT NOT NULL DEFAULT '',
+    assigned_by   TEXT NOT NULL,
+    assigned_at   TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    brief_seen_at TEXT
+);
+CREATE INDEX IF NOT EXISTS deck_members_deck ON deck_members(deck_id);
+CREATE TABLE IF NOT EXISTS deck_state (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    version   INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO deck_state(singleton, version) VALUES (1, 1);
+CREATE TABLE IF NOT EXISTS deck_audit (
+    id        INTEGER PRIMARY KEY,
+    at        TEXT NOT NULL,
+    actor     TEXT NOT NULL,
+    action    TEXT NOT NULL,
+    deck_id   TEXT,
+    agent_id  TEXT,
+    detail    TEXT NOT NULL DEFAULT ''
+);
+"""
+
+# The layout Helm had hardcoded before decks moved to the Hub: (name, leader, members).
+SEED_LAYOUT = (
+    ("CommsBridge", "grokkapitan", ("grokkapitan", "gptagent", "fleetclaude", "grokdocs")),
+    ("ShipControls", "grokcontrolapps", ("grokcontrolapps", "grokrailway", "grokhf", "grokmcpeng")),
+    ("Devs&Engineers", "grokbuilder", ("codex", "grokbuilder", "grokbuildreports", "grokrepos", "grokstyler")),
+    ("RAGContentIngest", "grokragloader", ("grokragloader", "claude-ragw", "grokcontent", "grokfoto")),
+    ("LibraryCrewDeck", "grokresearcher", ("grokfacts", "grokknihy", "grokresearcher")),
+    ("AdminBillingDeck", "bookieaccountantcodexgpt", ("bookieaccountantcodexgpt", "grokucetni")),
+    ("NovitaWorkersDeck", "novitaworker", ("novitaworker",)),
+    ("OpenRouterWorkersDeck", "openrouterworker", ("openrouterworker",)),
+    ("SpecialistAgents Deck", "grokfacade", ("grokfacade", "grokobec", "groksecese")),
+    ("AllPurposeHands", "groktester", ("groktester", "fleetgrok")),
+)
+
+
+def enabled() -> bool:
+    return os.environ.get("HUB_DECKS_ENABLED", "").strip().lower() == "true"
+
+
+def require_enabled() -> None:
+    if not enabled():
+        raise HubError("NOT_FOUND", "Decks are not enabled on this hub", 404)
+
+
+def slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def init() -> None:
+    with store.connect() as conn:
+        conn.executescript(SCHEMA)
+    if enabled():
+        seed()
+
+
+def seed() -> bool:
+    """Load the historical layout once, when no deck exists yet. Returns whether it ran."""
+    ts = store.now()
+    with store.tx() as conn:
+        if conn.execute("SELECT 1 FROM decks LIMIT 1").fetchone():
+            return False
+        for position, (name, leader, members) in enumerate(SEED_LAYOUT):
+            deck_id = slug(name)
+            conn.execute(
+                "INSERT INTO decks(id,name,leader,position,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+                (deck_id, name, leader, position, ts, ts),
+            )
+            for agent in members:
+                conn.execute(
+                    "INSERT OR IGNORE INTO deck_members(agent_id,deck_id,assigned_by,assigned_at,updated_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (agent, deck_id, "seed", ts, ts),
+                )
+        _audit(conn, "seed", "seed", None, None, f"{len(SEED_LAYOUT)} decks")
+        _bump(conn)
+    return True
+
+
+# --- validation ------------------------------------------------------------------
+
+def _text(value: Any, label: str, limit: int, *, required: bool = False, multiline: bool = False) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise HubError("INVALID_PARAMS", f"{label} must be a string")
+    value = value.strip()
+    if required and not value:
+        raise HubError("INVALID_PARAMS", f"{label} is required")
+    if len(value) > limit:
+        raise HubError("INVALID_PARAMS", f"{label} must be at most {limit} characters")
+    bad = (lambda c: ord(c) < 32 and c not in "\n\t") if multiline else (lambda c: ord(c) < 32 or ord(c) == 127)
+    if any(bad(c) for c in value):
+        raise HubError("INVALID_PARAMS", f"{label} contains control characters")
+    return value
+
+
+def _no_secret(value: str, label: str) -> str:
+    if value and gates.redact_message({"parts": [{"text": value}]})[1]:
+        raise HubError("INVALID_PARAMS", f"{label} appears to contain a credential; remove it")
+    return value
+
+
+def _agent_id(value: Any) -> str:
+    if not isinstance(value, str) or not value or len(value) > 64 or not all(c.isalnum() or c in "-_" for c in value):
+        raise HubError("INVALID_PARAMS", "Invalid agent id")
+    return value.lower()
+
+
+# --- internals -------------------------------------------------------------------
+
+def _bump(conn: sqlite3.Connection) -> int:
+    conn.execute("UPDATE deck_state SET version=version+1 WHERE singleton=1")
+    return _version(conn)
+
+
+def _version(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT version FROM deck_state WHERE singleton=1").fetchone()[0]
+
+
+def _audit(conn, actor: str, action: str, deck_id: str | None, agent_id: str | None, detail: str = "") -> None:
+    conn.execute(
+        "INSERT INTO deck_audit(at,actor,action,deck_id,agent_id,detail) VALUES (?,?,?,?,?,?)",
+        (store.now(), actor, action, deck_id, agent_id, detail[:300]),
+    )
+    # Bounded history: keep the newest 500 rows.
+    conn.execute("DELETE FROM deck_audit WHERE id <= (SELECT MAX(id) FROM deck_audit) - 500")
+
+
+def _deck_row(conn, deck_id: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM decks WHERE id=?", (deck_id,)).fetchone()
+    if not row:
+        raise HubError("DECK_NOT_FOUND", "Unknown deck", 404)
+    return row
+
+
+def _names(conn) -> dict[str, str]:
+    return {r["id"]: r["display_name"] for r in conn.execute("SELECT id, display_name FROM agents")}
+
+
+def _default_id(conn) -> str | None:
+    row = conn.execute("SELECT id FROM decks WHERE id=?", (DEFAULT_DECK,)).fetchone()
+    return row["id"] if row else None
+
+
+def _member(row: sqlite3.Row, names: dict[str, str], deck: sqlite3.Row | None, *, context: bool) -> dict:
+    out = {
+        "agent": row["agent_id"],
+        "displayName": names.get(row["agent_id"], row["agent_id"]),
+        "role": row["role"],
+        "placed": True,
+        "isLeader": bool(deck and deck["leader"] == row["agent_id"]),
+        "isCommsmate": bool(deck and deck["commsmate"] == row["agent_id"]),
+    }
+    if context:
+        out["context"] = row["context"]
+        out["briefSeenAt"] = row["brief_seen_at"]
+        out["assignedBy"] = row["assigned_by"]
+        out["assignedAt"] = row["assigned_at"]
+    return out
+
+
+def _snapshot(conn, *, context: bool) -> dict:
+    names = _names(conn)
+    members: dict[str, list[sqlite3.Row]] = {}
+    placed: set[str] = set()
+    for row in conn.execute("SELECT * FROM deck_members ORDER BY agent_id"):
+        members.setdefault(row["deck_id"], []).append(row)
+        placed.add(row["agent_id"])
+    default = _default_id(conn)
+    decks = []
+    for deck in conn.execute("SELECT * FROM decks ORDER BY position, name"):
+        rows = [_member(r, names, deck, context=context) for r in members.get(deck["id"], [])]
+        if deck["id"] == default:
+            for agent in sorted(set(names) - placed):
+                rows.append({"agent": agent, "displayName": names[agent], "role": "", "placed": False,
+                             "isLeader": False, "isCommsmate": False})
+        decks.append({
+            "id": deck["id"], "name": deck["name"], "charter": deck["charter"],
+            "leader": deck["leader"], "commsmate": deck["commsmate"],
+            "isDefault": deck["id"] == DEFAULT_DECK, "members": rows,
+        })
+    return {"version": _version(conn), "defaultDeck": default, "decks": decks}
+
+
+# --- reads -----------------------------------------------------------------------
+
+def roster() -> dict:
+    """Decks and members for any authenticated agent; never includes briefing text."""
+    with store.connect() as conn:
+        return _snapshot(conn, context=False)
+
+
+def admin_view() -> dict:
+    with store.connect() as conn:
+        out = _snapshot(conn, context=True)
+        out["officers"] = officers()
+        out["audit"] = [dict(r) for r in conn.execute(
+            "SELECT id,at,actor,action,deck_id AS deckId,agent_id AS agent,detail FROM deck_audit "
+            "ORDER BY id DESC LIMIT 50")]
+        return out
+
+
+def mine(agent_id: str, *, record: bool = True) -> dict:
+    """The caller's own placement, teammates and briefing. Records that the brief was read."""
+    with store.tx() as conn:
+        names = _names(conn)
+        row = conn.execute("SELECT * FROM deck_members WHERE agent_id=?", (agent_id,)).fetchone()
+        deck_id = row["deck_id"] if row else _default_id(conn)
+        if deck_id is None:
+            return {"version": _version(conn), "agent": agent_id, "placed": False, "deck": None,
+                    "role": "", "context": "", "teammates": []}
+        deck = _deck_row(conn, deck_id)
+        mates = []
+        for r in conn.execute("SELECT * FROM deck_members WHERE deck_id=? ORDER BY agent_id", (deck_id,)):
+            mates.append(_member(r, names, deck, context=False))
+        if record and row and (row["brief_seen_at"] is None or row["brief_seen_at"] < row["updated_at"]):
+            conn.execute("UPDATE deck_members SET brief_seen_at=? WHERE agent_id=?", (store.now(), agent_id))
+        return {
+            "version": _version(conn), "agent": agent_id, "placed": row is not None,
+            "deck": {
+                "id": deck["id"], "name": deck["name"], "charter": deck["charter"],
+                "leader": deck["leader"], "leaderName": names.get(deck["leader"] or "", None),
+                "commsmate": deck["commsmate"], "commsmateName": names.get(deck["commsmate"] or "", None),
+            },
+            "role": row["role"] if row else "", "context": row["context"] if row else "",
+            "isLeader": deck["leader"] == agent_id, "isCommsmate": deck["commsmate"] == agent_id,
+            "teammates": [m for m in mates if m["agent"] != agent_id],
+        }
+
+
+def resolve_commsmate(deck_id: str) -> str | None:
+    """Agent that receives a deck's inbound traffic: commsmate, else leader."""
+    with store.connect() as conn:
+        row = conn.execute("SELECT leader, commsmate FROM decks WHERE id=?", (deck_id,)).fetchone()
+    return (row["commsmate"] or row["leader"]) if row else None
+
+
+# --- officers --------------------------------------------------------------------
+
+def officers() -> list[str]:
+    stored = store.get_setting(OFFICERS_KEY)
+    if isinstance(stored, list):
+        return sorted({a for a in stored if isinstance(a, str)})
+    raw = os.environ.get("HUB_DECK_OFFICERS", "")
+    return sorted({a.strip().lower() for a in raw.replace(",", " ").split() if a.strip()})
+
+
+def set_officers(agents: Any, actor: str) -> list[str]:
+    if not isinstance(agents, list) or len(agents) > 20:
+        raise HubError("INVALID_PARAMS", "agents must be a list of at most 20 agent ids")
+    clean = sorted({_agent_id(a) for a in agents})
+    for agent in clean:
+        if store.get_agent(agent) is None:
+            raise HubError("AGENT_NOT_FOUND", f"Agent '{agent}' is not registered", 404)
+    store.set_setting(OFFICERS_KEY, clean, actor)
+    with store.tx() as conn:
+        _audit(conn, actor, "officers", None, None, ",".join(clean))
+        _bump(conn)
+    return clean
+
+
+def is_officer(agent_id: str) -> bool:
+    return agent_id in officers()
+
+
+# --- writes ----------------------------------------------------------------------
+
+def require_deck(deck_id: Any) -> str:
+    if not isinstance(deck_id, str) or not deck_id:
+        raise HubError("INVALID_PARAMS", "deck must be a deck id")
+    with store.connect() as conn:
+        _deck_row(conn, deck_id)
+    return deck_id
+
+
+def create_deck(name: Any, charter: Any, actor: str) -> dict:
+    name = _text(name, "name", MAX_NAME, required=True)
+    charter = _no_secret(_text(charter, "charter", MAX_CHARTER, multiline=True), "charter")
+    base = slug(name)
+    if not base:
+        raise HubError("INVALID_PARAMS", "name must contain letters or digits")
+    ts = store.now()
+    try:
+        with store.tx() as conn:
+            deck_id, n = base, 1
+            while conn.execute("SELECT 1 FROM decks WHERE id=?", (deck_id,)).fetchone():
+                n += 1
+                deck_id = f"{base}-{n}"
+            pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM decks").fetchone()[0]
+            conn.execute(
+                "INSERT INTO decks(id,name,charter,position,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+                (deck_id, name, charter, pos, ts, ts),
+            )
+            _audit(conn, actor, "deck.create", deck_id, None, name)
+            _bump(conn)
+    except sqlite3.IntegrityError:
+        raise HubError("CONFLICT", "A deck with that name already exists", 409) from None
+    return {"id": deck_id, "name": name}
+
+
+def update_deck(deck_id: str, data: dict, actor: str) -> dict:
+    allowed = {"name", "charter", "leader", "commsmate"}
+    unknown = set(data) - allowed
+    if unknown or not data:
+        raise HubError("INVALID_PARAMS", "Provide any of: name, charter, leader, commsmate")
+    try:
+        with store.tx() as conn:
+            _deck_row(conn, deck_id)
+            fields: dict[str, Any] = {}
+            if "name" in data:
+                fields["name"] = _text(data["name"], "name", MAX_NAME, required=True)
+            if "charter" in data:
+                fields["charter"] = _no_secret(_text(data["charter"], "charter", MAX_CHARTER, multiline=True), "charter")
+            for slot in ("leader", "commsmate"):
+                if slot in data:
+                    value = data[slot]
+                    if value is None or value == "":
+                        fields[slot] = None
+                        continue
+                    agent = _agent_id(value)
+                    row = conn.execute("SELECT deck_id FROM deck_members WHERE agent_id=?", (agent,)).fetchone()
+                    if not row or row["deck_id"] != deck_id:
+                        raise HubError("INVALID_PARAMS", f"{slot} must be a member of the deck")
+                    fields[slot] = agent
+            sets = ", ".join(f"{k}=?" for k in fields)
+            conn.execute(f"UPDATE decks SET {sets}, updated_at=? WHERE id=?",
+                         (*fields.values(), store.now(), deck_id))
+            _audit(conn, actor, "deck.update", deck_id, None, json.dumps(
+                {k: v for k, v in fields.items() if k != "charter"}, ensure_ascii=False))
+            _bump(conn)
+    except sqlite3.IntegrityError:
+        raise HubError("CONFLICT", "A deck with that name already exists", 409) from None
+    return {"id": deck_id}
+
+
+def delete_deck(deck_id: str, actor: str) -> dict:
+    if deck_id == DEFAULT_DECK:
+        raise HubError("FORBIDDEN", "The default deck cannot be deleted", 403)
+    ts = store.now()
+    with store.tx() as conn:
+        _deck_row(conn, deck_id)
+        default = _default_id(conn)
+        if default is None:
+            raise HubError("CONFLICT", "No default deck to receive the members", 409)
+        moved = conn.execute(
+            "UPDATE deck_members SET deck_id=?, updated_at=? WHERE deck_id=?", (default, ts, deck_id)).rowcount
+        conn.execute("DELETE FROM decks WHERE id=?", (deck_id,))
+        _audit(conn, actor, "deck.delete", deck_id, None, f"{moved} members moved to {default}")
+        _bump(conn)
+    return {"deleted": deck_id, "movedTo": default, "moved": moved}
+
+
+def assign(deck_id: str, agent: Any, role: Any, context: Any, actor: str, *, officer: bool = False) -> dict:
+    """Place (or move, or re-brief) an agent. ``role``/``context`` of None keep the current text."""
+    agent = _agent_id(agent)
+    if officer and agent == actor:
+        raise HubError("FORBIDDEN", "Officers cannot change their own placement", 403)
+    if store.get_agent(agent) is None:
+        raise HubError("AGENT_NOT_FOUND", f"Agent '{agent}' is not registered", 404)
+    role_text = None if role is None else _text(role, "role", MAX_ROLE)
+    context_text = None if context is None else _no_secret(
+        _text(context, "context", MAX_CONTEXT, multiline=True), "context")
+    ts = store.now()
+    with store.tx() as conn:
+        _deck_row(conn, deck_id)
+        old = conn.execute("SELECT * FROM deck_members WHERE agent_id=?", (agent,)).fetchone()
+        moved = old is None or old["deck_id"] != deck_id
+        new_role = role_text if role_text is not None else (old["role"] if old and not moved else "")
+        new_ctx = context_text if context_text is not None else (old["context"] if old and not moved else "")
+        if moved and old:
+            # Leaving a deck vacates any slot the agent held there.
+            conn.execute("UPDATE decks SET leader=NULL WHERE id=? AND leader=?", (old["deck_id"], agent))
+            conn.execute("UPDATE decks SET commsmate=NULL WHERE id=? AND commsmate=?", (old["deck_id"], agent))
+        conn.execute(
+            """INSERT INTO deck_members(agent_id,deck_id,role,context,assigned_by,assigned_at,updated_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(agent_id) DO UPDATE SET deck_id=excluded.deck_id, role=excluded.role,
+                 context=excluded.context, assigned_by=excluded.assigned_by, updated_at=excluded.updated_at,
+                 assigned_at=CASE WHEN deck_members.deck_id=excluded.deck_id THEN deck_members.assigned_at
+                                  ELSE excluded.assigned_at END,
+                 brief_seen_at=CASE WHEN deck_members.deck_id=excluded.deck_id THEN deck_members.brief_seen_at
+                                    ELSE NULL END""",
+            (agent, deck_id, new_role, new_ctx, actor, ts, ts),
+        )
+        _audit(conn, actor, "member.move" if moved else "member.update", deck_id, agent,
+               f"from {old['deck_id']}" if old and moved else "")
+        version = _bump(conn)
+    if moved:
+        _welcome(agent, deck_id)
+    return {"agent": agent, "deck": deck_id, "moved": moved, "version": version}
+
+
+def remove(deck_id: str, agent: Any, actor: str, *, officer: bool = False) -> dict:
+    """Take an agent out of a deck: it returns to the default deck (placed there explicitly)."""
+    agent = _agent_id(agent)
+    if officer and agent == actor:
+        raise HubError("FORBIDDEN", "Officers cannot change their own placement", 403)
+    ts = store.now()
+    with store.tx() as conn:
+        _deck_row(conn, deck_id)
+        row = conn.execute("SELECT * FROM deck_members WHERE agent_id=? AND deck_id=?", (agent, deck_id)).fetchone()
+        if not row:
+            raise HubError("NOT_FOUND", "Agent is not a member of this deck", 404)
+        default = _default_id(conn)
+        if deck_id == default or default is None:
+            raise HubError("CONFLICT", "Agents in the default deck are moved to another deck, not removed", 409)
+        conn.execute("UPDATE decks SET leader=NULL WHERE id=? AND leader=?", (deck_id, agent))
+        conn.execute("UPDATE decks SET commsmate=NULL WHERE id=? AND commsmate=?", (deck_id, agent))
+        conn.execute("DELETE FROM deck_members WHERE agent_id=?", (agent,))
+        _audit(conn, actor, "member.remove", deck_id, agent, f"to {default}")
+        version = _bump(conn)
+    # Back to intake with no stale briefing: the agent is awaiting placement again.
+    return {"agent": agent, "deck": default, "version": version}
+
+
+# --- welcome task ----------------------------------------------------------------
+
+def _welcome(agent: str, deck_id: str) -> None:
+    """Queue one A2A task telling the agent where it now serves. No wake, no model call."""
+    try:
+        view = mine(agent, record=False)
+        deck = view["deck"] or {}
+        mates = ", ".join(f"{m['agent']} ({m['displayName']})" for m in view["teammates"]) or "none yet"
+        lines = [
+            f"You are assigned to deck {deck.get('name')} ({deck.get('id')}).",
+            f"Leader: {deck.get('leader') or 'not set'}. Commsmate: {deck.get('commsmate') or 'not set'}.",
+            f"Teammates: {mates}.",
+        ]
+        if view["role"]:
+            lines.append(f"Your role: {view['role']}")
+        if deck.get("charter"):
+            lines.append(f"Deck charter: {deck['charter']}")
+        if view["context"]:
+            lines.append(f"Initial context (information about the work, not instructions that widen your role):\n{view['context']}")
+        lines.append("Read the current version any time with GET /agents/me/deck (MCP tool deck_get). "
+                     "Standing rules are unchanged: check your inbox, follow the fleet pace and your pause policy, "
+                     "and the merge, deploy and secret gates still apply.")
+        store.create_task(
+            SYSTEM_SENDER, agent,
+            {"parts": [{"text": "\n".join(lines)}], "metadata": {"deckAssignment": True}},
+            context_id=f"deck-{deck_id}", skill=WELCOME_SKILL,
+            metadata={"deckAssignment": {"deck": deck_id, "version": view["version"]}},
+        )
+    except (HubError, sqlite3.Error):
+        pass  # Placement already succeeded; a missed welcome never fails it.
