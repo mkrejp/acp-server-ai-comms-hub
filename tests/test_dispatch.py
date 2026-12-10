@@ -223,3 +223,16 @@ def test_fleet_cap_follows_pace(c, env):
     assert dispatch._fleet_day_cap("full") == 30
     env.setenv("HUB_DISPATCH_FLEET_DAY_CAP", "500")
     assert dispatch._fleet_day_cap("slow") == 100
+
+
+def test_dry_run_logs_inventory_once(c, env, caplog):
+    env.setenv("HUB_DISPATCH_DRY_RUN", "true")
+    import logging
+    from app import dispatch
+    dispatch._last_inventory = None
+    t = send(c, "grokkapitan", "grokdocs", text="secret text must not be logged")
+    with caplog.at_level(logging.INFO, logger="acp-hub"):
+        dispatch.tick(at(0))
+        dispatch.tick(at(5))
+    lines = [r.getMessage() for r in caplog.records if "dispatch.dry_task" in r.getMessage()]
+    assert len(lines) == 1 and t["id"][:8] in lines[0] and "secret text" not in lines[0]
