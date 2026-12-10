@@ -466,6 +466,10 @@ async def _rpc(request: Request, target: str | None):
         who = _caller(request)
         caller, admin = who["agent_id"], "admin" in who["scopes"]
         if method == "SendMessage":
+            deck_context = getattr(request.state, "deck_context", None)
+            msg = params.get("message")
+            if deck_context and isinstance(msg, dict) and not msg.get("taskId") and not msg.get("contextId"):
+                msg["contextId"] = deck_context  # a send to a deck lands in the deck's task context
             task = await _with_spawn(_send_message(who, params, target))
             if task["metadata"]["hub"]["skill"] == helm_wake.SKILL and not params["message"].get("taskId"):
                 try:
@@ -531,6 +535,7 @@ async def rpc_agent(request: Request):
         except HubError as e:
             return JSONResponse({"error": {"code": e.code, "message": e.message}}, status_code=e.status)
         _log("deck.routed", deck=deck_id, to=agent_id)
+        request.state.deck_context = decks.team(deck_id)["taskContext"]
     if not store.get_agent(agent_id):
         known = ", ".join(a["id"] for a in store.list_agents()) or "none"
         return JSONResponse(
@@ -730,7 +735,10 @@ async def deck_mine(request: Request):
     if who["agent_id"] == "admin":
         raise HubError("INVALID_PARAMS", "Use an agent key: the admin key has no deck")
     fleet_acl.guard(who, "deck.read")
-    return JSONResponse(await run_in_threadpool(decks.mine, who["agent_id"]), headers={"Cache-Control": "no-store"})
+    mine = await run_in_threadpool(decks.mine, who["agent_id"])
+    if request.url.path.endswith("/decks"):  # list form; an agent is in one deck today
+        mine = {"version": mine["version"], "agent": mine["agent"], "decks": [mine] if mine["placed"] else []}
+    return JSONResponse(mine, headers={"Cache-Control": "no-store"})
 
 
 @endpoint
@@ -1260,6 +1268,7 @@ routes = [
     Route("/internal/v1/secretario/openrouterworker", secretario_worker, methods=["PUT", "DELETE"]),
     Route("/admin/agents/{agent_id}/revoke", admin_revoke, methods=["POST"]),
     Route("/agents/me/deck", deck_mine),
+    Route("/agents/me/decks", deck_mine),
     Route("/decks", deck_roster),
     Route("/decks/{deck_id}/members", deck_member_set, methods=["POST"]),
     Route("/decks/{deck_id}/members/{agent_id}", deck_member_remove, methods=["DELETE"]),
