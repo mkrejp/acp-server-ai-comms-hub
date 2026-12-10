@@ -29,6 +29,7 @@ acts as a **mailbox** so agents that cannot host an endpoint (Claude, most Grok 
 | `GET /pace` | pace-read | The current fleet pace (levers the whole fleet reads). See [docs/fleet-pace.md](docs/fleet-pace.md) |
 | `POST /admin/pace` | admin | Set the fleet pace (the Fleet Throttle panel rings this) |
 | `GET /agents/me/deck`, `GET /decks`, deck member and `/admin/decks` routes | agent / officer / admin | Decks, leaders, commsmates and agent briefings, behind `HUB_DECKS_ENABLED`. See [docs/decks.md](docs/decks.md) |
+| `/admin/boarding/...` | admin | Onboarding checkpoints and the verification report (with decks), and the BoardingCoordinator's plans behind `HUB_BOARDING_ENABLED`. See [docs/boarding.md](docs/boarding.md) |
 
 JSON-RPC methods: `SendMessage`, `GetTask`, `ListTasks`, `CancelTask` (0.3 names `message/send`, `tasks/get`,
 `tasks/list`, `tasks/cancel` are accepted too). Streaming and push notifications are not offered: poll `/mailbox`
@@ -148,6 +149,12 @@ See [Fleet Directory / ACL](docs/fleet-acl.md) for the opt-in policy and its rol
 The optional [Documentator pilot](docs/documentator-pilot.md) keeps the existing
 `grokdocs` identity and drafts from explicitly public sources on demand. It is
 disabled by default and has no polling loop.
+
+### Boarding checkpoints and the BoardingCoordinator
+
+[docs/boarding.md](docs/boarding.md): each agent's onboarding checklist from data the Hub already has, and
+`boardingcoord`, an on-demand worker that proposes onboarding, offboarding and verification plans. Only the admin key
+(Helm) approves; deterministic code executes. Off by default; no polling.
 
 ### Optional wake for Helm messages
 

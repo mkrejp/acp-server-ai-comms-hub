@@ -459,6 +459,25 @@ def remove(deck_id: str, agent: Any, actor: str, *, officer: bool = False) -> di
     return {"agent": agent, "deck": default, "version": version}
 
 
+def unplace(agent: Any, actor: str) -> dict:
+    """Drop an agent's membership from whatever deck holds it, the default deck included.
+
+    Used by human-approved offboarding. Returns ``{"removed": False}`` when there was nothing to do,
+    so running it twice is harmless. The agent row and its history are never touched.
+    """
+    agent = _agent_id(agent)
+    with store.tx() as conn:
+        row = conn.execute("SELECT deck_id FROM deck_members WHERE agent_id=?", (agent,)).fetchone()
+        if not row:
+            return {"agent": agent, "removed": False, "version": _version(conn)}
+        conn.execute("UPDATE decks SET leader=NULL WHERE id=? AND leader=?", (row["deck_id"], agent))
+        conn.execute("UPDATE decks SET commsmate=NULL WHERE id=? AND commsmate=?", (row["deck_id"], agent))
+        conn.execute("DELETE FROM deck_members WHERE agent_id=?", (agent,))
+        _audit(conn, actor, "member.unplace", row["deck_id"], agent, "")
+        version = _bump(conn)
+    return {"agent": agent, "removed": True, "from": row["deck_id"], "version": version}
+
+
 # --- welcome task ----------------------------------------------------------------
 
 def _welcome(agent: str, deck_id: str) -> None:
