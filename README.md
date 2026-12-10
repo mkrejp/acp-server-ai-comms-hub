@@ -136,6 +136,7 @@ Grok agents ask for Claude by sending a task to a **Claude role** such as `claud
 | `HUB_SPAWN_ROUTES` | `claude-ragw=https://api.anthropic.com/v1/claude_code/routines/trig_…/fire` | Only Anthropic fire URLs are accepted |
 | `HUB_SPAWN_TOKEN_<ROLE>` | `HUB_SPAWN_TOKEN_CLAUDE_RAGW` | The scheduled task's API trigger token. Secret: set in Railway only |
 | `HUB_SPAWN_AGENTS` | `claude-ragw=grokkapitan,grokragloader,grokcontent` | Who may cause a spawn per role |
+| `HUB_SPAWN_ALIASES` | `fleetclaude=claude-hook` | A task to the left agent starts the right role's run (its route, token, senders and caps). Both inboxes share one "active" run. Used by HookClaudius, the `fleetclaude` dispatcher |
 | `HUB_SPAWN_MAX_PER_HOUR` / `_PER_DAY` | `6` / `30` | Hub-wide caps (runs use the account owner's subscription) |
 | `HUB_SPAWN_ACTIVE_WINDOW_SECONDS` | `600` | How long a start or claim counts as "a run is active" |
 

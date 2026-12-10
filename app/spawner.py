@@ -8,6 +8,12 @@ Configuration (all optional; nothing happens unless a role has a route and a tok
     HUB_SPAWN_AGENTS=claude-ragw=grokkapitan,grokragloader,grokcontent
     HUB_SPAWN_MAX_PER_HOUR=6        HUB_SPAWN_MAX_PER_DAY=30
     HUB_SPAWN_ACTIVE_WINDOW_SECONDS=600
+    HUB_SPAWN_ALIASES=fleetclaude=claude-hook
+
+ALIASES lets tasks addressed to another agent start a role's run: with the line
+above, a task to the shared ``fleetclaude`` identity is spawned as ``claude-hook``
+(route, token, senders, pause and caps of claude-hook). Both inboxes count as one
+for "a run is already active", so one run serves both.
 
 Entries in ROUTES / AGENTS are separated by ';' or newlines. The fire text carries
 only ids ("role=... task=... context=..."): the run's saved prompt decides what to
@@ -105,6 +111,17 @@ def routes() -> dict[str, str]:
     return {r: u for r, u in _entries(os.environ.get("HUB_SPAWN_ROUTES", "")).items() if FIRE_URL_RE.match(u)}
 
 
+def aliases() -> dict[str, str]:
+    """Target agent -> role whose run serves it. Only aliases onto a routed role count."""
+    r = routes()
+    return {a: role.lower() for a, role in _entries(os.environ.get("HUB_SPAWN_ALIASES", "")).items() if role.lower() in r and a not in r}
+
+
+def served_by(role: str) -> list[str]:
+    """The role plus every agent aliased onto it."""
+    return [role] + sorted(a for a, r in aliases().items() if r == role)
+
+
 def allowed_senders(role: str) -> set[str]:
     raw = _entries(os.environ.get("HUB_SPAWN_AGENTS", "")).get(role, "")
     return {a.strip().lower() for a in raw.replace(" ", ",").split(",") if a.strip()}
@@ -116,6 +133,7 @@ def config_summary() -> dict:
     return {
         "enabled": enabled(),
         "roles": {role: {"token": bool(os.environ.get(token_env_name(role))), "senders": sorted(allowed_senders(role))} for role in r},
+        "aliases": aliases(),
         "maxPerHour": max_per_hour(),
         "maxPerDay": max_per_day(),
         "pace": (store.get_pace() or {}).get("pace") if callable(getattr(store, "get_pace", None)) else None,
@@ -154,7 +172,8 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
         if not enabled():
             return task, "disabled"
         hub = (task.get("metadata") or {}).get("hub") or {}
-        role, sender = hub.get("to"), hub.get("from")
+        target, sender = hub.get("to"), hub.get("from")
+        role = aliases().get(target or "", target)
         url = routes().get(role or "")
         if not url:
             return task, "no_route"
@@ -162,7 +181,7 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
             return task, "not_ready"
         if sender not in allowed_senders(role):
             return task, "sender_not_allowed"
-        if role in paused_roles():
+        if role in paused_roles() or target in paused_roles():
             return task, "paused"
         token = (os.environ.get(token_env_name(role)) or "").strip()
         if len(token) < 20:
@@ -174,10 +193,13 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
             active_window=_int_env("HUB_SPAWN_ACTIVE_WINDOW_SECONDS", 600),
             max_per_hour=max_per_hour(),
             max_per_day=max_per_day(),
+            also=served_by(role)[1:],
         )
         if seq is None:
             return task, reason
         text = f"role={role} task={task['id']} context={task.get('contextId', '')}"
+        if target != role:
+            text += f" to={target}"
         try:
             body = _post_fire(url, token, text)
             session_url = body.get("claude_code_session_url")
