@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS deck_audit (
 
 # The layout Helm had hardcoded before decks moved to the Hub: (name, leader, members).
 SEED_LAYOUT = (
-    ("CommsBridge", "grokkapitan", ("grokkapitan", "gptagent", "fleetclaude", "grokdocs")),
+    ("CommsBridge", "grokkapitan", ("grokkapitan", "gptagent", "fleetclaude", "grokdocs", "dobbiedot")),
     ("ShipControls", "grokcontrolapps", ("grokcontrolapps", "grokrailway", "grokhf", "grokmcpeng")),
     ("Devs&Engineers", "grokbuilder", ("codex", "grokbuilder", "grokbuildreports", "grokrepos", "grokstyler")),
     ("RAGContentIngest", "grokragloader", ("grokragloader", "claude-ragw", "grokcontent", "grokfoto")),
