@@ -515,6 +515,12 @@ async def rpc_hub(request: Request):
 
 async def rpc_agent(request: Request):
     agent_id = request.path_params["agent_id"]
+    if agent_id.lower().startswith("deck:"):  # virtual recipient: the deck's commsmate, else its leader
+        try:
+            agent_id, deck_id = await run_in_threadpool(decks.route_target, agent_id)
+        except HubError as e:
+            return JSONResponse({"error": {"code": e.code, "message": e.message}}, status_code=e.status)
+        _log("deck.routed", deck=deck_id, to=agent_id)
     if not store.get_agent(agent_id):
         known = ", ".join(a["id"] for a in store.list_agents()) or "none"
         return JSONResponse(

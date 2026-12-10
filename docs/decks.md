@@ -82,3 +82,11 @@ a follow-up.
 4. Set the officers with `PUT /admin/decks/officers`.
 
 Rollback: unset the flag. The tables stay and are ignored.
+
+## Sending to a deck
+
+`POST /agents/deck:<deck-id>/a2a` (or `a2a_send` with `to: "deck:<id>"` once the gateway accepts it) delivers a normal A2A task to the
+deck's **commsmate**, or its **leader** if no commsmate is set. The task is addressed to that real agent, so it appears in its mailbox
+and any wake-up that agent already has (webhook or inbox check) applies. A deck with neither returns 400, an unknown deck 404, and the
+route is 404 while `HUB_DECKS_ENABLED` is off. Routing is logged as `deck.routed`; the sender's normal ACL and pace rules still apply
+to the resolved agent.
