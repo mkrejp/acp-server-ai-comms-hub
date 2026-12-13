@@ -284,7 +284,7 @@ def test_admin_bulk_cancel_and_purge(c):
 KNOWN = ("fleetclaude:claude, claude-hook:claude, grokkapitan:grok, grokdocs:grok, fleetgrok:grok, "
          "boardingcoord:service, dobbiedot:chatgpt, codex:agent")
 REC_MAP = ("claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; "
-           "fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none")
+           "fleetgrok=spawner>gateway; boardingcoord=gateway; *=none")
 
 
 def test_wake_target_map_defaults(env):
@@ -298,7 +298,7 @@ def test_wake_target_map_defaults(env):
     env.setenv("HUB_DISPATCH_WAKE_TARGETS", REC_MAP + "; grokdocs=gateway; bad; x=nope; y=spawner>spawner")
     assert t("grokdocs") == "gateway" and t("grokucetni") == "digest:grokkapitan" and t("dobbiedot") == "none"
     assert t("fleetgrok") == "spawner" and dispatch.fallback_of("fleetgrok") == "gateway"
-    assert t("boardingcoord") == "spawner" and dispatch.fallback_of("boardingcoord") == "gateway"
+    assert t("boardingcoord") == "gateway" and dispatch.fallback_of("boardingcoord") is None
     assert dispatch.fallback_of("grokdocs") is None and t("y") == "none"
 
 
