@@ -45,7 +45,7 @@ identity through the gateway (`claude-*=spawner; fleetclaude=spawner; *=gateway`
 setting the variable, never by deploying code:
 
 ```
-claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none
+claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; fleetgrok=spawner>gateway; boardingcoord=gateway; *=none
 ```
 
 | Target | Meaning |
@@ -54,9 +54,16 @@ claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gat
 | `gateway` | This agent's own webhook, through the gateway's `/internal/v1/wake` |
 | `digest:<lead>` | The task goes into a digest for `<lead>` (today Kapitán) instead of waking the agent |
 | `none` | Never woken (see below: it does not stay silent) |
-| `a>b` | Try `a`; when it answers `no_route` or `failed`, try `b` (`spawner>gateway` or `gateway>spawner`). Marek, 10 Dec 2026: fleetgrok and boardingcoord are `spawner>gateway`. The fallback only takes over when the first target has no route or really failed, never when it was skipped on purpose (spawner switched off, paused, no token, run budget, sender not allowed). It counts against the fleet cap, and one tick can never go past the cap |
+| `a>b` | Try `a`; when it answers `no_route` or `failed`, try `b` (`spawner>gateway` or `gateway>spawner`). Marek, 10 Dec 2026: fleetgrok is `spawner>gateway`. The fallback only takes over when the first target has no route or really failed, never when it was skipped on purpose (spawner switched off, paused, no token, run budget, sender not allowed). It counts against the fleet cap, and one tick can never go past the cap |
 
 Giving one Grok bot its own webhook is one entry, for example `grokdocs=gateway`.
+
+**boardingcoord (task 60fdeccd).** Marek chose "Gateway only" on 10 Dec 2026 at 21:23 (relayed by `grokkapitan`), which
+replaces the earlier `spawner>gateway`. The entry is `boardingcoord=gateway`. Before relying on it, note that the
+gateway needs a webhook for this id (`MCP_WEBHOOK_URL_BOARDINGCOORD` and `MCP_WEBHOOK_SECRET_BOARDINGCOORD`), while
+BoardingCoordinator runs inside the Hub and has no webhook endpoint of its own. Without one a wake answers `no_route`
+and, with no fallback, the task can end in dead-letter. Its normal trigger is unchanged: the Hub starts a run when a
+`boarding-v1` task arrives.
 
 **A `none` identity does not rot silently.** A task to an identity with target `none` (or one the map does not
 mention, when `*=none`) is dead-lettered once it is older than the claim deadline (30 min at HALF/FULL, 90 min
