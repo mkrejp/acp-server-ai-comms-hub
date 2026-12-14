@@ -563,6 +563,16 @@ def unclaimed_seconds() -> int:
     return _env_int("HUB_SPAWN_UNCLAIMED_SECONDS", 180)
 
 
+def lease_stale_seconds() -> int:
+    """A WORKING lease with no heartbeat for this long does not block spawn or claim.
+
+    0 disables the extra check (only ``lease_until`` counts). Default 900 s so a
+    laptop chat that closed without releasing cannot hold a context for the full
+    30-minute lease. Workers must post progress (heartbeat) on long jobs.
+    """
+    return _env_int("HUB_LEASE_STALE_SECONDS", 900)
+
+
 def reserve_spawn(
     role: str,
     task_id: str,
@@ -616,10 +626,18 @@ def reserve_spawn(
             return None, "paused"
         served = [role, *also]  # agents aliased onto the role share its "active" state
         marks = ",".join("?" * len(served))
-        live_lease = conn.execute(
-            f"SELECT 1 FROM tasks WHERE to_agent IN ({marks}) AND state=? AND lease_until > ? LIMIT 1",
-            (*served, WORKING, ts),
-        ).fetchone()
+        stale = lease_stale_seconds()
+        if stale:
+            live_lease = conn.execute(
+                f"SELECT 1 FROM tasks WHERE to_agent IN ({marks}) AND state=? AND lease_until > ? "
+                f"AND updated_at > ? LIMIT 1",
+                (*served, WORKING, ts, _ago(stale)),
+            ).fetchone()
+        else:
+            live_lease = conn.execute(
+                f"SELECT 1 FROM tasks WHERE to_agent IN ({marks}) AND state=? AND lease_until > ? LIMIT 1",
+                (*served, WORKING, ts),
+            ).fetchone()
         pending_spawn = conn.execute(
             "SELECT 1 FROM spawns WHERE role=? AND status=? AND created_at > ? LIMIT 1",
             (role, "pending", pending_start),
@@ -944,6 +962,9 @@ def _task_dict(conn: sqlite3.Connection, t: sqlite3.Row, history_length: int | N
     }
     if delivery.get("spawn"):
         hub["spawn"] = delivery["spawn"]
+    if meta.get("routedFrom"):
+        hub["routedFrom"] = meta["routedFrom"]
+        hub["route"] = meta.get("route") or "worker"
     return {
         "id": t["id"],
         "contextId": t["context_id"],
@@ -1120,7 +1141,8 @@ def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
             raise HubError("FORBIDDEN", "Only the recipient can claim a task", 403)
         if _agent_dispatch_blocked(_read_pace(conn), caller) and not _live_lease(t, caller, ts):
             raise HubError("AGENT_PAUSED", "Agent is paused for new work", 409)
-        lease_free = t["lease_until"] is None or t["lease_until"] < ts or t["lease_owner"] == caller
+        lease_free = (t["lease_until"] is None or t["lease_until"] < ts or t["lease_owner"] == caller
+                      or _lease_stale(t, ts))
         if not (t["state"] == SUBMITTED or (t["state"] == WORKING and lease_free)):
             raise HubError("TASK_NOT_CLAIMABLE", f"Task is {t['state']}", 409)
         conn.execute(
@@ -1141,6 +1163,45 @@ def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
 def _live_lease(task: sqlite3.Row, caller: str, ts: str) -> bool:
     return (task["state"] == WORKING and task["lease_owner"] == caller
             and task["lease_until"] is not None and task["lease_until"] >= ts)
+
+
+def _lease_stale(task: sqlite3.Row, ts: str) -> bool:
+    """WORKING, but no heartbeat within HUB_LEASE_STALE_SECONDS — laptop-bound chats."""
+    stale = lease_stale_seconds()
+    if not stale or task["state"] != WORKING:
+        return False
+    if task["lease_until"] is None or task["lease_until"] < ts:
+        return True
+    return task["updated_at"] <= _ago(stale)
+
+
+def retarget(task_id: str, new_to: str, *, routed_from: str) -> dict:
+    """Move a SUBMITTED (or stale WORKING) task to a cloud worker. Same task id."""
+    with tx() as conn:
+        ts = now()
+        t = _load(conn, task_id)
+        if t["to_agent"] == new_to:
+            return _task_dict(conn, t)
+        if t["state"] == WORKING and not _lease_stale(t, ts) and (
+                t["lease_until"] is not None and t["lease_until"] >= ts):
+            return _task_dict(conn, t)
+        if t["state"] not in (SUBMITTED, WORKING):
+            return _task_dict(conn, t)
+        meta = json.loads(t["metadata_json"])
+        meta["routedFrom"] = meta.get("routedFrom") or routed_from
+        meta["route"] = "worker"
+        release = t["state"] == WORKING
+        conn.execute(
+            """UPDATE tasks SET to_agent=?, metadata_json=?, updated_at=?,
+                   state=CASE WHEN ? THEN ? ELSE state END,
+                   lease_owner=CASE WHEN ? THEN NULL ELSE lease_owner END,
+                   lease_until=CASE WHEN ? THEN NULL ELSE lease_until END
+               WHERE id=?""",
+            (new_to, json.dumps(meta), ts, release, SUBMITTED, release, release, task_id),
+        )
+        _event(conn, task_id, "hub", "retargeted", {"from": t["to_agent"], "to": new_to, "route": "worker",
+                                                    "releasedStaleLease": release})
+        return _task_dict(conn, _load(conn, task_id))
 
 
 def post_event(
