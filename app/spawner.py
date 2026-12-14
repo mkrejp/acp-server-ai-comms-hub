@@ -10,7 +10,7 @@ Configuration (all optional; nothing happens unless a role has a route and a tok
     HUB_SPAWN_ACTIVE_WINDOW_SECONDS=600
     HUB_SPAWN_UNCLAIMED_SECONDS=180
     HUB_SPAWN_ALIASES=fleetclaude=claude-hook
-    HUB_SPAWN_WORKERS=fleetclaude=claude-dev,cursorcoderalpha; claude-hook=claude-dev,cursorcoderalpha
+    HUB_SPAWN_WORKERS=fleetclaude=claude-dev,curcoderalpha; claude-hook=claude-dev,curcoderalpha
     HUB_LEASE_STALE_SECONDS=900
 
 ALIASES lets tasks addressed to another agent start a role's run: with the line

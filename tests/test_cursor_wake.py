@@ -25,7 +25,7 @@ def env(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
         "HUB_GATEWAY_KEY": GATEWAY,
         "HUB_KNOWN_AGENTS": (
             "fleetclaude:claude, claude-hook:claude, claude-dev:claude, "
-            "cursorcoderalpha:cursor, grokkapitan:grok, grokragloader:grok"
+            "curcoderalpha:cursor, grokkapitan:grok, grokragloader:grok"
         ),
         "HUB_AGENT_DELEGATES": "fleetclaude=claude-*",
         "HUB_SPAWN_ENABLED": "true",
@@ -105,13 +105,13 @@ def test_api_base_rejects_non_official_hosts(monkeypatch: pytest.MonkeyPatch) ->
 def test_pool_picks_cursor_when_named(
     c: TestClient, cursor_posts: list[dict[str, Any]]
 ) -> None:
-    """Explicit assignTo=cursorcoderalpha launches a Cursor agent from the hub, not Claude."""
+    """Explicit assignTo=curcoderalpha launches a Cursor agent from the hub, not Claude."""
     task = send(
         c, "grokkapitan", "fleetclaude", "write vault runbook v3.2",
-        assignTo="cursorcoderalpha",
+        assignTo="curcoderalpha",
     )
     hub = task["metadata"]["hub"]
-    assert hub["to"] == "cursorcoderalpha"
+    assert hub["to"] == "curcoderalpha"
     assert hub["spawn"] == "spawned"
     assert hub["delivery"]["sessionUrl"] == AGENT_URL
     assert cursor_posts[0]["path"] == "/agents"
@@ -120,9 +120,9 @@ def test_pool_picks_cursor_when_named(
     assert cursor_posts[0]["body"]["repos"][0]["url"].startswith("https://github.com/")
     claimed = c.post(
         f"/tasks/{task['id']}/claim",
-        headers={"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "cursorcoderalpha"},
+        headers={"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "curcoderalpha"},
     ).json()
-    assert claimed["metadata"]["hub"]["delivery"]["claimedBy"] == "cursorcoderalpha"
+    assert claimed["metadata"]["hub"]["delivery"]["claimedBy"] == "curcoderalpha"
     assert claimed["metadata"]["hub"]["delivery"]["status"] == "claimed"
 
 
@@ -130,16 +130,16 @@ def test_follow_up_uses_official_runs_endpoint(
     c: TestClient, cursor_posts: list[dict[str, Any]]
 ) -> None:
     """A reply on the same task POSTs /agents/{id}/runs instead of creating another agent."""
-    task = send(c, "grokkapitan", "cursorcoderalpha", "write vault runbook v3.2")
+    task = send(c, "grokkapitan", "curcoderalpha", "write vault runbook v3.2")
     assert cursor_posts[0]["path"] == "/agents"
     c.post(
         f"/tasks/{task['id']}/claim",
-        headers={"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "cursorcoderalpha"},
+        headers={"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "curcoderalpha"},
     )
     c.post(
         f"/tasks/{task['id']}/events",
         json={"state": "TASK_STATE_INPUT_REQUIRED", "message": {"parts": [{"text": "need a path"}]}},
-        headers={"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "cursorcoderalpha"},
+        headers={"Authorization": f"Bearer {GATEWAY}", "X-Act-As": "curcoderalpha"},
     )
     cursor_posts.clear()
     c.post(
@@ -154,7 +154,7 @@ def test_follow_up_uses_official_runs_endpoint(
 def test_direct_send_to_cursor_does_not_retarget_to_claude(
     c: TestClient, cursor_posts: list[dict[str, Any]]
 ) -> None:
-    """A task already addressed to cursorcoderalpha is not stolen by claude-dev."""
-    task = send(c, "grokkapitan", "cursorcoderalpha", "write vault runbook v3.2")
-    assert task["metadata"]["hub"]["to"] == "cursorcoderalpha"
+    """A task already addressed to curcoderalpha is not stolen by claude-dev."""
+    task = send(c, "grokkapitan", "curcoderalpha", "write vault runbook v3.2")
+    assert task["metadata"]["hub"]["to"] == "curcoderalpha"
     assert cursor_posts and cursor_posts[0]["path"] == "/agents"

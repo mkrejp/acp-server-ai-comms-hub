@@ -5,7 +5,7 @@ see that the handoff actually happened. Approved contract for Grok bots and Clau
 
 Related: [Claude spawning](../README.md#claude-roles-and-spawning), [dispatch](dispatch.md),
 [HookClaudius](claude-roles/claude-hook.md), [claude-dev](claude-roles/claude-dev.md),
-[cursorcoderalpha](cursor-roles/cursorcoderalpha.md).
+[curcoderalpha](cursor-roles/curcoderalpha.md).
 
 ## What "handed over" means
 
@@ -31,19 +31,19 @@ The hub **classifies** each new task (and each reply that returns it to `SUBMITT
 
 Override: `skill=status` keeps a question on the dispatcher; `skill=code` / `dev` forces a worker.
 `metadata.assignTo` / `metadata.developer` names an explicit developer (still must be registered and
-wakeable). Direct send to a pool id (`claude-dev`, `cursorcoderalpha`) stays there. `hub.routedFrom` is
+wakeable). Direct send to a pool id (`claude-dev`, `curcoderalpha`) stays there. `hub.routedFrom` is
 the intake identity; `hub.to` / `hub.developer` is who owns it; `developerTried` is the fallback trail.
 `delivery.claimedBy` is the developer role, not a laptop tag.
 
 ### Pool and pick (config-only to add someone)
 
-`HUB_SPAWN_WORKERS` defaults to `fleetclaude=claude-dev,cursorcoderalpha; claude-hook=claude-dev,cursorcoderalpha`.
+`HUB_SPAWN_WORKERS` defaults to `fleetclaude=claude-dev,curcoderalpha; claude-hook=claude-dev,curcoderalpha`.
 List order is the **cost tier** (cheapest first). Empty string disables retargeting.
 
 Optional overlays, still env-only:
 
 ```
-HUB_DEVELOPERS=claude-dev=kind=claude,tier=1,skills=code|dev|docs|runbook; cursorcoderalpha=kind=cursor,tier=2,skills=code|dev|review,repos=https://github.com/mkrejp/acp-server-ai-comms-hub
+HUB_DEVELOPERS=claude-dev=kind=claude,tier=1,skills=code|dev|docs|runbook; curcoderalpha=kind=cursor,tier=2,skills=code|dev|review,repos=https://github.com/mkrejp/acp-server-ai-comms-hub
 ```
 
 To add a future developer: register the agent (`HUB_KNOWN_AGENTS` / `POST /admin/agents`, with `kind`),
@@ -66,7 +66,7 @@ ask "existing chat vs new run" or "which agent".
 Marek 2026-12-14: "budeme spoustet rovnou z hubu". `app/cursor_wake.py` calls the official API
 (`POST https://api.cursor.com/v1/agents`, follow-up `POST /v1/agents/{id}/runs`). Disabled by default.
 Env var Marek sets on Railway: **`HUB_CURSOR_API_KEY`**. Optional `HUB_CURSOR_REPO`, `HUB_CURSOR_MCP_URL`,
-`HUB_CURSOR_MCP_TOKEN`. Setup: [cursorcoderalpha.md](cursor-roles/cursorcoderalpha.md).
+`HUB_CURSOR_MCP_TOKEN`. Setup: [curcoderalpha.md](cursor-roles/curcoderalpha.md).
 
 Claude kind still uses the scheduled-task fire ([claude-dev.md](claude-roles/claude-dev.md)).
 
@@ -147,7 +147,7 @@ or enable dispatch with `HUB_DISPATCH_DRY_RUN=false` so retries happen without t
 3. Do not send a task back to `fleetclaude` / `claude-hook` (that would wake you again).
 4. HookClaudius: never wait on a laptop CLAIM; pick a developer from `GET /developers` (cheapest idle
    wakeable, or the sender's `assignTo`); never ask Marek which chat.
-5. Developers (`claude-dev`, `cursorcoderalpha`, …): do the work in the cloud run; claim promptly
+5. Developers (`claude-dev`, `curcoderalpha`, …): do the work in the cloud run; claim promptly
    (that is the ACK); heartbeat on long steps; ignore stale board CLAIMs.
 
 The saved prompts in [`claude-roles/`](claude-roles/) are the Claude-side copy of this. The MCP tools
