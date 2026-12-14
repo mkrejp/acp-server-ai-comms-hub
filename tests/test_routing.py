@@ -202,17 +202,17 @@ FIRE_DEV2 = "https://api.anthropic.com/v1/claude_code/routines/trig_01DEV2DEV2DE
 TOKEN_DEV2 = "sk-ant-oat01-dev2-token-xxxxxxxxxxxxxxxx"
 
 
-def test_cursorcoderalpha_without_key_is_skipped_for_claude_dev(
+def test_curcoderalpha_without_key_is_skipped_for_claude_dev(
     c: TestClient, fires: list[dict[str, Any]], env: pytest.MonkeyPatch
 ) -> None:
     """Both developers registered; Cursor kind is not wakeable without HUB_CURSOR_API_KEY."""
     env.setenv(
         "HUB_KNOWN_AGENTS",
         "fleetclaude:claude, claude-hook:claude, claude-dev:claude, "
-        "cursorcoderalpha:cursor, grokkapitan:grok, grokragloader:grok",
+        "curcoderalpha:cursor, grokkapitan:grok, grokragloader:grok",
     )
     from app import store
-    store.ensure_agent("cursorcoderalpha", "cursor")
+    store.ensure_agent("curcoderalpha", "cursor")
     t = send(c, "grokkapitan", "fleetclaude", "write vault runbook v3.2")
     assert t["metadata"]["hub"]["to"] == "claude-dev"
     assert fires[0]["url"] == FIRE_DEV
@@ -315,7 +315,7 @@ def test_developers_roster_endpoint(c: TestClient) -> None:
     body = c.get("/developers", headers=G("grokkapitan")).json()
     ids = [row["id"] for row in body["developers"]]
     assert "claude-dev" in ids
-    assert "cursorcoderalpha" in ids
+    assert "curcoderalpha" in ids
     assert body["cursor"]["keyEnv"] == "HUB_CURSOR_API_KEY"
     assert body["cursor"]["enabled"] is False
     assert "key" not in body["cursor"]

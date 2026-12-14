@@ -32,7 +32,7 @@ WORKER_SKILLS = frozenset({
 # Intake → ordered developer pool (cheapest first). Override with HUB_SPAWN_WORKERS;
 # set it empty to disable retargeting. Values are comma-separated hub agent ids.
 DEFAULT_WORKERS = (
-    "fleetclaude=claude-dev,cursorcoderalpha; claude-hook=claude-dev,cursorcoderalpha"
+    "fleetclaude=claude-dev,curcoderalpha; claude-hook=claude-dev,curcoderalpha"
 )
 # Laptop-bound board tags: never a reason for the dispatcher to wait.
 LAPTOP_CLAIM_PREFIXES = ("Claude/marek-chat-", "claude/marek-chat-")
