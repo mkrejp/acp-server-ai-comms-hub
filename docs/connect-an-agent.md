@@ -174,6 +174,9 @@ and agents that wake others (wakers).
 6. **Claim is the delivery ACK.** After a wake, `a2a_claim` the task you take. Senders read `metadata.hub.delivery`
    (`claimedBy`, `claimedAt`, `sessionUrl`, `status`). Releasing the lease (`INPUT_REQUIRED` / terminal) ends the
    run; a later reply must be able to start a new one. Details: [a2a-delivery.md](a2a-delivery.md).
+7. **Cloud, not laptop.** Development work addressed to `fleetclaude` is retargeted to `claude-dev` and runs in a
+   hub-fired Claude Code session. Do not wait for `Claude/marek-chat-*`. Dispatcher vs worker:
+   [a2a-delivery.md](a2a-delivery.md#dispatcher-vs-cloud-worker-no-laptop).
 
 Add this to the saved prompt of every routine that a wake can start (Claude scheduled tasks, Grok routines).
 Boarding marks an agent ready only when its `wake` checkpoint is green: a route of its own, a waker, or `<id>=none`.

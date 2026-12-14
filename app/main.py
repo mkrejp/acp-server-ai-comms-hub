@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import agent_profile, boarding, boarding_coord, card_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, spawner, store
+from . import agent_profile, boarding, boarding_coord, card_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -370,6 +370,7 @@ async def _with_spawn(task: dict) -> dict:
     """Start a Claude run for the task's role when policy allows; report the outcome on the task."""
     if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL):
         return task  # Helm messages never use ordinary auto-spawn, including later updates.
+    task = await run_in_threadpool(routing.apply_retarget, task)
     previous = (task.get("metadata") or {}).get("hub", {}).get("spawn")
     task, outcome = await run_in_threadpool(spawner.maybe_spawn, task)
     if outcome not in ("disabled", "no_route", "not_ready"):
@@ -422,6 +423,12 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
             _log("task.idempotent", task=existing, by=caller)
             return store.get_task(existing, caller, admin)
     gate = "secret" if secret else gates.detect_gate(skill, meta)
+    dest, kind = routing.resolve_recipient(target, skill, routing.message_text(message))
+    if dest != target:
+        meta["routedFrom"] = target
+        meta["route"] = kind
+        _log("task.retarget", frm=target, to=dest, skill=skill or "-")
+        target = dest
     task = store.create_task(
         caller,
         target,
@@ -433,7 +440,7 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
     )
     if idem:
         dispatch.remember_idempotent(caller, idem, task["id"])
-    _log("task.created", task=task["id"], frm=caller, to=target, gate=gate)
+    _log("task.created", task=task["id"], frm=caller, to=target, gate=gate, route=kind)
     return task
 
 
@@ -1263,6 +1270,7 @@ async def lifespan(app):
         )
     if spawner.enabled() or spawner.routes():
         _log("spawner", **spawner.config_summary())
+        _log("routing", **routing.config_summary())
     _log("startup", version=VERSION, db=os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3"))
     loop_task = None
     if dispatch.enabled() and os.environ.get("HUB_DISPATCH_LOOP", "true").lower() != "false":
