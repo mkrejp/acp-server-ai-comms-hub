@@ -171,6 +171,9 @@ and agents that wake others (wakers).
    agent's work.
 5. **Carry on in the original tasks.** Real work, results and questions stay in their own tasks. A wake never lifts
    pace, pause, merge, deploy or secret gates.
+6. **Claim is the delivery ACK.** After a wake, `a2a_claim` the task you take. Senders read `metadata.hub.delivery`
+   (`claimedBy`, `claimedAt`, `sessionUrl`, `status`). Releasing the lease (`INPUT_REQUIRED` / terminal) ends the
+   run; a later reply must be able to start a new one. Details: [a2a-delivery.md](a2a-delivery.md).
 
 Add this to the saved prompt of every routine that a wake can start (Claude scheduled tasks, Grok routines).
 Boarding marks an agent ready only when its `wake` checkpoint is green: a route of its own, a waker, or `<id>=none`.

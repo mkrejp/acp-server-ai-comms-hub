@@ -546,6 +546,23 @@ def _ago(seconds: int) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _env_int(name: str, default: int) -> int:
+    """Non-negative int from the environment, or ``default`` when missing or invalid."""
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+def unclaimed_seconds() -> int:
+    """How long an unclaimed fire counts as a live startup before a retry is allowed.
+
+    After a claim that has already released the lease (INPUT_REQUIRED / terminal),
+    this window does not apply: the run is idle and a new fire may start at once.
+    """
+    return _env_int("HUB_SPAWN_UNCLAIMED_SECONDS", 180)
+
+
 def reserve_spawn(
     role: str,
     task_id: str,
@@ -556,15 +573,23 @@ def reserve_spawn(
     max_per_day: int,
     helm_wake: bool = False,
     also: list[str] | tuple[str, ...] = (),
+    startup_window: int | None = None,
 ) -> tuple[int | None, str]:
     """Atomically decide whether to start a run for ``role`` and reserve it.
 
     Returns (spawn_seq, "reserved") or (None, reason) where reason is
     "active" (a run of this role is working or was just started) or "budget".
     One IMMEDIATE transaction, so two tasks arriving together cannot both spawn.
+
+    A role is active only when a served inbox has a live WORKING lease, a fire is
+    still pending, or a successful fire has not yet been claimed (startup grace).
+    A claim that already released the lease does **not** keep the role active:
+    that was the 2026-12-14 bug (HookClaudius finished, the reply sat in SUBMITTED).
     """
     ts = now()
-    window_start = _ago(active_window)
+    grace = startup_window if startup_window is not None else active_window
+    pending_start = _ago(max(grace, 60))  # in-flight POSTs are seconds; crash leftovers expire
+    startup_start = _ago(grace)
     with tx() as conn:
         policy = _read_pace(conn)
         levers = policy["levers"]
@@ -595,15 +620,23 @@ def reserve_spawn(
             f"SELECT 1 FROM tasks WHERE to_agent IN ({marks}) AND state=? AND lease_until > ? LIMIT 1",
             (*served, WORKING, ts),
         ).fetchone()
-        recent_claim = conn.execute(
-            f"SELECT 1 FROM events WHERE actor IN ({marks}) AND type='claimed' AND created_at > ? LIMIT 1",
-            (*served, window_start),
+        pending_spawn = conn.execute(
+            "SELECT 1 FROM spawns WHERE role=? AND status=? AND created_at > ? LIMIT 1",
+            (role, "pending", pending_start),
         ).fetchone()
-        recent_spawn = conn.execute(
-            "SELECT 1 FROM spawns WHERE role=? AND status IN ('pending','ok') AND created_at > ? LIMIT 1",
-            (role, window_start),
+        latest_ok = conn.execute(
+            "SELECT created_at FROM spawns WHERE role=? AND status=? AND created_at > ? "
+            "ORDER BY seq DESC LIMIT 1",
+            (role, "ok", startup_start),
         ).fetchone()
-        if live_lease or recent_claim or recent_spawn:
+        startup_grace = False
+        if latest_ok:
+            claimed_since = conn.execute(
+                f"SELECT 1 FROM events WHERE actor IN ({marks}) AND type='claimed' AND created_at > ? LIMIT 1",
+                (*served, latest_ok["created_at"]),
+            ).fetchone()
+            startup_grace = claimed_since is None
+        if live_lease or pending_spawn or startup_grace:
             return None, "active"
         hour = conn.execute(
             "SELECT COUNT(*) FROM spawns WHERE status IN ('pending','ok') AND created_at > ?", (_ago(3600),)
@@ -676,14 +709,144 @@ def finish_spawn(seq: int, task_id: str, *, ok: bool, detail: str, session_url: 
             ("ok" if ok else "failed", detail[:300], session_url, ts, seq),
         )
         t = _load(conn, task_id)
+        meta = json.loads(t["metadata_json"])
         if ok and session_url:
-            meta = json.loads(t["metadata_json"])
             meta["claudeSession"] = {"url": session_url, "id": session_id, "startedAt": ts}
-            conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
+        _merge_delivery(meta, spawn="spawned" if ok else "failed", spawnedAt=ts if ok else None,
+                        sessionUrl=session_url if ok else None, sessionId=session_id if ok else None)
+        conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
         if helm_status is not None:
             _write_helm_wake(conn, task_id, helm_status)
         _event(conn, task_id, "hub", "spawned" if ok else "spawn_failed", {"detail": detail[:300], "url": session_url})
         return _task_dict(conn, _load(conn, task_id))
+
+
+def _merge_delivery(meta: dict, **fields: Any) -> dict:
+    """Patch ``metadata.delivery`` in place. Does not downgrade a fire to ``active``."""
+    delivery = meta.get("delivery")
+    if not isinstance(delivery, dict):
+        delivery = {}
+    spawn = fields.get("spawn")
+    prev = delivery.get("spawn")
+    if spawn == "active" and prev in ("spawned", "failed"):
+        fields = {k: v for k, v in fields.items() if k != "spawn"}
+        delivery["reused"] = True
+    for key, value in fields.items():
+        if value is not None:
+            delivery[key] = value
+    delivery["updatedAt"] = now()
+    meta["delivery"] = delivery
+    return delivery
+
+
+def record_delivery(task_id: str, **fields: Any) -> dict:
+    """Persist a delivery observation on the task (spawn outcome, session, claim)."""
+    with tx() as conn:
+        t = _load(conn, task_id)
+        meta = json.loads(t["metadata_json"])
+        if fields.get("spawn") == "active" and not fields.get("sessionUrl"):
+            fields["sessionUrl"] = _latest_session_url(conn, task_id, t["to_agent"])
+        _merge_delivery(meta, **fields)
+        conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
+        return _task_dict(conn, _load(conn, task_id))
+
+
+def _latest_session_url(conn: sqlite3.Connection, task_id: str, to_agent: str) -> str | None:
+    """Most recent successful session URL for this task or the same recipient."""
+    row = conn.execute(
+        """SELECT s.session_url FROM spawns s JOIN tasks tk ON tk.id=s.task_id
+           WHERE s.status='ok' AND s.session_url IS NOT NULL
+             AND (s.task_id=? OR s.role=? OR tk.to_agent=?)
+           ORDER BY s.seq DESC LIMIT 1""",
+        (task_id, to_agent, to_agent),
+    ).fetchone()
+    return row["session_url"] if row else None
+
+
+def _cycle_start(conn: sqlite3.Connection, task_id: str, created_at: str) -> str:
+    """When the current 'needs work' cycle began (create, reply, or approval)."""
+    row = conn.execute(
+        """SELECT created_at FROM events WHERE task_id=? AND (
+             type='created'
+             OR (type='update' AND json_extract(payload_json,'$.state')=?)
+             OR (type='approval' AND json_extract(payload_json,'$.decision')='approve')
+           ) ORDER BY seq DESC LIMIT 1""",
+        (task_id, SUBMITTED),
+    ).fetchone()
+    return row["created_at"] if row else created_at
+
+
+def _delivery_view(conn: sqlite3.Connection, t: sqlite3.Row, stored: dict) -> dict:
+    """Observable handoff state for senders and receivers (no secrets)."""
+    task_id = t["id"]
+    ts = now()
+    cycle_at = _cycle_start(conn, task_id, t["created_at"])
+    claim = conn.execute(
+        """SELECT actor, created_at, payload_json FROM events
+           WHERE task_id=? AND type='claimed' AND created_at>=? ORDER BY seq DESC LIMIT 1""",
+        (task_id, cycle_at),
+    ).fetchone()
+    last_claim = conn.execute(
+        """SELECT actor, created_at, payload_json FROM events
+           WHERE task_id=? AND type='claimed' ORDER BY seq DESC LIMIT 1""",
+        (task_id,),
+    ).fetchone()
+    spawn_row = conn.execute(
+        "SELECT status, session_url, created_at FROM spawns WHERE task_id=? ORDER BY seq DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    session_url = stored.get("sessionUrl")
+    if spawn_row and spawn_row["session_url"]:
+        session_url = spawn_row["session_url"]
+    if not session_url:
+        session_url = _latest_session_url(conn, task_id, t["to_agent"])
+    if claim:
+        payload = json.loads(claim["payload_json"] or "{}")
+        session_url = payload.get("sessionUrl") or session_url
+    spawn_outcome = stored.get("spawn")
+    if spawn_row and spawn_row["status"] == "ok":
+        spawn_outcome = spawn_outcome or "spawned"
+    elif spawn_row and spawn_row["status"] == "failed":
+        spawn_outcome = spawn_outcome or "failed"
+    live = t["state"] == WORKING and t["lease_until"] is not None and t["lease_until"] > ts
+    timeout = unclaimed_seconds()
+    spawned_at = (spawn_row["created_at"] if spawn_row else None) or stored.get("spawnedAt")
+    stale_unclaimed = (
+        t["state"] == SUBMITTED
+        and not live
+        and claim is None
+        and spawned_at is not None
+        and spawned_at <= _ago(timeout)
+    )
+    if live or (claim and t["state"] == WORKING):
+        status = "claimed"
+    elif claim and t["state"] != SUBMITTED:
+        status = "claimed"
+    elif stale_unclaimed:
+        status = "unclaimed"
+    elif spawn_outcome == "spawned":
+        status = "spawned"
+    elif spawn_outcome == "active":
+        status = "active"
+    elif spawn_outcome == "failed":
+        status = "failed"
+    else:
+        status = "waiting"
+    meta = json.loads(t["metadata_json"])
+    claude = meta.get("claudeSession") if isinstance(meta.get("claudeSession"), dict) else {}
+    out = {
+        "status": status,
+        "spawn": spawn_outcome,
+        "spawnedAt": spawned_at,
+        "sessionUrl": session_url or claude.get("url"),
+        "sessionId": stored.get("sessionId") or claude.get("id"),
+        "claimedBy": claim["actor"] if claim else None,
+        "claimedAt": claim["created_at"] if claim else None,
+        "lastClaimedBy": last_claim["actor"] if last_claim else None,
+        "lastClaimedAt": last_claim["created_at"] if last_claim else None,
+        "unclaimedAfterSeconds": timeout,
+    }
+    return out
 
 
 def spawn_stats() -> dict:
@@ -763,6 +926,24 @@ def _task_dict(conn: sqlite3.Connection, t: sqlite3.Row, history_length: int | N
     if history_length is not None:
         msgs = msgs[-history_length:] if history_length > 0 else []
     arts = conn.execute("SELECT * FROM artifacts WHERE task_id=? ORDER BY seq", (t["id"],)).fetchall()
+    meta = json.loads(t["metadata_json"])
+    stored_delivery = meta.pop("delivery", None)
+    stored_delivery = stored_delivery if isinstance(stored_delivery, dict) else {}
+    delivery = _delivery_view(conn, t, stored_delivery)
+    hub = {
+        "from": t["from_agent"],
+        "fromName": _display_name(conn, t["from_agent"]),
+        "to": t["to_agent"],
+        "toName": _display_name(conn, t["to_agent"]),
+        "skill": t["skill"],
+        "gate": t["gate"],
+        "leaseOwner": t["lease_owner"],
+        "leaseUntil": t["lease_until"],
+        "createdAt": t["created_at"],
+        "delivery": delivery,
+    }
+    if delivery.get("spawn"):
+        hub["spawn"] = delivery["spawn"]
     return {
         "id": t["id"],
         "contextId": t["context_id"],
@@ -772,18 +953,8 @@ def _task_dict(conn: sqlite3.Connection, t: sqlite3.Row, history_length: int | N
         ],
         "history": [_message_dict(m, t) for m in msgs],
         "metadata": {
-            **json.loads(t["metadata_json"]),
-            "hub": {
-                "from": t["from_agent"],
-                "fromName": _display_name(conn, t["from_agent"]),
-                "to": t["to_agent"],
-                "toName": _display_name(conn, t["to_agent"]),
-                "skill": t["skill"],
-                "gate": t["gate"],
-                "leaseOwner": t["lease_owner"],
-                "leaseUntil": t["lease_until"],
-                "createdAt": t["created_at"],
-            },
+            **meta,
+            "hub": hub,
         },
     }
 
@@ -956,7 +1127,14 @@ def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
             "UPDATE tasks SET state=?, lease_owner=?, lease_until=?, updated_at=? WHERE id=?",
             (WORKING, caller, _later(lease_seconds), ts, task_id),
         )
-        _event(conn, task_id, caller, "claimed", {"leaseSeconds": lease_seconds})
+        session_url = _latest_session_url(conn, task_id, caller)
+        payload: dict[str, Any] = {"leaseSeconds": lease_seconds}
+        if session_url:
+            payload["sessionUrl"] = session_url
+        _event(conn, task_id, caller, "claimed", payload)
+        meta = json.loads(_load(conn, task_id)["metadata_json"])
+        _merge_delivery(meta, claimedBy=caller, claimedAt=ts, sessionUrl=session_url)
+        conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
         return _task_dict(conn, _load(conn, task_id))
 
 

@@ -1,6 +1,7 @@
 """Dispatch (webhook-tasks-consumer): what is due, backoff, dead-letter, routed, Claude wakes, heartbeat."""
 
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 from starlette.testclient import TestClient
@@ -146,6 +147,23 @@ def test_stop_only_wakes_for_marek(c, env):
     store.update_pace(lambda doc: {**doc, "levers": {**doc["levers"], **pace.PRESETS["stop"]}})
     plan = dispatch.due(at(0))
     assert plan["pace"] == "stop" and plan["agents"] == []
+
+
+def test_dispatch_retries_spawn_after_unclaimed_timeout(
+    c: TestClient, env: Any, fires: list[str]
+) -> None:
+    """A Claude wake that nobody claimed must fire again once the startup grace expires."""
+    from app import dispatch, store
+
+    env.setenv("HUB_SPAWN_UNCLAIMED_SECONDS", "60")
+    t = send(c, "grokkapitan", "fleetclaude")
+    assert t["metadata"]["hub"]["spawn"] == "spawned"
+    fires.clear()
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at=?", (store._ago(120),))
+    out = dispatch.tick(at(0))
+    assert out["results"] == [{"agent": "fleetclaude", "result": "woke", "tasks": 1}]
+    assert len(fires) == 1
 
 
 def test_heartbeat_renews_lease(c, env):

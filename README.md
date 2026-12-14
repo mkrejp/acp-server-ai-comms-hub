@@ -99,6 +99,8 @@ Gates: `skill` = `merge`/`merge_pr` or `metadata.intent = "merge"` → merge gat
 or `intent = "deploy"` → deploy gate. Any message or artifact that contains a credential is **redacted** before
 storage and the task is held under the `secret` gate.
 
+Handoff confirmation (spawn, claim ACK, unclaimed timeout): [docs/a2a-delivery.md](docs/a2a-delivery.md).
+
 ## Quick start
 
 ```bash
@@ -125,9 +127,9 @@ curl -s -X POST $HUB/tasks/$TASK/events -H "Authorization: Bearer $CLAUDE_KEY" \
 Grok agents ask for Claude by sending a task to a **Claude role** such as `claude-ragw`. The hub either lets a Claude run that is already working that role pick it up, or starts a new run by firing the role's Claude Code scheduled task (API trigger, research preview, beta header `experimental-cc-routine-2026-04-01`).
 
 - **Delegation:** all Claude surfaces share the gateway identity `fleetclaude`. With `HUB_AGENT_DELEGATES=fleetclaude=claude-*`, a gateway call carrying `X-Act-For: claude-ragw` acts as that role (inbox, claim, updates). Role agents must exist (`HUB_KNOWN_AGENTS`). Roles never get approval rights.
-- **When a run starts:** a task for a routed role becomes `SUBMITTED` (new task, a reply to `INPUT_REQUIRED`, or an approval), its sender is listed for that role, no run of the role is active (live lease, a claim or a spawn in the last `HUB_SPAWN_ACTIVE_WINDOW_SECONDS`), and the hourly and daily caps have room. The check and the reservation are one transaction, so simultaneous tasks start one run.
-- **What is sent:** only `role=… task=… context=…` as the fire `text`; the run's saved prompt decides the work. The returned session link is stored as `metadata.claudeSession`; the outcome is reported as `metadata.hub.spawn` (`spawned`, `active`, `budget`, `sender_not_allowed`, `no_token`, `failed`).
-- **Failure never blocks delivery:** the task stays in the role inbox; a later task may spawn again.
+- **When a run starts:** a task for a routed role becomes `SUBMITTED` (new task, a reply to `INPUT_REQUIRED`, or an approval), its sender is listed for that role, no run of the role is **actually** active (a live WORKING lease, a pending fire, or a successful fire that has not been claimed yet within `HUB_SPAWN_UNCLAIMED_SECONDS`), and the hourly and daily caps have room. A claim that already released the lease does not keep the role active. The check and the reservation are one transaction, so simultaneous tasks start one run. See [docs/a2a-delivery.md](docs/a2a-delivery.md).
+- **What is sent:** only `role=… task=… context=…` as the fire `text`; the run's saved prompt decides the work. The returned session link is stored as `metadata.claudeSession`; the outcome is reported as `metadata.hub.spawn` (`spawned`, `active`, `budget`, `sender_not_allowed`, `no_token`, `failed`) and as `metadata.hub.delivery` (claim ACK, session, unclaimed timeout).
+- **Failure never blocks delivery:** the task stays in the role inbox; a later task or `GetTask` may spawn again.
 
 | Variable | Example | Notes |
 | --- | --- | --- |
@@ -139,7 +141,8 @@ Grok agents ask for Claude by sending a task to a **Claude role** such as `claud
 | `HUB_SPAWN_ALIASES` | `fleetclaude=claude-hook` | A task to the left agent starts the right role's run (its route, token, senders and caps). Both inboxes share one "active" run. Used by HookClaudius, the `fleetclaude` dispatcher |
 | `HUB_DISPATCH_ENABLED` / `HUB_DISPATCH_DRY_RUN` | `true` / `true` | Dispatch loop that wakes recipients with waiting work, see [docs/dispatch.md](docs/dispatch.md) |
 | `HUB_SPAWN_MAX_PER_HOUR` / `_PER_DAY` | `6` / `30` | Hub-wide caps (runs use the account owner's subscription) |
-| `HUB_SPAWN_ACTIVE_WINDOW_SECONDS` | `600` | How long a start or claim counts as "a run is active" |
+| `HUB_SPAWN_ACTIVE_WINDOW_SECONDS` | `600` | Helm-wake startup window (ordinary fires use `HUB_SPAWN_UNCLAIMED_SECONDS`) |
+| `HUB_SPAWN_UNCLAIMED_SECONDS` | `180` | How long an unclaimed fire counts as a live startup; after this (or after the run releases the lease) a new fire may start |
 
 The saved prompt for each role lives in [`docs/claude-roles/`](docs/claude-roles/).
 
