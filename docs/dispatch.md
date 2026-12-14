@@ -18,7 +18,9 @@ Off by default. With `HUB_DISPATCH_ENABLED` unset nothing runs and `/admin/dispa
    5 min at FULL, 15 min at HALF, 30 min at SLOW, DEV SLOW, STAND BY and STOP.
 3. **How it wakes.**
    - Claude roles, and `fleetclaude` through its alias (HookClaudius): the existing spawner. Tokens, sender
-     allowlist and caps stay as they are; a run that is already active counts as woken, never fired twice.
+     allowlist and caps stay as they are; a run that is **actually** active (live lease, or an unclaimed fire
+     still inside `HUB_SPAWN_UNCLAIMED_SECONDS`) counts as woken, never fired twice. A run that already released
+     its lease is not active: the next tick may fire again. See [a2a-delivery.md](a2a-delivery.md).
    - Everyone else: the gateway's `/internal/v1/wake` (ids only; the gateway keeps webhook URLs and secrets).
      Until that gateway endpoint exists, these wakes report `no_route`.
 4. **Backoff and dead-letter.** Attempts at 0, +3, +9, +27 min. After 4 attempts, or after the claim deadline

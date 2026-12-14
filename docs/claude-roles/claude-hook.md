@@ -87,4 +87,6 @@ with `as_role="claude-hook"`, tasks to `fleetclaude` without `as_role`.
 Rollback: unset `HUB_SPAWN_ALIASES` (fleetclaude tasks wait again) or remove the route.
 
 Caps are shared with every Claude role: `HUB_SPAWN_MAX_PER_HOUR` / `_PER_DAY` and the pace levers. A Claude chat
-that has just claimed a `fleetclaude` task counts as "active", so no run starts while a chat is working the inbox.
+counts as "active" only while it holds a **live lease** (or a fire is still starting and nobody has claimed yet).
+`INPUT_REQUIRED` / `COMPLETED` releases the lease, so a reply or a later task starts a new run. Claim is the ACK
+the sender can see (`metadata.hub.delivery`). The contract: [a2a-delivery.md](../a2a-delivery.md).

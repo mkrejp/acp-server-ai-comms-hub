@@ -2,6 +2,7 @@
 
 import threading
 import urllib.error
+from typing import Any
 
 import pytest
 from starlette.testclient import TestClient
@@ -339,3 +340,86 @@ def test_alias_needs_routed_role(hook, fires, c):
     assert spawner.aliases() == {}  # unrouted target role, and a routed role cannot be aliased away
     assert "spawn" not in send(c, "grokkapitan", "fleetclaude")["metadata"]["hub"]
     assert fires == []
+
+
+def test_reply_to_input_required_wakes_while_spawn_is_recent(c: TestClient, fires: list[dict[str, Any]]) -> None:
+    """Reply after INPUT_REQUIRED must fire a new run even if the last spawn/claim is seconds old.
+
+    This is the 2026-12-14 failure: HookClaudius asked a question and the run ended; grokkapitan
+    replied on the same task; the hub reported spawn=active and nobody woke.
+    """
+    t = send(c, "grokragloader", "claude-ragw")
+    c.post(f"/tasks/{t['id']}/claim", headers=G("fleetclaude", "claude-ragw"))
+    c.post(
+        f"/tasks/{t['id']}/events",
+        json={"state": "TASK_STATE_INPUT_REQUIRED", "message": {"parts": [{"text": "which file?"}]}},
+        headers=G("fleetclaude", "claude-ragw"),
+    )
+    r = c.post(
+        f"/tasks/{t['id']}/events",
+        json={"message": {"parts": [{"text": "file A"}]}},
+        headers=G("grokragloader"),
+    ).json()
+    assert r["status"]["state"] == "TASK_STATE_SUBMITTED"
+    assert r["metadata"]["hub"]["spawn"] == "spawned" and len(fires) == 2
+
+
+def test_released_session_does_not_block_new_task(c: TestClient, fires: list[dict[str, Any]]) -> None:
+    """A finished/released run must not leave the role 'active' for a later task."""
+    t = send(c, "grokkapitan", "claude-ragw")
+    c.post(f"/tasks/{t['id']}/claim", headers=G("fleetclaude", "claude-ragw"))
+    c.post(
+        f"/tasks/{t['id']}/events",
+        json={"state": "TASK_STATE_INPUT_REQUIRED", "message": {"parts": [{"text": "need Marek"}]}},
+        headers=G("fleetclaude", "claude-ragw"),
+    )
+    t2 = send(c, "grokkapitan", "claude-ragw")
+    assert t2["metadata"]["hub"]["spawn"] == "spawned" and len(fires) == 2
+    assert t2["id"] != t["id"]
+
+
+def test_claim_ack_visible_after_lease_released(c: TestClient, fires: list[dict[str, Any]]) -> None:
+    """Sender GetTask shows who claimed, when, and the session URL after the lease is gone."""
+    t = send(c, "grokragloader", "claude-ragw")
+    claimed = c.post(f"/tasks/{t['id']}/claim", headers=G("fleetclaude", "claude-ragw")).json()
+    d = claimed["metadata"]["hub"]["delivery"]
+    assert d["claimedBy"] == "claude-ragw" and d["claimedAt"] and d["status"] == "claimed"
+    assert d["sessionUrl"] == "https://claude.ai/code/session_01"
+    c.post(
+        f"/tasks/{t['id']}/events",
+        json={"state": "TASK_STATE_INPUT_REQUIRED", "message": {"parts": [{"text": "which file?"}]}},
+        headers=G("fleetclaude", "claude-ragw"),
+    )
+    got = c.get(f"/tasks/{t['id']}", headers=G("grokragloader")).json()
+    hub = got["metadata"]["hub"]
+    assert hub["leaseOwner"] is None
+    assert hub["delivery"]["lastClaimedBy"] == "claude-ragw"
+    assert hub["delivery"]["sessionUrl"] == "https://claude.ai/code/session_01"
+    assert hub["delivery"]["status"] == "claimed"
+
+
+def test_unclaimed_timeout_retries_spawn(c: TestClient, fires: list[dict[str, Any]], env: Any) -> None:
+    """An unclaimed fire older than HUB_SPAWN_UNCLAIMED_SECONDS must not block a retry."""
+    env.setenv("HUB_SPAWN_UNCLAIMED_SECONDS", "60")
+    t = send(c, "grokkapitan", "claude-ragw")
+    assert t["metadata"]["hub"]["spawn"] == "spawned" and len(fires) == 1
+    from app import store
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at=?", (store._ago(120),))
+    got = c.get(f"/tasks/{t['id']}", headers=G("grokkapitan")).json()
+    assert got["metadata"]["hub"]["spawn"] == "spawned" and len(fires) == 2
+    t2 = send(c, "grokkapitan", "claude-ragw")
+    assert t2["metadata"]["hub"]["spawn"] == "active"  # the retry just started; reuse it
+
+
+def test_get_task_shows_unclaimed_status_before_retry_window(
+    c: TestClient, fires: list[dict[str, Any]]
+) -> None:
+    """Before the unclaimed timeout, the sender sees spawned/waiting, not a silent SUBMITTED."""
+    t = send(c, "grokkapitan", "claude-ragw")
+    got = c.get(f"/tasks/{t['id']}", headers=G("grokkapitan")).json()
+    d = got["metadata"]["hub"]["delivery"]
+    assert got["metadata"]["hub"]["spawn"] == "spawned"
+    assert d["status"] == "spawned" and d["claimedBy"] is None
+    assert d["sessionUrl"] == "https://claude.ai/code/session_01"
+    assert d["unclaimedAfterSeconds"] == 180

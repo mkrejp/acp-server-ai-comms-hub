@@ -370,9 +370,12 @@ async def _with_spawn(task: dict) -> dict:
     """Start a Claude run for the task's role when policy allows; report the outcome on the task."""
     if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL):
         return task  # Helm messages never use ordinary auto-spawn, including later updates.
+    previous = (task.get("metadata") or {}).get("hub", {}).get("spawn")
     task, outcome = await run_in_threadpool(spawner.maybe_spawn, task)
     if outcome not in ("disabled", "no_route", "not_ready"):
-        task.setdefault("metadata", {}).setdefault("hub", {})["spawn"] = outcome
+        # A later GetTask that only reuses a live run must not hide a fire this task already got.
+        if not (outcome == "active" and previous in ("spawned", "failed")):
+            task.setdefault("metadata", {}).setdefault("hub", {})["spawn"] = outcome
         _log("spawn.outcome", task=task.get("id"), outcome=outcome)
     return task
 
@@ -496,6 +499,7 @@ async def _rpc(request: Request, target: str | None):
         elif method == "GetTask":
             fleet_acl.guard(who, "a2a.get", "resource", f"a2a:{params.get('id', '')}")
             result = store.get_task(params.get("id", ""), caller, admin, params.get("historyLength"))
+            result = await _with_spawn(result)
         elif method == "ListTasks":
             fleet_acl.guard(who, "a2a.get")
             result = store.list_tasks(
@@ -613,6 +617,7 @@ async def task_get(request: Request):
     fleet_acl.guard(who, "a2a.get", "resource", f"a2a:{request.path_params['task_id']}")
     admin = "admin" in who["scopes"]
     task = await run_in_threadpool(store.get_task, request.path_params["task_id"], who["agent_id"], admin)
+    task = await _with_spawn(task)
     hub = task["metadata"]["hub"]
     if admin and hub["skill"] == helm_wake.SKILL:
         task["inboxCadence"] = await run_in_threadpool(inbox_cadence.get, hub["to"])

@@ -8,6 +8,7 @@ Configuration (all optional; nothing happens unless a role has a route and a tok
     HUB_SPAWN_AGENTS=claude-ragw=grokkapitan,grokragloader,grokcontent
     HUB_SPAWN_MAX_PER_HOUR=6        HUB_SPAWN_MAX_PER_DAY=30
     HUB_SPAWN_ACTIVE_WINDOW_SECONDS=600
+    HUB_SPAWN_UNCLAIMED_SECONDS=180
     HUB_SPAWN_ALIASES=fleetclaude=claude-hook
 
 ALIASES lets tasks addressed to another agent start a role's run: with the line
@@ -136,6 +137,7 @@ def config_summary() -> dict:
         "aliases": aliases(),
         "maxPerHour": max_per_hour(),
         "maxPerDay": max_per_day(),
+        "unclaimedSeconds": store.unclaimed_seconds(),
         "pace": (store.get_pace() or {}).get("pace") if callable(getattr(store, "get_pace", None)) else None,
     }
 
@@ -167,6 +169,9 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
 
     outcome: "spawned", "failed", or a skip reason ("disabled", "no_route", "not_ready",
     "sender_not_allowed", "paused", "active", "budget", "no_token"). Never raises.
+
+    Skip reasons that the sender should see (everything except disabled / no_route /
+    not_ready) are persisted on ``metadata.hub.delivery``.
     """
     try:
         if not enabled():
@@ -180,23 +185,24 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
         if (task.get("status") or {}).get("state") != store.SUBMITTED:
             return task, "not_ready"
         if sender not in allowed_senders(role):
-            return task, "sender_not_allowed"
+            return _noted(task, "sender_not_allowed")
         if role in paused_roles() or target in paused_roles():
-            return task, "paused"
+            return _noted(task, "paused")
         token = (os.environ.get(token_env_name(role)) or "").strip()
         if len(token) < 20:
-            return task, "no_token"
+            return _noted(task, "no_token")
         seq, reason = store.reserve_spawn(
             role,
             task["id"],
             sender,
             active_window=_int_env("HUB_SPAWN_ACTIVE_WINDOW_SECONDS", 600),
+            startup_window=_int_env("HUB_SPAWN_UNCLAIMED_SECONDS", 180),
             max_per_hour=max_per_hour(),
             max_per_day=max_per_day(),
             also=served_by(role)[1:],
         )
         if seq is None:
-            return task, reason
+            return _noted(task, reason)
         text = f"role={role} task={task['id']} context={task.get('contextId', '')}"
         if target != role:
             text += f" to={target}"
@@ -219,3 +225,11 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
     except Exception:  # pragma: no cover - a spawn problem must never break task delivery
         log.exception("spawn error")
         return task, "error"
+
+
+def _noted(task: dict, reason: str) -> tuple[dict, str]:
+    """Persist a skip/outcome the sender can read on GetTask; never raises."""
+    try:
+        return store.record_delivery(task["id"], spawn=reason), reason
+    except Exception:  # pragma: no cover
+        return task, reason
