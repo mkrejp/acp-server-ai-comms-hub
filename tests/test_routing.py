@@ -196,3 +196,126 @@ def test_empty_workers_env_disables_retarget(c: TestClient, fires: list[dict[str
     t = send(c, "grokkapitan", "fleetclaude", "write the vault runbook")
     assert t["metadata"]["hub"]["to"] == "fleetclaude"
     assert fires[0]["url"] == FIRE_HOOK
+
+
+FIRE_DEV2 = "https://api.anthropic.com/v1/claude_code/routines/trig_01DEV2DEV2DEV2DEV2DEV2DE/fire"
+TOKEN_DEV2 = "sk-ant-oat01-dev2-token-xxxxxxxxxxxxxxxx"
+
+
+def test_cursorcoderalpha_without_key_is_skipped_for_claude_dev(
+    c: TestClient, fires: list[dict[str, Any]], env: pytest.MonkeyPatch
+) -> None:
+    """Both developers registered; Cursor kind is not wakeable without HUB_CURSOR_API_KEY."""
+    env.setenv(
+        "HUB_KNOWN_AGENTS",
+        "fleetclaude:claude, claude-hook:claude, claude-dev:claude, "
+        "cursorcoderalpha:cursor, grokkapitan:grok, grokragloader:grok",
+    )
+    from app import store
+    store.ensure_agent("cursorcoderalpha", "cursor")
+    t = send(c, "grokkapitan", "fleetclaude", "write vault runbook v3.2")
+    assert t["metadata"]["hub"]["to"] == "claude-dev"
+    assert fires[0]["url"] == FIRE_DEV
+
+
+def test_busy_developer_loses_to_next_in_pool(
+    c: TestClient, fires: list[dict[str, Any]], env: pytest.MonkeyPatch
+) -> None:
+    """A live lease on claude-dev sends the next work task to the next wakeable id."""
+    env.setenv(
+        "HUB_SPAWN_ROUTES",
+        f"claude-hook={FIRE_HOOK}; claude-dev={FIRE_DEV}; claude-dev2={FIRE_DEV2}",
+    )
+    env.setenv("HUB_SPAWN_TOKEN_CLAUDE_DEV2", TOKEN_DEV2)
+    env.setenv("HUB_SPAWN_WORKERS", "fleetclaude=claude-dev,claude-dev2")
+    env.setenv(
+        "HUB_KNOWN_AGENTS",
+        "fleetclaude:claude, claude-hook:claude, claude-dev:claude, claude-dev2:claude, "
+        "grokkapitan:grok, grokragloader:grok",
+    )
+    from app import store
+    store.ensure_agent("claude-dev2", "claude")
+    first = send(c, "grokkapitan", "fleetclaude", "write vault runbook v3.2")
+    assert first["metadata"]["hub"]["to"] == "claude-dev"
+    c.post(f"/tasks/{first['id']}/claim", headers=G("fleetclaude", "claude-dev"))
+    fires.clear()
+    second = send(c, "grokkapitan", "fleetclaude", "implement the schema change")
+    assert second["metadata"]["hub"]["to"] == "claude-dev2"
+    assert fires[0]["url"] == FIRE_DEV2
+
+
+def test_explicit_assign_to_selects_named_developer(
+    c: TestClient, fires: list[dict[str, Any]], env: pytest.MonkeyPatch
+) -> None:
+    """Sender metadata.assignTo wins over cheapest-first when that id is wakeable."""
+    env.setenv(
+        "HUB_SPAWN_ROUTES",
+        f"claude-hook={FIRE_HOOK}; claude-dev={FIRE_DEV}; claude-dev2={FIRE_DEV2}",
+    )
+    env.setenv("HUB_SPAWN_TOKEN_CLAUDE_DEV2", TOKEN_DEV2)
+    env.setenv("HUB_SPAWN_WORKERS", "fleetclaude=claude-dev,claude-dev2")
+    from app import store
+    store.ensure_agent("claude-dev2", "claude")
+    t = send(
+        c, "grokkapitan", "fleetclaude", "write vault runbook v3.2",
+        assignTo="claude-dev2",
+    )
+    assert t["metadata"]["hub"]["to"] == "claude-dev2"
+    assert fires[0]["url"] == FIRE_DEV2
+
+
+def test_unclaimed_timeout_tries_next_developer(
+    c: TestClient, fires: list[dict[str, Any]], env: pytest.MonkeyPatch
+) -> None:
+    """After PR #42 unclaimed grace, GetTask retargets to the next developer and fires them."""
+    env.setenv(
+        "HUB_SPAWN_ROUTES",
+        f"claude-hook={FIRE_HOOK}; claude-dev={FIRE_DEV}; claude-dev2={FIRE_DEV2}",
+    )
+    env.setenv("HUB_SPAWN_TOKEN_CLAUDE_DEV2", TOKEN_DEV2)
+    env.setenv("HUB_SPAWN_WORKERS", "fleetclaude=claude-dev,claude-dev2")
+    env.setenv("HUB_SPAWN_UNCLAIMED_SECONDS", "60")
+    from app import store
+    store.ensure_agent("claude-dev2", "claude")
+    t = send(c, "grokkapitan", "fleetclaude", "write vault runbook v3.2")
+    assert t["metadata"]["hub"]["to"] == "claude-dev"
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at=? WHERE task_id=?", (store._ago(120), t["id"]))
+    fires.clear()
+    got = c.get(f"/tasks/{t['id']}", headers=G("grokkapitan")).json()
+    hub = got["metadata"]["hub"]
+    assert hub["to"] == "claude-dev2"
+    assert hub["developerTried"] == ["claude-dev"]
+    assert fires[0]["url"] == FIRE_DEV2
+    claimed = c.post(f"/tasks/{t['id']}/claim", headers=G("fleetclaude", "claude-dev2")).json()
+    assert claimed["metadata"]["hub"]["delivery"]["claimedBy"] == "claude-dev2"
+
+
+def test_adding_a_developer_is_config_only(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new id in HUB_SPAWN_WORKERS + registry is enough; routing has no per-id branch."""
+    monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
+    monkeypatch.setenv("HUB_SPAWN_WORKERS", "fleetclaude=newcoder")
+    monkeypatch.setenv(
+        "HUB_SPAWN_ROUTES",
+        f"newcoder={FIRE_DEV}",
+    )
+    monkeypatch.setenv("HUB_SPAWN_TOKEN_NEWCODER", TOKEN_DEV)
+    from app import store
+    store.init()
+    store.ensure_agent("fleetclaude", "claude")
+    store.ensure_agent("newcoder", "claude")
+    dest, kind = routing.resolve_recipient("fleetclaude", "dev", "write a runbook")
+    assert dest == "newcoder" and kind == "worker"
+    assert "newcoder" in routing.pools()["fleetclaude"]
+    assert routing.wakeable("newcoder")
+
+
+def test_developers_roster_endpoint(c: TestClient) -> None:
+    """HookClaudius reads GET /developers; no secrets in the body."""
+    body = c.get("/developers", headers=G("grokkapitan")).json()
+    ids = [row["id"] for row in body["developers"]]
+    assert "claude-dev" in ids
+    assert "cursorcoderalpha" in ids
+    assert body["cursor"]["keyEnv"] == "HUB_CURSOR_API_KEY"
+    assert body["cursor"]["enabled"] is False
+    assert "key" not in body["cursor"]

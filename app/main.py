@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import agent_profile, boarding, boarding_coord, card_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, store
+from . import agent_profile, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -347,6 +347,15 @@ async def agents_list(request: Request):
     return JSONResponse({"agents": store.list_agents()})
 
 
+@endpoint
+async def developers_list(request: Request):
+    """Ordered developer pool for HookClaudius. No secrets."""
+    who = _caller(request)
+    _require(who, "agents:read")
+    fleet_acl.guard(who, "a2a.agents")
+    return JSONResponse({"developers": routing.roster(), "cursor": cursor_wake.config_summary()})
+
+
 # --- JSON-RPC ------------------------------------------------------------------
 
 METHOD_ALIASES = {
@@ -366,13 +375,21 @@ def _rpc_error(rid, code: int, message: str, reason: str | None = None) -> JSONR
     return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": err})
 
 
+def _wake_task(task: dict) -> tuple[dict, str]:
+    """Fire the adapter that matches the recipient's kind (Claude routine or Cursor API)."""
+    dest = ((task.get("metadata") or {}).get("hub") or {}).get("to") or ""
+    if routing.wake_kind(dest) == "cursor":
+        return cursor_wake.maybe_wake(task)
+    return spawner.maybe_spawn(task)
+
+
 async def _with_spawn(task: dict) -> dict:
-    """Start a Claude run for the task's role when policy allows; report the outcome on the task."""
+    """Start a cloud run for the task's developer when policy allows; report the outcome."""
     if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL):
         return task  # Helm messages never use ordinary auto-spawn, including later updates.
     task = await run_in_threadpool(routing.apply_retarget, task)
     previous = (task.get("metadata") or {}).get("hub", {}).get("spawn")
-    task, outcome = await run_in_threadpool(spawner.maybe_spawn, task)
+    task, outcome = await run_in_threadpool(_wake_task, task)
     if outcome not in ("disabled", "no_route", "not_ready"):
         # A later GetTask that only reuses a live run must not hide a fire this task already got.
         if not (outcome == "active" and previous in ("spawned", "failed")):
@@ -423,10 +440,17 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
             _log("task.idempotent", task=existing, by=caller)
             return store.get_task(existing, caller, admin)
     gate = "secret" if secret else gates.detect_gate(skill, meta)
-    dest, kind = routing.resolve_recipient(target, skill, routing.message_text(message))
+    assign = meta.get("assignTo") or meta.get("developer")
+    assign_s = assign.strip().lower() if isinstance(assign, str) else None
+    repo = meta.get("repo")
+    repo_s = repo.strip() if isinstance(repo, str) else None
+    dest, kind = routing.resolve_recipient(
+        target, skill, routing.message_text(message), assign_to=assign_s, repo=repo_s,
+    )
     if dest != target:
         meta["routedFrom"] = target
         meta["route"] = kind
+        meta["developer"] = dest
         _log("task.retarget", frm=target, to=dest, skill=skill or "-")
         target = dest
     task = store.create_task(
@@ -1271,6 +1295,7 @@ async def lifespan(app):
     if spawner.enabled() or spawner.routes():
         _log("spawner", **spawner.config_summary())
         _log("routing", **routing.config_summary())
+        _log("cursor", **cursor_wake.config_summary())
     _log("startup", version=VERSION, db=os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3"))
     loop_task = None
     if dispatch.enabled() and os.environ.get("HUB_DISPATCH_LOOP", "true").lower() != "false":
@@ -1291,6 +1316,7 @@ routes = [
     Route("/.well-known/agent.json", hub_card),  # 0.3 path
     Route("/a2a", rpc_hub, methods=["POST"]),
     Route("/agents", agents_list),
+    Route("/developers", developers_list),
     Route("/agents/{agent_id}/.well-known/agent-card.json", agent_card),
     Route("/agents/{agent_id}/.well-known/agent.json", agent_card),
     Route("/agents/{agent_id}/a2a", rpc_agent, methods=["POST"]),
