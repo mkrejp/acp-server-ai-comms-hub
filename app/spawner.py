@@ -10,7 +10,7 @@ Configuration (all optional; nothing happens unless a role has a route and a tok
     HUB_SPAWN_ACTIVE_WINDOW_SECONDS=600
     HUB_SPAWN_UNCLAIMED_SECONDS=180
     HUB_SPAWN_ALIASES=fleetclaude=claude-hook
-    HUB_SPAWN_WORKERS=fleetclaude=claude-dev; claude-hook=claude-dev
+    HUB_SPAWN_WORKERS=fleetclaude=claude-dev,cursorcoderalpha; claude-hook=claude-dev,cursorcoderalpha
     HUB_LEASE_STALE_SECONDS=900
 
 ALIASES lets tasks addressed to another agent start a role's run: with the line
@@ -138,8 +138,8 @@ def allowed_senders(role: str) -> set[str]:
     try:
         from . import routing
         inherited: set[str] = set()
-        for src, dst in routing.workers().items():
-            if dst == role:
+        for src, dests in routing.pools().items():
+            if role in dests:
                 inherited |= _own_senders(src) | _own_senders(aliases().get(src, src))
         return inherited
     except Exception:  # pragma: no cover
@@ -155,6 +155,7 @@ def config_summary() -> dict:
         "roles": {role: {"token": bool(os.environ.get(token_env_name(role))), "senders": sorted(allowed_senders(role))} for role in r},
         "aliases": aliases(),
         "workers": routing.workers(),
+        "pools": routing.pools(),
         "maxPerHour": max_per_hour(),
         "maxPerDay": max_per_day(),
         "unclaimedSeconds": store.unclaimed_seconds(),

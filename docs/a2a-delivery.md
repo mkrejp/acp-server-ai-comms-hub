@@ -4,7 +4,8 @@ How a task gets from a sender (usually a Grok bot) to a receiver (usually a Clau
 see that the handoff actually happened. Approved contract for Grok bots and Claude roles; the hub enforces it.
 
 Related: [Claude spawning](../README.md#claude-roles-and-spawning), [dispatch](dispatch.md),
-[HookClaudius](claude-roles/claude-hook.md), [claude-dev](claude-roles/claude-dev.md).
+[HookClaudius](claude-roles/claude-hook.md), [claude-dev](claude-roles/claude-dev.md),
+[cursorcoderalpha](cursor-roles/cursorcoderalpha.md).
 
 ## What "handed over" means
 
@@ -16,7 +17,7 @@ A task addressed to a spawnable role (`claude-*`, or `fleetclaude` via `HUB_SPAW
 
 Silent `SUBMITTED` with nobody running is a bug. The hub must spawn, retry, or mark the task unclaimed.
 
-## Dispatcher vs cloud worker (no laptop)
+## Dispatcher vs cloud developers (heterogeneous team, no laptop)
 
 Work sent to `fleetclaude` / `claude-hook` must not wait for Marek's laptop or for a Claude chat that only
 runs while that session is open (`Claude/marek-chat-*`).
@@ -26,24 +27,52 @@ The hub **classifies** each new task (and each reply that returns it to `SUBMITT
 | Kind | How | Who |
 | --- | --- | --- |
 | Dispatcher | `skill` in `status`, `question`, `ping`, `claude-sync`, … or a short question with no work verbs | stays on `fleetclaude`; HookClaudius wakes |
-| Worker | `skill` in `code`, `dev`, `docs`, `review`, `runbook`, … or anything else (the default) | retargeted to `claude-dev` when that agent is registered; that role's Claude Code routine fires **in the cloud** |
+| Worker | `skill` in `code`, `dev`, `docs`, `review`, `runbook`, … or anything else (the default) | retargeted to a **developer in the pool** |
 
-Override: send `skill=status` to keep a question on the dispatcher; send `skill=code` / `dev` to force the
-worker. `metadata.hub.routedFrom` is the original intake identity; `hub.to` is who owns it after routing.
-`delivery.claimedBy` is the worker role (`claude-dev`), not a laptop tag.
+Override: `skill=status` keeps a question on the dispatcher; `skill=code` / `dev` forces a worker.
+`metadata.assignTo` / `metadata.developer` names an explicit developer (still must be registered and
+wakeable). Direct send to a pool id (`claude-dev`, `cursorcoderalpha`) stays there. `hub.routedFrom` is
+the intake identity; `hub.to` / `hub.developer` is who owns it; `developerTried` is the fallback trail.
+`delivery.claimedBy` is the developer role, not a laptop tag.
 
-A `claude-sync` CLAIM is **not** a hub lock. HookClaudius and `claude-dev` ignore `Claude/marek-chat-*` and any
-CLAIM with no `[UPDATE]` in 6 hours. Only a **live hub lease** (and a heartbeat within
-`HUB_LEASE_STALE_SECONDS`, default 900) means someone is actually running. A stale WORKING lease can be
-claimed by the recipient; it does not keep the role `active` for spawn.
+### Pool and pick (config-only to add someone)
 
-`HUB_SPAWN_WORKERS` defaults to `fleetclaude=claude-dev; claude-hook=claude-dev`. Set it empty to disable
-retargeting. Until `claude-dev` is registered, intake stays on HookClaudius (who must forward or fail, never
-ask "existing chat vs new run"). Setup: [claude-dev.md](claude-roles/claude-dev.md).
+`HUB_SPAWN_WORKERS` defaults to `fleetclaude=claude-dev,cursorcoderalpha; claude-hook=claude-dev,cursorcoderalpha`.
+List order is the **cost tier** (cheapest first). Empty string disables retargeting.
 
-This path is a Claude Code scheduled task, the same cheap idle-until-fired mechanism as `claude-ragw`. Spawning
-Cursor/Grok Build cloud agents is not wired; it would need a Cursor API credential on Railway, which this repo
-does not invent.
+Optional overlays, still env-only:
+
+```
+HUB_DEVELOPERS=claude-dev=kind=claude,tier=1,skills=code|dev|docs|runbook; cursorcoderalpha=kind=cursor,tier=2,skills=code|dev|review,repos=https://github.com/mkrejp/acp-server-ai-comms-hub
+```
+
+To add a future developer: register the agent (`HUB_KNOWN_AGENTS` / `POST /admin/agents`, with `kind`),
+append its id to the pool list, set the wake credential for that kind. No hub code change.
+`GET /developers` is the roster HookClaudius reads (id, kind, tier, skills, repos, busy, wakeable).
+
+Pick, in order:
+
+1. Explicit `assignTo` / `developer` if registered and wakeable.
+2. Pool members that are **registered**, **wakeable**, and match optional skills/repos.
+3. Prefer **not busy** (live non-stale WORKING lease). If everyone is busy, still assign the cheapest
+   so the work queues rather than bouncing to Marek.
+4. Skip a member the hub cannot start: Claude without a fire route+token, Cursor without `HUB_CURSOR_API_KEY`.
+
+Until nobody in the pool is wakeable, intake stays on HookClaudius, who must forward or fail — never
+ask "existing chat vs new run" or "which agent".
+
+### Cursor kind (launched from the hub)
+
+Marek 2026-12-14: "budeme spoustet rovnou z hubu". `app/cursor_wake.py` calls the official API
+(`POST https://api.cursor.com/v1/agents`, follow-up `POST /v1/agents/{id}/runs`). Disabled by default.
+Env var Marek sets on Railway: **`HUB_CURSOR_API_KEY`**. Optional `HUB_CURSOR_REPO`, `HUB_CURSOR_MCP_URL`,
+`HUB_CURSOR_MCP_TOKEN`. Setup: [cursorcoderalpha.md](cursor-roles/cursorcoderalpha.md).
+
+Claude kind still uses the scheduled-task fire ([claude-dev.md](claude-roles/claude-dev.md)).
+
+A `claude-sync` CLAIM is **not** a hub lock. Developers ignore `Claude/marek-chat-*` and any CLAIM with
+no `[UPDATE]` in 6 hours. Only a **live hub lease** (heartbeat within `HUB_LEASE_STALE_SECONDS`, default
+900) means someone is actually running.
 
 ## When the hub starts a run
 
@@ -89,14 +118,15 @@ stop, set `INPUT_REQUIRED` / `COMPLETED` / `FAILED` so the lease is released and
 
 ## Unclaimed timeout and notify
 
-If nobody claims within `HUB_SPAWN_UNCLAIMED_SECONDS`:
+If nobody claims within `HUB_SPAWN_UNCLAIMED_SECONDS` (or the spawn itself failed / had no token / no route):
 
-- The next `GetTask` / `/tasks/{id}` (sender poll) retries the fire, subject to caps. Duplicate fires for the
-  same in-flight run are still prevented by startup grace and live leases.
-- Dispatch (when `HUB_DISPATCH_ENABLED=true` and not dry-run) also retries on its tick, then backs off
-  3/9/27 min and dead-letters. Dead-letter marks the waking role failing and sends one summary task to
-  `grokkapitan` (`skill=dispatch-escalation`). That is the existing notify path; the hub still does not push
-  to the original sender.
+- The next `GetTask` / `/tasks/{id}` **advances the pool**: retarget to the next wakeable developer and fire
+  that kind. Already-tried ids stay on `hub.developerTried`.
+- If the pool is exhausted, the task stays on the last developer. Dispatch (when enabled and not dry-run)
+  retries, backs off 3/9/27 min, then dead-letters: one summary task to `grokkapitan`
+  (`skill=dispatch-escalation`). The hub still does not push to the original sender.
+- Duplicate fires for the same in-flight run of **that** developer are still prevented by startup grace
+  and live leases.
 
 No new Railway env is required. Optional: lower `HUB_SPAWN_UNCLAIMED_SECONDS` if 180 s of startup is too long,
 or enable dispatch with `HUB_DISPATCH_DRY_RUN=false` so retries happen without the sender polling.
@@ -115,8 +145,10 @@ or enable dispatch with `HUB_DISPATCH_DRY_RUN=false` so retries happen without t
 1. Claim the fired task (and the rest of the inbox) before asking questions.
 2. `INPUT_REQUIRED` ends the run. A later reply starts a **new** run; do not hold a lease after you stop.
 3. Do not send a task back to `fleetclaude` / `claude-hook` (that would wake you again).
-4. HookClaudius: never wait on a laptop CLAIM; forward real work to `claude-dev`.
-5. `claude-dev`: do the work in the cloud run; heartbeat on long steps; ignore stale board CLAIMs.
+4. HookClaudius: never wait on a laptop CLAIM; pick a developer from `GET /developers` (cheapest idle
+   wakeable, or the sender's `assignTo`); never ask Marek which chat.
+5. Developers (`claude-dev`, `cursorcoderalpha`, …): do the work in the cloud run; claim promptly
+   (that is the ACK); heartbeat on long steps; ignore stale board CLAIMs.
 
 The saved prompts in [`claude-roles/`](claude-roles/) are the Claude-side copy of this. The MCP tools
 (`a2a_send`, `a2a_claim`, `a2a_inbox`) live in **mcpserv-dev-lodge**; they should pass `hub.delivery` through

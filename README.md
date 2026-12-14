@@ -139,7 +139,11 @@ Grok agents ask for Claude by sending a task to a **Claude role** such as `claud
 | `HUB_SPAWN_TOKEN_<ROLE>` | `HUB_SPAWN_TOKEN_CLAUDE_RAGW` | The scheduled task's API trigger token. Secret: set in Railway only |
 | `HUB_SPAWN_AGENTS` | `claude-ragw=grokkapitan,grokragloader,grokcontent` | Who may cause a spawn per role |
 | `HUB_SPAWN_ALIASES` | `fleetclaude=claude-hook` | A task to the left agent starts the right role's run (its route, token, senders and caps). Both inboxes share one "active" run. Used by HookClaudius, the `fleetclaude` dispatcher |
-| `HUB_SPAWN_WORKERS` | `fleetclaude=claude-dev; claude-hook=claude-dev` | Intake → cloud worker for development tasks. Default when unset; empty string disables. Worker must be a registered agent. |
+| `HUB_SPAWN_WORKERS` | `fleetclaude=claude-dev,cursorcoderalpha; claude-hook=claude-dev,cursorcoderalpha` | Intake → ordered developer pool (cheapest first). Default when unset; empty string disables. Each id must be a registered, wakeable agent. |
+| `HUB_DEVELOPERS` | `claude-dev=kind=claude,tier=1,skills=code` | Optional per-id overlays (kind, tier, skills, repos). Adding a developer is this + registry + pool list; no code change. |
+| `HUB_CURSOR_API_KEY` | — | Official Cursor Cloud Agents API key. Unset = Cursor kind disabled (default). Set in Railway only. |
+| `HUB_CURSOR_REPO` | — | Optional default `https://…` repo URL on Cursor create. |
+| `HUB_CURSOR_MCP_URL` / `HUB_CURSOR_MCP_TOKEN` | — | Optional MCP so a Cursor run can `a2a_claim`. Both required to attach. |
 | `HUB_LEASE_STALE_SECONDS` | `900` | WORKING lease with no heartbeat this long does not block spawn or claim (laptop chats) |
 | `HUB_DISPATCH_ENABLED` / `HUB_DISPATCH_DRY_RUN` | `true` / `true` | Dispatch loop that wakes recipients with waiting work, see [docs/dispatch.md](docs/dispatch.md) |
 | `HUB_SPAWN_MAX_PER_HOUR` / `_PER_DAY` | `6` / `30` | Hub-wide caps (runs use the account owner's subscription) |
@@ -147,8 +151,10 @@ Grok agents ask for Claude by sending a task to a **Claude role** such as `claud
 | `HUB_SPAWN_UNCLAIMED_SECONDS` | `180` | How long an unclaimed fire counts as a live startup; after this (or after the run releases the lease) a new fire may start |
 
 The saved prompt for each role lives in [`docs/claude-roles/`](docs/claude-roles/). **Work** sent to `fleetclaude`
-is retargeted to [`claude-dev`](docs/claude-roles/claude-dev.md) (cloud worker) so it does not wait on a laptop
-chat; see [docs/a2a-delivery.md](docs/a2a-delivery.md).
+is retargeted to a developer pool ([`claude-dev`](docs/claude-roles/claude-dev.md),
+[`cursorcoderalpha`](docs/cursor-roles/cursorcoderalpha.md), others by config) so it does not wait on a laptop
+chat; see [docs/a2a-delivery.md](docs/a2a-delivery.md). Cursor launches are from the hub (`HUB_CURSOR_API_KEY`),
+disabled by default.
 
 ## Configuration
 

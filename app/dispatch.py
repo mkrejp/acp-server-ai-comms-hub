@@ -18,8 +18,8 @@ recipient has not answered it yet (the last message is not from the recipient: t
 the recipient is not paused, and the pace allows it (STOP and STAND BY: only Marek's own tasks).
 Attempts back off 3/9/27 min; after 4 the task is dead-lettered and shows red in
 /admin/dispatch/status for Helm. One wake per agent per coalescing window covers all its due tasks.
-Claude roles (and fleetclaude through its alias, HookClaudius) are woken through the spawner, so
-their tokens and caps stay where they are; Grok agents through the gateway, which keeps the secrets.
+Claude roles (and fleetclaude through its alias, HookClaudius) are woken through the spawner; Cursor-kind
+developers through the hub's Cursor API adapter (`HUB_CURSOR_API_KEY`); Grok agents through the gateway.
 """
 
 from __future__ import annotations
@@ -129,7 +129,7 @@ def _fleet_day_cap(pace_name: str = "half") -> int:
 # Without HUB_DISPATCH_WAKE_TARGETS nothing changes against before the digest work: Claude roles go through the
 # spawner, everyone else through the gateway. The map Marek decided on is in docs/dispatch.md and is switched on
 # by setting the env variable, not by deploying this code.
-DEFAULT_WAKE_TARGETS = "claude-*=spawner; fleetclaude=spawner; *=gateway"
+DEFAULT_WAKE_TARGETS = "claude-*=spawner; fleetclaude=spawner; cursorcoderalpha=cursor; *=gateway"
 DIGEST_WINDOW = {"full": 30, "half": 30}  # minutes; every other pace: 180
 DIGEST_MAX_ITEMS = 50
 DIGEST_KEY = "dispatch_digest"
@@ -155,7 +155,7 @@ def _valid_target(target: str) -> bool:
         first, _, second = target.partition(">")
         return first.strip() in ("spawner", "gateway") and second.strip() in ("spawner", "gateway") \
             and first.strip() != second.strip()
-    return target in ("spawner", "gateway", "none") or (target.startswith("digest:") and len(target) > 7)
+    return target in ("spawner", "gateway", "cursor", "none") or (target.startswith("digest:") and len(target) > 7)
 
 
 def _target_raw(agent_id: str) -> str:
@@ -185,7 +185,13 @@ def fallback_of(agent_id: str) -> str | None:
 
 
 def kind_of(agent_id: str) -> str:
-    """The agent's wake target: 'spawner', 'gateway', 'digest:<lead>' or 'none'."""
+    """The agent's wake target: 'spawner', 'cursor', 'gateway', 'digest:<lead>' or 'none'."""
+    try:
+        agent = store.get_agent(agent_id)
+    except Exception:  # pragma: no cover
+        agent = None
+    if agent and (agent.get("kind") or "") == "cursor":
+        return "cursor"
     return target_of(agent_id)
 
 
@@ -463,18 +469,25 @@ def report(agent: str, task_ids: list[str], result: str, detail: str = "", now: 
 # --- waking a Claude role --------------------------------------------------------
 
 def wake_claude(agent: str, task_ids: list[str]) -> dict:
-    """Start (or reuse) the agent's Claude run through the spawner. Never fires twice for one run."""
-    if kind_of(agent) != "spawner":
+    """Start (or reuse) the agent's cloud run. Claude via spawner; Cursor via hub adapter."""
+    kind = kind_of(agent)
+    if kind not in ("spawner", "cursor"):
         return {"agent": agent, "outcome": "no_route"}
+    from . import cursor_wake, routing
     for task_id in task_ids:
         try:
             with store.connect() as conn:
                 task = store._task_dict(conn, store._load(conn, task_id))
         except store.HubError:
             continue
-        if (task.get("metadata") or {}).get("hub", {}).get("to") != agent:
+        task = routing.apply_retarget(task)
+        dest = (task.get("metadata") or {}).get("hub", {}).get("to")
+        if dest != agent:
             continue
-        _, outcome = spawner.maybe_spawn(task)
+        if kind == "cursor" or routing.wake_kind(dest) == "cursor":
+            _, outcome = cursor_wake.maybe_wake(task)
+        else:
+            _, outcome = spawner.maybe_spawn(task)
         if outcome in ("spawned", "active"):
             return {"agent": agent, "task": task_id, "outcome": outcome, "result": "woke"}
         if outcome in ("not_ready",):
@@ -716,7 +729,7 @@ SPAWN_SKIPS = {"disabled", "paused", "no_token", "budget", "sender_not_allowed",
 
 
 def _wake_target(target: str, agent: str, tasks: list[str], attempt: int) -> tuple[str, str]:
-    if target == "spawner":
+    if target in ("spawner", "cursor"):
         out = wake_claude(agent, tasks)
         return out.get("result", "no_route"), out.get("outcome", "")
     return wake_via_gateway(agent, tasks, attempt), "gateway"

@@ -965,6 +965,10 @@ def _task_dict(conn: sqlite3.Connection, t: sqlite3.Row, history_length: int | N
     if meta.get("routedFrom"):
         hub["routedFrom"] = meta["routedFrom"]
         hub["route"] = meta.get("route") or "worker"
+    if meta.get("developer"):
+        hub["developer"] = meta["developer"]
+    if meta.get("developerTried"):
+        hub["developerTried"] = meta["developerTried"]
     return {
         "id": t["id"],
         "contextId": t["context_id"],
@@ -1175,7 +1179,26 @@ def _lease_stale(task: sqlite3.Row, ts: str) -> bool:
     return task["updated_at"] <= _ago(stale)
 
 
-def retarget(task_id: str, new_to: str, *, routed_from: str) -> dict:
+def developer_busy(agent_id: str) -> bool:
+    """True when ``agent_id`` holds a live (non-stale) WORKING lease on any task."""
+    ident = (agent_id or "").strip().lower()
+    if not ident:
+        return False
+    with connect() as conn:
+        ts = now()
+        stale = lease_stale_seconds()
+        cutoff = _ago(stale) if stale else ts
+        row = conn.execute(
+            """SELECT 1 FROM tasks
+               WHERE to_agent=? AND state=? AND lease_until IS NOT NULL AND lease_until>=?
+                 AND (?=0 OR updated_at>?)
+               LIMIT 1""",
+            (ident, WORKING, ts, stale, cutoff),
+        ).fetchone()
+        return bool(row)
+
+
+def retarget(task_id: str, new_to: str, *, routed_from: str, tried: list[str] | None = None) -> dict:
     """Move a SUBMITTED (or stale WORKING) task to a cloud worker. Same task id."""
     with tx() as conn:
         ts = now()
@@ -1190,6 +1213,13 @@ def retarget(task_id: str, new_to: str, *, routed_from: str) -> dict:
         meta = json.loads(t["metadata_json"])
         meta["routedFrom"] = meta.get("routedFrom") or routed_from
         meta["route"] = "worker"
+        meta["developer"] = new_to
+        if tried:
+            meta["developerTried"] = list(dict.fromkeys(tried))
+        delivery = meta.get("delivery") if isinstance(meta.get("delivery"), dict) else {}
+        for key in ("spawn", "sessionUrl", "sessionId", "spawnedAt"):
+            delivery.pop(key, None)
+        meta["delivery"] = delivery
         release = t["state"] == WORKING
         conn.execute(
             """UPDATE tasks SET to_agent=?, metadata_json=?, updated_at=?,
@@ -1200,7 +1230,7 @@ def retarget(task_id: str, new_to: str, *, routed_from: str) -> dict:
             (new_to, json.dumps(meta), ts, release, SUBMITTED, release, release, task_id),
         )
         _event(conn, task_id, "hub", "retargeted", {"from": t["to_agent"], "to": new_to, "route": "worker",
-                                                    "releasedStaleLease": release})
+                                                    "releasedStaleLease": release, "tried": tried or []})
         return _task_dict(conn, _load(conn, task_id))
 
 
