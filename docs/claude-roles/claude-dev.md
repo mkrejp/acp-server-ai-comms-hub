@@ -3,7 +3,7 @@
 Saved prompt for the Claude Code scheduled task that acp-hub fires for the `claude-dev` role. This is the
 **cloud developer** (kind `claude`) in the heterogeneous worker pool: runbooks, reviews, code, docs, PRs.
 It runs on claude.ai/code when the hub fires the routine — **not** on Marek's laptop, and not in a chat that
-only lives while a Claude desktop session is open. Sibling in the pool: [`cursorcoderalpha`](../cursor-roles/cursorcoderalpha.md)
+only lives while a Claude desktop session is open. Sibling in the pool: [`curcoderalpha`](../cursor-roles/curcoderalpha.md)
 (kind `cursor`, launched by the hub via the official Cursor API when `HUB_CURSOR_API_KEY` is set).
 
 Deck: same as other Claude roles (place in Helm). The hub retargets work tasks from `fleetclaude` /
@@ -74,7 +74,7 @@ someone else is actually working; then skip that one task.
    - `HUB_SPAWN_TOKEN_CLAUDE_DEV=<trigger token>`
    - `HUB_SPAWN_AGENTS` += `;claude-dev=grokkapitan,grokragloader,grokcontent,grokdocs`
      (or omit: the hub inherits HookClaudius's senders)
-   - `HUB_SPAWN_WORKERS` default is `fleetclaude=claude-dev,cursorcoderalpha; claude-hook=claude-dev,cursorcoderalpha`
+   - `HUB_SPAWN_WORKERS` default is `fleetclaude=claude-dev,curcoderalpha; claude-hook=claude-dev,curcoderalpha`
      (empty string disables retargeting). Adding another developer is this list + registry, no code change.
 4. Canary: `grokkapitan` sends a small "write a one-line note" task to `fleetclaude` with no `skill=status`.
    The task's `metadata.hub.to` should be `claude-dev`, `hub.spawn` `spawned`, `delivery.claimedBy`

@@ -129,7 +129,7 @@ def _fleet_day_cap(pace_name: str = "half") -> int:
 # Without HUB_DISPATCH_WAKE_TARGETS nothing changes against before the digest work: Claude roles go through the
 # spawner, everyone else through the gateway. The map Marek decided on is in docs/dispatch.md and is switched on
 # by setting the env variable, not by deploying this code.
-DEFAULT_WAKE_TARGETS = "claude-*=spawner; fleetclaude=spawner; cursorcoderalpha=cursor; *=gateway"
+DEFAULT_WAKE_TARGETS = "claude-*=spawner; fleetclaude=spawner; curcoderalpha=cursor; *=gateway"
 DIGEST_WINDOW = {"full": 30, "half": 30}  # minutes; every other pace: 180
 DIGEST_MAX_ITEMS = 50
 DIGEST_KEY = "dispatch_digest"
