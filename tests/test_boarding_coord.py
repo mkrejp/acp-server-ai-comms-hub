@@ -27,7 +27,8 @@ def _env(monkeypatch, tmp_path, **extra):
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://hub.example")
     monkeypatch.delenv("FLEET_ACL_MODE", raising=False)
     for k in ("HUB_DECKS_ENABLED", "HUB_BOARDING_ENABLED", "HUB_BOARDING_LLM_KEY", "HUB_BOARDING_LLM_BASE_URL",
-              "HUB_BOARDING_LLM_MODEL", "HUB_BOARDING_SENDERS", "HUB_BOARDING_DAY_CAP",
+              "HUB_BOARDING_LLM_MODEL", "HUB_BOARDING_LLM_FALLBACK_MODEL", "HUB_BOARDING_LLM_FALLBACK_BASE_URL",
+              "HUB_BOARDING_LLM_FALLBACK_KEY", "HUB_BOARDING_SENDERS", "HUB_BOARDING_DAY_CAP",
               "HUB_BOARDING_HOUR_CAP"):
         monkeypatch.delenv(k, raising=False)
     for k, v in extra.items():
@@ -226,8 +227,7 @@ def test_valid_plan_normalises_and_hash_is_stable():
     assert [s["op"] for s in plan["steps"]] == ["place_agent", "manual_step", "verify"]
     assert "context" not in plan["steps"][0]  # null optional field dropped
     assert coord.plan_sha(plan) == coord.plan_sha(json.loads(json.dumps(plan)))
-    schema = coord.output_schema()
-    assert schema["additionalProperties"] is False and len(schema["properties"]["steps"]["items"]["anyOf"]) == 10
+    assert coord.output_schema()["required"] == ["summary_for_human", "steps"]
 
 
 # --- Part B: propose, approve, execute -------------------------------------------------------
@@ -632,3 +632,352 @@ def test_provider_400_in_a_list_body_names_the_field_but_not_the_text():
     # A message that does not match the strict patterns adds nothing.
     other = io.BytesIO(json.dumps([{"error": {"status": "INVALID_ARGUMENT", "message": "secret words here"}}]).encode())
     assert coord._diagnose(HTTPError("u", 400, "x", {}, other)) == "kind=HTTPError status=400 code=INVALID_ARGUMENT"
+
+
+# --- flat schema, blank-field cleanup, fallback provider ---------------------------------------
+
+def _walk(node):
+    yield node
+    if isinstance(node, dict):
+        for v in node.values():
+            yield from _walk(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _walk(v)
+
+
+def test_output_schema_is_flat_and_derived_from_the_vocabulary():
+    schema = coord.output_schema()
+    banned = {"anyOf", "oneOf", "allOf", "not", "additionalProperties", "maxItems", "minItems", "strict",
+              "nullable", "$ref", "$defs", "definitions"}
+    for node in _walk(schema):
+        if isinstance(node, dict):
+            assert not banned & set(node), banned & set(node)
+            assert not isinstance(node.get("type"), list)  # no union types such as ["string", "null"]
+            assert node.get("type") != "null" and None not in node.values()
+    step = schema["properties"]["steps"]["items"]
+    assert step["required"] == ["op"]
+    props = step["properties"]
+    assert props["op"] == {"type": "string", "enum": sorted(coord.VOCABULARY)}
+    every_field = {f for req, opt in coord.VOCABULARY.values() for f in req | opt}
+    assert set(props) == every_field | {"op"}
+    assert props["checks"] == {"type": "array", "items": {"type": "string", "enum": sorted(boarding.CHECK_IDS)}}
+    assert all(props[f] == {"type": "string"} for f in every_field - {"checks"})
+
+
+def test_provider_request_sends_the_flat_schema_without_strict(monkeypatch):
+    sent = {}
+
+    class Opener:
+        def open(self, request, timeout):
+            sent.update(json.loads(request.data))
+            sent["_url"] = request.full_url
+            raise OSError("stop here")
+
+    monkeypatch.setenv("HUB_BOARDING_LLM_KEY", "mock-only")
+    monkeypatch.setenv("HUB_BOARDING_LLM_BASE_URL", "https://llm.example/v1")
+    monkeypatch.setenv("HUB_BOARDING_LLM_MODEL", "m")
+    monkeypatch.setattr(coord, "build_opener", lambda *a, **k: Opener())
+    with pytest.raises(OSError):
+        coord._generate("context")
+    js = sent["response_format"]["json_schema"]
+    assert "strict" not in js and js["schema"] == coord.output_schema() and sent["model"] == "m"
+
+
+def test_valid_flat_response_produces_a_plan():
+    flat = {"summary_for_human": "Pause newbie.", "steps": [
+        {"op": "pause_agent", "agent": "newbie", "deck": None, "role": "", "context": None, "checks": None,
+         "id": "", "display_name": "", "kind": "", "owner": None, "title": None, "detail": ""}]}
+    assert coord.validate_plan(flat)["steps"] == [{"op": "pause_agent", "agent": "newbie"}]
+
+
+def test_blank_foreign_and_optional_fields_are_dropped_but_not_required_ones():
+    ok = coord.validate_plan({"summary_for_human": "x", "steps": [
+        {"op": "place_agent", "agent": "newbie", "deck": "commsbridge", "role": "", "context": None, "owner": "",
+         "checks": None}]})
+    assert ok["steps"] == [{"op": "place_agent", "agent": "newbie", "deck": "commsbridge"}]
+    for bad_step in (
+        {"op": "pause_agent", "agent": ""},                       # blank required field still fails
+        {"op": "verify", "agent": "newbie", "checks": None},      # required checks missing
+        {"op": "manual_step", "owner": "human", "title": "t", "detail": ""},
+    ):
+        with pytest.raises(coord.PlanError):
+            coord.validate_plan({"summary_for_human": "x", "steps": [bad_step]})
+
+
+@pytest.mark.parametrize("foreign", [
+    {"deck": "commsbridge"}, {"role": "Scribe"}, {"checks": ["deck"]}, {"owner": "human"}, {"title": "x"},
+    {"id": "other"}, {"kind": "claude"}, {"context": "text"}, {"invented": "x"}, {"invented": 0}, {"deck": False},
+])
+def test_non_empty_foreign_field_rejects_the_whole_plan(foreign):
+    plan = {"summary_for_human": "x", "steps": [
+        {"op": "verify", "agent": "newbie", "checks": []}, {"op": "pause_agent", "agent": "newbie", **foreign}]}
+    with pytest.raises(coord.PlanError):
+        coord.validate_plan(plan)
+
+
+ONBOARD = {"summary_for_human": "Register ClaudeFirstOfficer on CommsBridge and verify it.", "steps": [
+    {"op": "register_agent", "id": "claude-firstofficer", "display_name": "ClaudeFirstOfficer", "kind": "claude",
+     "deck": "commsbridge", "role": "First officer", "context": "Reviews plans for the deck.",
+     "agent": None, "checks": None, "owner": "", "title": "", "detail": None},
+    {"op": "manual_step", "owner": "human", "title": "Mint the gateway token",
+     "detail": "Set MCP_TOKEN_CLAUDE_FIRSTOFFICER_HASH and MCP_TOKEN_CLAUDE_FIRSTOFFICER_ISSUED_AT.",
+     "id": None, "deck": ""},
+    {"op": "verify", "agent": "claude-firstofficer", "checks": [], "deck": None, "role": ""},
+]}
+
+
+def test_onboarding_plan_for_a_brand_new_agent(coord_client):
+    c = coord_client
+    c.fake.outputs.append(ONBOARD)
+    ask(c, text="Onboard claude-firstofficer (ClaudeFirstOfficer, kind claude) into CommsBridge")
+    (plan,) = plans(c)
+    assert [s["op"] for s in plan["steps"]] == ["register_agent", "manual_step", "verify"]
+    assert plan["steps"][0] == {"op": "register_agent", "id": "claude-firstofficer",
+                                "display_name": "ClaudeFirstOfficer", "kind": "claude", "deck": "commsbridge",
+                                "role": "First officer", "context": "Reviews plans for the deck."}
+    assert plan["steps"][2] == {"op": "verify", "agent": "claude-firstofficer", "checks": []}
+    assert approve(c, plan).status_code == 200
+    assert store.get_agent("claude-firstofficer")["kind"] == "claude"
+    assert plans(c, "executed")
+
+
+# --- fallback provider ------------------------------------------------------------------------
+
+@pytest.fixture()
+def fb_client(coord_client, monkeypatch):
+    c = coord_client
+    monkeypatch.setenv("HUB_BOARDING_LLM_FALLBACK_MODEL", "fallback-model")
+    monkeypatch.setenv("HUB_BOARDING_LLM_FALLBACK_BASE_URL", "https://fallback.example/v1")
+    monkeypatch.setenv("HUB_BOARDING_LLM_FALLBACK_KEY", "fb-mock-only")
+    c.fallback = FakeModel()
+    monkeypatch.setattr(coord, "_generate_fallback", c.fallback)
+    return c
+
+
+def _http_400(body=None):
+    import io
+    from urllib.error import HTTPError
+
+    return HTTPError("https://llm.example/v1/chat/completions", 400, "Bad Request", {},
+                     io.BytesIO(json.dumps(body or {"error": {"status": "INVALID_ARGUMENT"}}).encode()))
+
+
+def _attempts():
+    with store.connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT model, outcome, usage_json FROM boarding_attempts ORDER BY seq")]
+
+
+def test_primary_400_falls_back_and_succeeds(fb_client):
+    c = fb_client
+    c.fake.outputs.append(_http_400())
+    c.fallback.outputs.append(PLACE)
+    task = ask(c)
+    assert len(c.fake.calls) == 1 and len(c.fallback.calls) == 1 and len(plans(c)) == 1
+    (row,) = _attempts()
+    usage = json.loads(row["usage_json"])
+    assert row["model"] == "fallback-model" and row["outcome"] == "proposed"
+    assert usage["calls"] == 2 and usage["provider"] == "fallback" and usage["total_tokens"] == 120
+    with store.connect() as conn:
+        payload = json.loads(conn.execute("SELECT payload_json FROM events WHERE task_id=? AND "
+                                          "type='boarding.checkpoint'", (task["id"],)).fetchone()[0])
+    assert payload["model"] == "fallback-model" and payload["usage"]["calls"] == 2
+    # The attempt counts once against every cap.
+    assert c.get("/admin/boarding/status", headers=H(ADMIN)).json()["usedLast24h"] == 1
+
+
+def test_primary_invalid_json_falls_back(fb_client):
+    c = fb_client
+    c.fake.outputs.append(json.JSONDecodeError("bad", "{", 1))
+    c.fallback.outputs.append(PLACE)
+    ask(c)
+    assert len(c.fallback.calls) == 1 and len(plans(c)) == 1
+
+
+def test_invalid_plan_from_primary_falls_back(fb_client):
+    c = fb_client
+    c.fake.outputs.append({"summary_for_human": "x", "steps": [{"op": "pause_agent", "agent": "newbie", "deck": "x"}]})
+    c.fallback.outputs.append(PLACE)
+    ask(c)
+    assert len(c.fake.calls) == 1 and len(c.fallback.calls) == 1 and len(plans(c)) == 1
+    assert _attempts()[0]["model"] == "fallback-model"
+
+
+def test_both_providers_failing_is_one_attempt_with_two_calls(fb_client):
+    c = fb_client
+    c.fake.outputs += [_http_400(), _http_400()]
+    c.fallback.outputs += [{"summary_for_human": "x", "steps": [{"op": "deploy", "agent": "newbie"}]}] * 2
+    task = ask(c)
+    assert len(c.fake.calls) == 1 and len(c.fallback.calls) == 1 and plans(c) == []
+    assert task_state(c, task) == store.INPUT_REQUIRED
+    (row,) = _attempts()
+    assert row["outcome"] == "invalid" and json.loads(row["usage_json"])["calls"] == 2
+    ask(c, text="again", taskId=task["id"])      # next attempt: again at most one fallback call
+    assert len(c.fake.calls) == 2 and len(c.fallback.calls) == 2
+    assert [r["outcome"] for r in _attempts()] == ["invalid", "invalid"]
+
+
+def test_secret_in_primary_output_does_not_fall_back(fb_client):
+    c = fb_client
+    c.fake.outputs.append({"summary_for_human": "Use token: supersecretvalue123", "steps": []})
+    c.fallback.outputs.append(PLACE)
+    task = ask(c)
+    assert len(c.fallback.calls) == 0 and plans(c) == []
+    assert task_state(c, task) == store.AUTH_REQUIRED and _attempts()[0]["outcome"] == "secret"
+
+
+def test_secret_in_fallback_output_is_discarded(fb_client):
+    c = fb_client
+    c.fake.outputs.append(RuntimeError("boom"))
+    c.fallback.outputs.append({"summary_for_human": "Use token: supersecretvalue123", "steps": []})
+    task = ask(c)
+    assert plans(c) == [] and task_state(c, task) == store.AUTH_REQUIRED
+
+
+def test_primary_success_makes_no_fallback_call(fb_client):
+    c = fb_client
+    c.fake.outputs.append(PLACE)
+    ask(c)
+    assert len(c.fake.calls) == 1 and c.fallback.calls == []
+    assert _attempts()[0]["model"] == "cheap-model" and "calls" not in (_attempts()[0]["usage_json"] or "")
+
+
+def test_no_fallback_configured_means_exactly_one_call(coord_client, monkeypatch):
+    c = coord_client
+    never = FakeModel()
+    monkeypatch.setattr(coord, "_generate_fallback", never)
+    c.fake.outputs.append(_http_400())
+    task = ask(c)
+    assert len(c.fake.calls) == 1 and never.calls == [] and task_state(c, task) == store.INPUT_REQUIRED
+    status = c.get("/admin/boarding/status", headers=H(ADMIN)).json()
+    assert status["fallbackModel"] is None and status["fallbackIgnored"] == []
+
+
+@pytest.mark.parametrize("env", [
+    {"HUB_BOARDING_LLM_FALLBACK_MODEL": "fallback-model"},
+    {"HUB_BOARDING_LLM_FALLBACK_MODEL": "fallback-model", "HUB_BOARDING_LLM_FALLBACK_KEY": "fb-mock-only"},
+    {"HUB_BOARDING_LLM_FALLBACK_BASE_URL": "https://fallback.example/v1", "HUB_BOARDING_LLM_FALLBACK_KEY": "fb-mock-only"},
+    {"HUB_BOARDING_LLM_FALLBACK_MODEL": "fallback-model", "HUB_BOARDING_LLM_FALLBACK_KEY": "fb-mock-only",
+     "HUB_BOARDING_LLM_FALLBACK_BASE_URL": "http://fallback.example/v1"},
+])
+def test_partial_fallback_config_is_ignored_and_reported_without_values(coord_client, monkeypatch, env):
+    c = coord_client
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    never = FakeModel()
+    monkeypatch.setattr(coord, "_generate_fallback", never)
+    c.fake.outputs.append(_http_400())
+    ask(c)
+    assert len(c.fake.calls) == 1 and never.calls == []
+    status = c.get("/admin/boarding/status", headers=H(ADMIN)).json()
+    assert status["fallbackModel"] is None and status["fallbackIgnored"]
+    assert all(x.startswith("HUB_BOARDING_LLM_FALLBACK_") for x in status["fallbackIgnored"])
+    assert "fb-mock-only" not in json.dumps(status) and "fallback.example" not in json.dumps(status)
+    assert status["configured"] is True  # a partial fallback never disables the primary
+
+
+def test_complete_fallback_config_is_reported_by_model_name_only(fb_client):
+    status = fb_client.get("/admin/boarding/status", headers=H(ADMIN)).json()
+    assert status["fallbackModel"] == "fallback-model" and status["fallbackIgnored"] == []
+    assert "fb-mock-only" not in json.dumps(status)
+
+
+def test_fallback_url_must_be_https():
+    for bad in ("http://x.example/v1", "https://u:p@x.example/v1", "https://x.example/v1?k=1", "ftp://x", ""):
+        assert coord._https_url(bad) is None, bad
+    assert coord._https_url("https://x.example/v1/") == "https://x.example/v1"
+
+
+def test_no_second_call_when_the_lease_is_no_longer_ours(fb_client, monkeypatch):
+    c = fb_client
+    c.fake.outputs.append(_http_400())
+    real = coord._may_call_again
+    seen = []
+
+    def lost(job):
+        with store.tx() as conn:   # someone else took the job
+            conn.execute("UPDATE tasks SET lease_owner='other' WHERE id=?", (job.task_id,))
+        seen.append(real(job))
+        return seen[-1]
+
+    monkeypatch.setattr(coord, "_may_call_again", lost)
+    ask(c)
+    assert seen == [False] and c.fallback.calls == [] and plans(c) == []
+    assert _attempts()[0]["outcome"] in ("stale", "provider_error")
+
+
+def test_no_second_call_without_lease_margin(fb_client, monkeypatch):
+    c = fb_client
+    c.fake.outputs.append(_http_400())
+    c.fallback.outputs.append(PLACE)
+    monkeypatch.setattr(coord, "_lease_left", lambda job: coord.FALLBACK_MIN_LEASE_LEFT - 1)
+    ask(c)
+    assert c.fallback.calls == [] and plans(c) == []
+    assert coord.FALLBACK_MIN_LEASE_LEFT + 45 <= coord.LEASE_SECONDS  # a second call (<= ~45 s) fits the lease
+
+
+def test_two_calls_fit_inside_the_lease():
+    # Each call: 30 s deadline + at most one 15 s socket wait.
+    assert 2 * 45 + 15 <= coord.LEASE_SECONDS and coord.FALLBACK_MIN_LEASE_LEFT >= 45 + 15
+
+
+def test_nothing_secret_reaches_the_logs_with_a_fallback(fb_client, caplog):
+    import logging
+
+    c = fb_client
+    echo = {"error": {"status": "INVALID_ARGUMENT", "message": "echo: Bearer fb-mock-only mock-only Onboard newbie "
+                      "supersecret-prompt-text"}}
+    c.fake.outputs.append(_http_400(echo))
+    c.fallback.outputs.append(_http_400(echo))
+    with caplog.at_level(logging.DEBUG, logger="app.boarding_coord"):
+        ask(c)
+    lines = [r.getMessage() for r in caplog.records if "boarding.provider_error" in r.getMessage()]
+    assert len(lines) == 2 and "provider=primary" in lines[0] and "provider=fallback" in lines[1]
+    for needle in ("fb-mock-only", "mock-only", "Onboard newbie", "supersecret", "Bearer", "echo:", "fallback.example"):
+        assert needle not in caplog.text, needle
+
+
+# --- diagnosis: key rejected vs schema rejected -------------------------------------------------
+
+def _diag(body, code=400, provider=None):
+    import io
+    from urllib.error import HTTPError
+
+    return coord._diagnose(HTTPError("u", code, "x", {}, io.BytesIO(json.dumps(body).encode())), provider)
+
+
+def test_diagnose_tells_a_rejected_key_from_a_rejected_schema():
+    key_error = [{"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                            "message": "API key not valid. Please pass a valid API key. Bearer sk-leak-123",
+                            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                         "reason": "API_KEY_INVALID", "domain": "googleapis.com",
+                                         "metadata": {"service": "generativelanguage.googleapis.com"}}]}}]
+    text = _diag(key_error, provider="primary")
+    assert text == ("provider=primary kind=HTTPError status=400 code=INVALID_ARGUMENT reason=API_KEY_INVALID "
+                    "hint=api_key_rejected")
+    assert "sk-leak" not in text and "Please pass" not in text and "googleapis" not in text
+
+    schema_error = [{"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "Invalid JSON payload. echo mysecret",
+                               "details": [{"@type": "type.googleapis.com/google.rpc.BadRequest", "fieldViolations": [
+                                   {"field": "response_format.json_schema.schema.properties[0]",
+                                    "description": "Unknown name \"strict\": Cannot find field. mysecret"},
+                                   {"field": "has spaces and mysecret", "description": "x"}]}]}}]
+    text = _diag(schema_error, provider="fallback")
+    assert text == ("provider=fallback kind=HTTPError status=400 code=INVALID_ARGUMENT "
+                    "violation=response_format.json_schema.schema.properties[0]")
+    assert "hint=" not in text and "mysecret" not in text and "description" not in text
+
+
+def test_diagnose_key_phrase_fallback_and_no_details():
+    expired = {"error": {"status": "INVALID_ARGUMENT", "message": "API key expired. Please renew the API key. sk-x"}}
+    assert _diag(expired) == "kind=HTTPError status=400 code=INVALID_ARGUMENT hint=api_key_rejected"
+    plain = {"error": {"status": "INVALID_ARGUMENT", "message": "Request contains an invalid argument. sk-x"}}
+    text = _diag(plain)
+    assert text == "kind=HTTPError status=400 code=INVALID_ARGUMENT" and "sk-x" not in text
+    # Reasons and paths that do not match the strict patterns are ignored.
+    odd = {"error": {"status": "INVALID_ARGUMENT", "details": [
+        {"reason": "lower case reason with spaces"}, {"reason": "X" * 100}, "not a dict",
+        {"fieldViolations": "nope"}, {"fieldViolations": [{"field": "a b"}, 3]}]}}
+    assert _diag(odd) == "kind=HTTPError status=400 code=INVALID_ARGUMENT"
+    assert _diag({"error": {"status": "INVALID_ARGUMENT", "details": [{"reason": "RATE_LIMIT_EXCEEDED"}]}}) == (
+        "kind=HTTPError status=400 code=INVALID_ARGUMENT reason=RATE_LIMIT_EXCEEDED")
