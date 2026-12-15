@@ -556,23 +556,29 @@ def test_provider_error_is_logged_with_the_diagnosis_only(coord_client, caplog):
     assert "finish_reason=length" in line and "mock-only" not in caplog.text and "Onboard newbie" not in caplog.text
 
 
-def test_provider_request_asks_for_1600_output_tokens(monkeypatch):
+@pytest.mark.parametrize("base_url, effort", [
+    ("https://llm.example/v1", None),
+    ("https://generativelanguage.googleapis.com/v1beta/openai", "low"),
+    ("https://generativelanguage.googleapis.com.evil.example/v1", None),
+])
+def test_provider_request_output_limit_and_reasoning_effort(monkeypatch, base_url, effort):
     """The cap is part of the request body; a thinking model needs room for reasoning plus the plan."""
     import io
     sent = {}
 
     class Opener:
         def open(self, request, timeout):
-            sent.update(json.loads(request.data))
+            sent.update(json.loads(request.data), timeout=timeout)
             raise OSError("stop here")
 
     monkeypatch.setenv("HUB_BOARDING_LLM_KEY", "mock-only")
-    monkeypatch.setenv("HUB_BOARDING_LLM_BASE_URL", "https://llm.example/v1")
+    monkeypatch.setenv("HUB_BOARDING_LLM_BASE_URL", base_url)
     monkeypatch.setenv("HUB_BOARDING_LLM_MODEL", "m")
     monkeypatch.setattr(coord, "build_opener", lambda *a, **k: Opener())
     with pytest.raises(OSError):
         coord._generate("context")
-    assert sent["max_tokens"] == 1600 == coord.MAX_OUTPUT_TOKENS
+    assert sent["max_tokens"] == 8192 == coord.MAX_OUTPUT_TOKENS
+    assert sent.get("reasoning_effort") == effort and sent["timeout"] == coord.SOCKET_TIMEOUT_SECONDS
 
 
 def test_limits_follow_own_caps_above_dev_slow_and_pace_below_it(monkeypatch):
@@ -913,12 +919,12 @@ def test_no_second_call_without_lease_margin(fb_client, monkeypatch):
     monkeypatch.setattr(coord, "_lease_left", lambda job: coord.FALLBACK_MIN_LEASE_LEFT - 1)
     ask(c)
     assert c.fallback.calls == [] and plans(c) == []
-    assert coord.FALLBACK_MIN_LEASE_LEFT + 45 <= coord.LEASE_SECONDS  # a second call (<= ~45 s) fits the lease
 
 
 def test_two_calls_fit_inside_the_lease():
-    # Each call: 30 s deadline + at most one 15 s socket wait.
-    assert 2 * 45 + 15 <= coord.LEASE_SECONDS and coord.FALLBACK_MIN_LEASE_LEFT >= 45 + 15
+    # Each call: the deadline plus at most one more socket wait.
+    call = coord.CALL_DEADLINE_SECONDS + coord.SOCKET_TIMEOUT_SECONDS
+    assert 2 * call + 5 <= coord.LEASE_SECONDS and coord.FALLBACK_MIN_LEASE_LEFT >= call + 5
 
 
 def test_nothing_secret_reaches_the_logs_with_a_fallback(fb_client, caplog):

@@ -15,7 +15,7 @@ Modelled on the Documentator pilot (``app/documentator.py``):
 * Limits: ``HUB_BOARDING_ENABLED=true`` plus ``HUB_BOARDING_LLM_KEY`` / ``_BASE_URL`` / ``_MODEL``; refuses to run
   unless ``FLEET_ACL_MODE`` is off; one concurrent run; at most 3 model calls per request and ``HUB_BOARDING_DAY_CAP``
   (default 10, hard max 30) per rolling 24 h and ``HUB_BOARDING_HOUR_CAP`` (default 6, hard max 30) per rolling
-  hour, counted at reservation; 1600 output tokens; Helm pace and pause apply (Stop and paused agents block it, and
+  hour, counted at reservation; 8192 output tokens; Helm pace and pause apply (Stop and paused agents block it, and
   Stand By's tighter limits still bound it).
   Every attempt is checkpointed with prompt hash, model, outcome and token usage. No automatic retry.
   Optional fallback provider (``HUB_BOARDING_LLM_FALLBACK_*``, all three or none): one attempt then makes at most
@@ -49,7 +49,11 @@ DISPLAY_NAME = "BoardingCoordinator"
 SKILL = "boarding-v1"
 LEASE_OWNER = "pilot:boardingcoord"
 MAX_CONTEXT_BYTES = 8192
-MAX_OUTPUT_TOKENS = 1600
+MAX_OUTPUT_TOKENS = 8192  # includes a thinking model's reasoning
+# The reply is not streamed, so nothing arrives until the whole answer is generated. One socket wait must cover that.
+SOCKET_TIMEOUT_SECONDS = 60
+CALL_DEADLINE_SECONDS = 65
+_GEMINI_HOST = "generativelanguage.googleapis.com"
 MAX_CALLS_PER_REQUEST = 3
 DEFAULT_DAY_CAP, HARD_DAY_CAP = 10, 30
 DEFAULT_HOUR_CAP, HARD_HOUR_CAP = 6, 30
@@ -57,7 +61,7 @@ DEFAULT_HOUR_CAP, HARD_HOUR_CAP = 6, 30
 # limits still apply, and at Stop (0) nothing runs.
 PACE_FLOOR_HOUR, PACE_FLOOR_DAY = 2, 10
 PLAN_TTL_SECONDS = 24 * 3600
-LEASE_SECONDS = 120
+LEASE_SECONDS = 300
 MAX_STEPS = 20
 MAX_SUMMARY = 1500
 MAX_REQUEST_TEXT = 2000
@@ -635,11 +639,14 @@ def _call(context: str, provider: _Provider) -> tuple[Any, dict]:
         "response_format": {"type": "json_schema",
                             "json_schema": {"name": "boarding_plan", "schema": output_schema()}},
     }
+    if urlparse(provider.base_url).hostname == _GEMINI_HOST:
+        # Gemini counts thinking against max_tokens. Other providers may reject this field, so only Gemini gets it.
+        body["reasoning_effort"] = "low"
     request = Request(provider.base_url + "/chat/completions", data=json.dumps(body).encode(),
                       headers={"Authorization": "Bearer " + provider.key,
                                "Content-Type": "application/json"})
-    deadline = time.monotonic() + 30
-    with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=15) as response:
+    deadline = time.monotonic() + CALL_DEADLINE_SECONDS
+    with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=SOCKET_TIMEOUT_SECONDS) as response:
         chunks = bytearray()
         while len(chunks) <= 64 * 1024:
             if time.monotonic() > deadline:
@@ -763,9 +770,9 @@ def _finish(job: Job, outcome: str, *, plan: dict | None = None, usage: dict | N
     return plan_id
 
 
-# A call is bounded at about 45 s (30 s deadline plus one 15 s socket wait). The fallback call starts only when
-# at least this much of the 120 s lease is left, so it ends with margin to spare.
-FALLBACK_MIN_LEASE_LEFT = 60
+# A call is bounded at about 125 s (65 s deadline plus one 60 s socket wait). The fallback call starts only when
+# at least this much of the 300 s lease is left, so it ends with margin to spare.
+FALLBACK_MIN_LEASE_LEFT = 135
 
 
 def _lease_left(job: Job) -> float:
