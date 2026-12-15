@@ -656,3 +656,103 @@ def test_switching_dry_to_on_needs_fresh_evidence(c, env):
     wake("grokdocs", 15, base=later)
     keep_alive(later)
     assert [p["agent"] for p in autopause.run_tick(later)["paused"]] == ["grokdocs"]
+
+
+# --- stranded pauses: the reset must resume them whatever the setting says now ----------------------
+
+def auto_paused(c, env, agent="grokdocs"):
+    from app import autopause
+    silent(c, agent)
+    autopause.run_tick(NOW)
+    assert agent in paused() and ledger()["agents"][agent]["period"] == ts(RESET)
+
+
+@pytest.mark.parametrize("name,value", [
+    ("HUB_AUTOPAUSE", "off"), ("HUB_AUTOPAUSE", "dry"), ("HUB_AUTOPAUSE", "onn"),
+    ("HUB_AUTOPAUSE_RESUME", None), ("HUB_AUTOPAUSE_RESUME", "garbage"), ("HUB_AUTOPAUSE_RESUME", "wed 18:30 Mars/Olympus"),
+    ("HUB_AUTOPAUSE_AGENTS", ""),
+])
+def test_stranded_pause_is_resumed_at_the_stored_moment(c, env, name, value):
+    from app import autopause
+    auto_paused(c, env)
+    if value is None:
+        env.delenv(name)
+    else:
+        env.setenv(name, value)
+    st = c.get("/admin/dispatch/status", headers=AH).json()["autopause"]
+    assert [p["agent"] for p in st["paused"] if not p["simulated"]] == ["grokdocs"]   # visible in every mode
+    assert st["paused"][0]["resumeAt"] == ts(RESET)
+    assert autopause.catch_up(RESET - timedelta(minutes=1)) is None and "grokdocs" in paused()   # not before
+    out = autopause.catch_up(RESET + timedelta(minutes=1))
+    assert out["resumed"] == ["grokdocs"] and paused() == set() and ledger()["agents"] == {}
+    assert len([e for e in esc_tasks() if '"event": "resume"' in e["metadata_json"]]) == 1
+    assert autopause.catch_up(RESET + timedelta(minutes=5)) is None
+
+
+def test_off_without_records_costs_nothing_and_writes_nothing(c, env):
+    from app import autopause, store
+    env.setenv("HUB_AUTOPAUSE", "off")
+    assert autopause.catch_up(RESET + timedelta(hours=1)) is None
+    with store.tx() as conn:
+        conn.execute("DELETE FROM settings WHERE key IN ('autopause','autopause_dry')")
+    assert autopause.catch_up(RESET + timedelta(hours=2)) is None
+    with store.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM settings WHERE key LIKE 'autopause%'").fetchone()[0] == 0
+
+
+def test_a_human_pause_placed_while_off_or_dry_is_never_undone(c, env):
+    from app import autopause
+    auto_paused(c, env)
+    auto_paused(c, env, "grokcontent")
+    env.setenv("HUB_AUTOPAUSE", "off")
+    pause_by_hand("grokdocs")                                  # placed over the automatic one while off
+    env.setenv("HUB_AUTOPAUSE", "dry")
+    pause_by_hand("grokcontent")                               # and while dry
+    assert ledger()["agents"]["grokdocs"]["manual"] and ledger()["agents"]["grokcontent"]["manual"]
+    env.setenv("HUB_AUTOPAUSE", "on")
+    autopause.catch_up(RESET + timedelta(minutes=1))
+    assert paused() >= {"grokdocs", "grokcontent"}
+    assert ledger()["agents"] == {}                            # forgotten, not resumed
+
+
+def test_a_human_resume_while_off_drops_the_record(c, env):
+    from app import autopause
+    auto_paused(c, env)
+    env.setenv("HUB_AUTOPAUSE", "off")
+    unpause_by_hand("grokdocs")
+    assert ledger()["agents"] == {}
+    pause_by_hand("grokdocs")                                  # a new, human pause
+    autopause.catch_up(RESET + timedelta(minutes=1))
+    assert "grokdocs" in paused()
+
+
+def test_a_changed_reset_time_may_resume_earlier_never_later(c, env):
+    from app import autopause
+    auto_paused(c, env)
+    env.setenv("HUB_AUTOPAUSE_RESUME", "tue 15:00 Europe/Prague")          # Tuesday 14:00 UTC, before the stored Wednesday
+    assert autopause.catch_up(NOW + timedelta(hours=1)) is None and "grokdocs" in paused()
+    assert autopause.catch_up(NOW + timedelta(hours=3))["resumed"] == ["grokdocs"]
+    env.setenv("HUB_AUTOPAUSE_RESUME", RESUME)
+    autopause.run_tick(NOW - timedelta(hours=4))              # a changed setting starts a clean period
+    set_clean("grokcontent", NOW - timedelta(hours=4))        # (the reset just processed gave a grace period at NOW+3h)
+    auto_paused(c, env, "grokcontent")
+    env.setenv("HUB_AUTOPAUSE_RESUME", "fri 23:00 Europe/Prague")          # moved later: the stored moment still holds
+    assert autopause.catch_up(RESET + timedelta(minutes=1))["resumed"] == ["grokcontent"]
+
+
+def test_human_resume_between_plan_and_pause_is_respected(c, env, monkeypatch):
+    from app import autopause, store
+    silent(c, "grokdocs")
+    real = store.set_agent_pause
+    calls = []
+
+    def racing(agent, paused_, version, by, within=None):
+        if by == "autopause" and not calls:
+            calls.append(1)
+            real(agent, True, version, "marek")                # paused and resumed by hand since the plan
+            real(agent, False, store.get_pace()["version"], "marek")
+        return real(agent, paused_, version, by, within=within)
+
+    monkeypatch.setattr(store, "set_agent_pause", racing)
+    out = autopause.run_tick(NOW)
+    assert paused() == set() and out["paused"] == [] and ledger()["agents"] == {} and esc_tasks() == []

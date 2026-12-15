@@ -195,13 +195,13 @@ def _save(conn, st: dict, key: str | None = None) -> None:
 
 
 def note_manual_pause(conn, agent: str) -> None:
-    """A human pause (also placed over an automatic one): that pause is theirs and is never resumed here."""
-    if not _active():
-        return
-    st = _load(conn)
-    if agent in st["agents"] and not st["agents"][agent].get("manual"):
-        st["agents"][agent]["manual"] = True
-        _save(conn, st)
+    """A human pause (also placed over an automatic one): that pause is theirs and is never resumed here.
+    Honoured in the real books in every mode, and in the dry books too while dry."""
+    for key in {KEY, _key()}:
+        st = _load(conn, key)
+        if agent in st["agents"] and not st["agents"][agent].get("manual"):
+            st["agents"][agent]["manual"] = True
+            _save(conn, st, key)
 
 
 def level_of(policy: dict) -> str:
@@ -218,26 +218,33 @@ def held_agents(policy: dict, agents: list[str]) -> list[str]:
 
 
 def on_pace_write(conn, removed: set[str], updated_by: str | None, doc: dict | None = None) -> None:
-    """A pace write by someone other than auto-pause: agents resumed by hand lose our record and get a clean start;
-    agents now told to wait (STOP, STAND BY, own limit) start counting silence only after the hold."""
-    if not _active() or updated_by == ACTOR:
+    """A pace write by someone other than auto-pause: agents resumed by hand lose our record (in the real books in
+    every mode, in the dry books while dry) and get a clean start; agents now told to wait (STOP, STAND BY, own
+    limit) start counting silence only after the hold."""
+    if updated_by == ACTOR:
         return
     ts = store.now()
+    active_key = _key() if _active() else None
     held: list[str] = []
-    if doc is not None:
+    if doc is not None and active_key:
         held = held_agents({"levers": doc["levers"], "agentPaceLimits": doc.get("agentPaceLimits", {})},
                            parse_agents(os.environ.get("HUB_AUTOPAUSE_AGENTS"))[0])
-    if not removed and not held:
-        return
-    st = _load(conn)
-    for agent in removed:
-        st["agents"].pop(agent, None)
-        st["flags"].pop(agent, None)
-        st["clean"][agent] = ts
-    for agent in held:
-        st["clean"][agent] = ts
-        st["flags"].pop(agent, None)
-    _save(conn, st)
+    for key in {KEY, active_key} - {None}:
+        st = _load(conn, key)
+        changed = False
+        for agent in removed:
+            if agent in st["agents"] or key == active_key:
+                st["agents"].pop(agent, None)
+                st["flags"].pop(agent, None)
+                st["clean"][agent] = ts
+                changed = True
+        if key == active_key:
+            for agent in held:
+                st["clean"][agent] = ts
+                st["flags"].pop(agent, None)
+                changed = True
+        if changed:
+            _save(conn, st, key)
 
 
 # --- evidence ----------------------------------------------------------------------------
@@ -288,7 +295,7 @@ def evaluate(conn, now: datetime, cfg: dict, policy: dict, st: dict) -> list[dic
         silent = bool(first) and len(wakes) >= cfg["wakes"] and now - first >= timedelta(minutes=cfg["minutes"])
         idle_since = max((x for x in (work, st["clean"].get(agent)) if x), default="")
         rows.append({
-            "agent": agent, "wakes": len(wakes), "firstWakeAt": wakes[0] if wakes else None, "lastWorkAt": work,
+            "agent": agent, "clean": st["clean"].get(agent), "wakes": len(wakes), "firstWakeAt": wakes[0] if wakes else None, "lastWorkAt": work,
             "waitingTasks": waiting, "liveLease": lease, "workedLastHour": recent,
             "silent": silent and waiting > 0 and not lease and not recent,
             "noWork3h": not idle_since or _parse(idle_since) < now - GROUP_WINDOW,
@@ -328,7 +335,7 @@ def _fresh_start(conn, st: dict, cfg: dict, now: datetime, dry: bool) -> bool:
     return True
 
 
-def _pause(agent: str, reason: str, evidence: dict, period: str, now: datetime) -> dict | None:
+def _pause(agent: str, reason: str, evidence: dict, period: str, now: datetime, expect_clean=None) -> dict | None:
     for _ in range(3):
         with store.connect() as conn:
             policy = store._read_pace(conn)
@@ -337,11 +344,15 @@ def _pause(agent: str, reason: str, evidence: dict, period: str, now: datetime) 
 
         def within(conn, doc):
             st = _load(conn, KEY)
+            if st["clean"].get(agent) != expect_clean:  # a human resumed it since the plan: the evidence is stale
+                raise _Skip()
             _record(st, agent, reason, evidence, period, now, doc["version"])
             _save(conn, st, KEY)
 
         try:
             saved = store.set_agent_pause(agent, True, policy["version"], ACTOR, within=within)
+        except _Skip:
+            return None
         except store.HubError as e:
             if e.code == "STALE_POLICY":
                 continue  # something changed meanwhile: look again, never overwrite a newer decision
@@ -435,7 +446,7 @@ def run_tick(now: datetime | None = None) -> dict | None:
                              "event": "autopause.dry", "plan": result["wouldPause"]}))
         return result
     for r, why, ev in plan:
-        done = _pause(r["agent"], why, ev, period, now)
+        done = _pause(r["agent"], why, ev, period, now, r["clean"])
         if done:
             result["paused"].append(done)
     if result["paused"]:
@@ -463,24 +474,24 @@ def _resume_one(agent: str, now: datetime) -> str:
     for _ in range(3):
         with store.connect() as conn:
             policy = store._read_pace(conn)
-            st = _load(conn)
+            st = _load(conn, KEY)
         rec = st["agents"].get(agent)
         if agent not in policy["levers"]["pausedAgents"] or not rec or rec.get("manual"):
             with store.tx() as conn:  # not ours (or already resumed by hand): forget the record
-                st = _load(conn)
+                st = _load(conn, KEY)
                 if st["agents"].pop(agent, None) is not None:
-                    _save(conn, st)
+                    _save(conn, st, KEY)
             return "manual"
 
         def within(conn, doc):
-            st = _load(conn)
+            st = _load(conn, KEY)
             cur = st["agents"].get(agent)
             if not cur or cur.get("manual"):
                 raise _Skip()
             del st["agents"][agent]
             st["flags"].pop(agent, None)
             st["clean"][agent] = _ts(now)  # a clean start: earlier silence does not count
-            _save(conn, st)
+            _save(conn, st, KEY)
 
         try:
             saved = store.set_agent_pause(agent, False, policy["version"], ACTOR, within=within)
@@ -495,23 +506,52 @@ def _resume_one(agent: str, now: datetime) -> str:
     return "retry"
 
 
+def _resume_due(now: datetime) -> dict | None:
+    """Resume from the real books whatever the mode or the resume setting is now: each record carries the reset moment
+    it was paused for, and once that has passed the agent is resumed (a broken or cleared setting cannot strand it).
+    A valid, changed reset time may resume earlier, never later. Manual pauses and human decisions always win."""
+    with store.connect() as conn:
+        st = _load(conn, KEY)
+    if not st["agents"]:
+        return None
+    spec, _ = parse_resume(os.environ.get("HUB_AUTOPAUSE_RESUME"))
+    prev = _ts(previous_reset(spec, now)) if spec and previous_reset(spec, now) else None
+    now_ts = _ts(now)
+    due = sorted(a for a, rec in st["agents"].items()
+                 if (rec.get("period") and rec["period"] <= now_ts) or (prev and rec.get("since", "") < prev))
+    if not due:
+        return None
+    outcome = {a: _resume_one(a, now) for a in due}
+    resumed = sorted(a for a, o in outcome.items() if o == "resumed")
+    if resumed:
+        log.info(json.dumps({"message": f"autopause.resumed agents={resumed}", "event": "autopause.resumed"}))
+        cfg = config(now)
+        nxt = f"Next reset: {_when(cfg)}." if cfg["next"] and cfg["effective"] != "off" \
+            else "No further automatic pause is scheduled."
+        _notify("Auto-pause: the credit reset moment has passed. Resumed (they had been paused automatically): "
+                + ", ".join(resumed) + f". Agents paused by hand were not touched. {nxt}",
+                {"event": "resume", "agents": resumed})
+    return {"resumed": resumed, "outcome": outcome}
+
+
 def catch_up(now: datetime | None = None, force: bool = True) -> dict | None:
-    """Resume what is due. Called by the tick, at startup and on agent requests, so a missed moment is caught up."""
+    """Resume what is due. Called by the tick, at startup and on agent requests, so a missed moment is caught up.
+    Automatic pauses are resumed in every mode (one cheap read when there are none); the reset bookkeeping
+    (grace period, dry simulation) only runs while the mode is on or dry."""
     global _last_catchup
     import time as _t
-    if not _active():
-        return None
     if not force and _t.monotonic() - _last_catchup < 20:
         return None
     _last_catchup = _t.monotonic()
     now = now or datetime.now(timezone.utc)
+    result = _resume_due(now)
+    if not _active():
+        return result
     cfg = config(now)
     spec = cfg["spec"]
     reset = previous_reset(spec, now) if spec else None
-    if cfg["effective"] == "off" and not (spec and reset):
-        return None
     if reset is None:
-        return None
+        return result
     reset_ts = _ts(reset)
     dry = cfg["mode"] == "dry"
     key = _key()
@@ -521,41 +561,25 @@ def catch_up(now: datetime | None = None, force: bool = True) -> dict | None:
         if last is None:
             st["lastReset"] = reset_ts  # first run: nothing earlier to catch up
             _save(conn, st, key)
-            return None
+            return result
         if reset_ts <= last:
-            return None
+            return result
         due = sorted(a for a, rec in st["agents"].items() if rec["since"] < reset_ts)
         if dry:  # the same bookkeeping as the real resume, in the dry books only, logged once per reset
             outcome = {a: ("manual" if st["agents"][a].get("manual") else "resumed") for a in due}
             for a in due:
                 st["agents"].pop(a, None)
-            st["lastReset"] = reset_ts
-            for agent in cfg["agents"]:
-                st["clean"][agent] = _ts(now)
-                st["flags"].pop(agent, None)
-            _save(conn, st, key)
+        st["lastReset"] = reset_ts
+        for agent in cfg["agents"]:  # grace: silence that began before the reset never counts
+            st["clean"][agent] = _ts(now)
+            st["flags"].pop(agent, None)
+        _save(conn, st, key)
     if dry:
         would = sorted(a for a, o in outcome.items() if o == "resumed")
         log.info(json.dumps({"message": f"autopause.dry would_resume={would}", "event": "autopause.dry_resume",
                              "agents": would}))
-        return {"mode": "dry", "wouldResume": would, "outcome": outcome}
-    outcome = {a: _resume_one(a, now) for a in due}
-    if "retry" not in outcome.values():
-        with store.tx() as conn:
-            st = _load(conn)
-            st["lastReset"] = reset_ts
-            for agent in cfg["agents"]:  # grace: silence that began before the reset never counts
-                st["clean"][agent] = _ts(now)
-                st["flags"].pop(agent, None)
-            _save(conn, st)
-    resumed = sorted(a for a, o in outcome.items() if o == "resumed")
-    if resumed:
-        log.info(json.dumps({"message": f"autopause.resumed agents={resumed}", "event": "autopause.resumed"}))
-        nxt = f"Next reset: {_when(cfg)}." if cfg["next"] else "No further reset is scheduled."
-        _notify("Auto-pause: the credit reset moment has passed. Resumed (they had been paused automatically): "
-                + ", ".join(resumed) + f". Agents paused by hand were not touched. {nxt}",
-                {"event": "resume", "agents": resumed})
-    return {"mode": cfg["mode"], "resumed": resumed, "outcome": outcome}
+        return {"mode": "dry", "wouldResume": would, "outcome": outcome, **(result or {})}
+    return result or {"resumed": [], "outcome": {}}
 
 
 # --- status ----------------------------------------------------------------------------------
@@ -570,12 +594,17 @@ def status(conn, now: datetime | None = None) -> dict:
            "limits": {"wakes": cfg["wakes"], "minutes": cfg["minutes"], "groupMin": cfg["group_min"],
                       "maxPausesPerPeriod": MAX_PER_PERIOD},
            "paused": [], "candidates": [], "capped": [], "held": []}
+    real = _load(conn, KEY)
+    out["paused"] = [{"agent": a, "simulated": False,
+                      **{k: rec.get(k) for k in ("since", "reason", "evidence", "manual")},
+                      "resumeAt": rec.get("period")} for a, rec in sorted(real["agents"].items())]
     if cfg["mode"] == "off":
         return out
     st = _load(conn)
-    out["paused"] = [{"agent": a, "simulated": cfg["mode"] == "dry",
-                      **{k: rec.get(k) for k in ("since", "reason", "evidence", "manual")}}
-                     for a, rec in sorted(st["agents"].items())]
+    if cfg["mode"] == "dry":
+        out["paused"] += [{"agent": a, "simulated": True,
+                           **{k: rec.get(k) for k in ("since", "reason", "evidence", "manual")},
+                           "resumeAt": rec.get("period")} for a, rec in sorted(st["agents"].items())]
     if cfg["effective"] != "off":
         policy = store._read_pace(conn)
         out["held"] = held_agents(policy, cfg["agents"])  # told to wait by the pace: never judged

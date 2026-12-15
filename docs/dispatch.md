@@ -110,7 +110,7 @@ It runs in the dispatch tick, after that tick's wakes were recorded.
 - **Escalation.** One task per event (not per agent) goes to the first available escalation target: who was paused, the
   evidence, who covers, when they resume. The resume gets the same. Set `HUB_ESCALATE_TO` to something other than an agent
   that is itself auto-paused.
-- **Turning it off:** `HUB_AUTOPAUSE=off` and restart. Agents that are paused stay paused until resumed by hand.
+- **Turning it off:** `HUB_AUTOPAUSE=off` and restart. Agents already paused automatically are still resumed at the reset moment stored with their record, in every mode and even when `HUB_AUTOPAUSE_RESUME` is later cleared or broken (a changed reset time may resume them earlier, never later); `GET /admin/dispatch/status` lists them under `autopause.paused` with `resumeAt` in every mode. A pause or resume made by hand is honoured in the real books in every mode, so a later resume never undoes a human pause.
 
 **Switching back.** Resume the agents (`POST /admin/agents/{id}/pause` with `paused: false`). Only tasks created
 afterwards go to them; tasks that were handed over stay with the stand-in. Unset `HUB_STANDINS` / `HUB_ESCALATE_TO`
