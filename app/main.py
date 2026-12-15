@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import agent_profile, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, standins, store
+from . import agent_profile, autopause, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, standins, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -590,6 +590,14 @@ async def rpc_agent(request: Request):
 
 # --- mailbox REST ---------------------------------------------------------------
 
+async def _catch_up() -> None:
+    """Credit reset day passed while the hub slept? Resume on the first request (cheap, throttled, never fails)."""
+    try:
+        await run_in_threadpool(autopause.catch_up, None, False)
+    except Exception:
+        _log("autopause.catchup_failed")
+
+
 @endpoint
 async def mailbox(request: Request):
     who = _caller(request)
@@ -601,6 +609,7 @@ async def mailbox(request: Request):
             fleet_acl.guard(who, "a2a.approve")
         except HubError:
             can_approve = False
+    await _catch_up()
     inbox = await run_in_threadpool(
         store.mailbox, who["agent_id"], can_approve=can_approve, since=request.query_params.get("since")
     )
@@ -925,6 +934,7 @@ async def admin_dispatch_status(request: Request):
     _require(who, "admin")
     if not dispatch.enabled():
         raise HubError("NOT_FOUND", "Dispatch is not enabled", 404)
+    await _catch_up()
     return JSONResponse(await run_in_threadpool(dispatch.status))
 
 
@@ -1144,6 +1154,7 @@ async def own_pause_policy(request: Request):
     who = _caller(request)
     caller = who["agent_id"]
     fleet_acl.guard(who, "agents.pause.read", "resource", f"agent:{caller}")
+    await _catch_up()
     snapshot = await run_in_threadpool(store.agent_pause_snapshot, caller)
     return _pause_policy_response(request, snapshot)
 
@@ -1317,6 +1328,10 @@ async def lifespan(app):
         _log("spawner", **spawner.config_summary())
         _log("routing", **routing.config_summary())
         _log("cursor", **cursor_wake.config_summary())
+    try:
+        autopause.catch_up()
+    except Exception:
+        _log("autopause.catchup_failed")
     _log("startup", version=VERSION, db=os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3"))
     loop_task = None
     if dispatch.enabled() and os.environ.get("HUB_DISPATCH_LOOP", "true").lower() != "false":

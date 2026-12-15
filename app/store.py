@@ -263,12 +263,18 @@ def _read_pace(conn: sqlite3.Connection) -> dict:
         return pace.default_doc()
 
 
-def update_pace(update: Callable[[dict], dict], updated_by: str | None = None) -> dict:
-    """Validate and merge with the current pace inside the write transaction."""
+def update_pace(update: Callable[[dict], dict], updated_by: str | None = None,
+                within: Callable[[sqlite3.Connection, dict], None] | None = None) -> dict:
+    """Validate and merge with the current pace inside the write transaction.
+
+    ``within(conn, doc)`` runs in the same transaction after the write (also for a no-op); raising from it
+    rolls the whole change back."""
     with tx() as conn:
         previous = _read_pace(conn)
         doc = update(previous)
         if doc is previous:
+            if within:
+                within(conn, previous)
             return previous
         doc = {"agentPaceLimits": previous.get("agentPaceLimits", {}), **doc, "version": previous["version"] + 1}
         conn.execute(
@@ -288,10 +294,18 @@ def update_pace(update: Callable[[dict], dict], updated_by: str | None = None) -
                ON CONFLICT(agent_id) DO UPDATE SET command_version=excluded.command_version, receipt_json=NULL""",
             [(agent, doc["version"]) for agent in changed],
         )
+        try:  # auto-pause bookkeeping: a pause removed by anyone else ends the automatic one
+            from . import autopause
+            autopause.on_pace_write(conn, before - after, updated_by, doc)
+        except Exception:  # pragma: no cover - never break a pace write
+            pass
+        if within:
+            within(conn, doc)
     return doc
 
 
-def set_agent_pause(agent: str, paused: bool, version: int, by: str) -> dict:
+def set_agent_pause(agent: str, paused: bool, version: int, by: str,
+                    within: Callable[[sqlite3.Connection, dict], None] | None = None) -> dict:
     if agent == "admin" or agent != agent.lower() or get_agent(agent) is None:
         raise HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
 
@@ -307,7 +321,17 @@ def set_agent_pause(agent: str, paused: bool, version: int, by: str) -> dict:
             agents.discard(agent)
         return pace.validate({"levers": {"pausedAgents": sorted(agents)}}, by=by, previous=previous)
 
-    return update_pace(update, by)
+    def manual(conn: sqlite3.Connection, doc: dict) -> None:
+        if paused and within is None:  # a human pause, also over an automatic one: it is theirs from now on
+            try:
+                from . import autopause
+                autopause.note_manual_pause(conn, agent)
+            except Exception:  # bookkeeping must never block a human pause
+                pass
+        elif within:
+            within(conn, doc)
+
+    return update_pace(update, by, within=manual)
 
 
 def set_agent_pace_limit(agent: str, limit: str | None, version: int, by: str) -> dict:
