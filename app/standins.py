@@ -25,7 +25,7 @@ import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from . import routing, store
+from . import fleet_acl, routing, store
 
 NEVER_ADDRESSED = frozenset({"grokragloader", "admin"})  # tasks for these are never moved (single RAG writer)
 NEVER_SKILLS = frozenset({"rag-write"})
@@ -131,7 +131,9 @@ def _movable(conn: sqlite3.Connection, t: sqlite3.Row, ts: str) -> bool:
     """The state rules, evaluated on a row read inside the write transaction."""
     if t["state"] != store.SUBMITTED or t["gate"] is not None:
         return False
-    if t["lease_owner"] is not None and (t["lease_until"] is None or t["lease_until"] >= ts):
+    if t["lease_until"] is not None and t["lease_until"] >= ts:
+        return False
+    if t["lease_owner"] is not None and t["lease_until"] is None:
         return False
     if t["to_agent"] in NEVER_ADDRESSED or (t["skill"] or "").strip().lower() in NEVER_SKILLS:
         return False
@@ -145,12 +147,26 @@ def _movable(conn: sqlite3.Connection, t: sqlite3.Row, ts: str) -> bool:
     return not (last and last["role"] == store.ROLE_AGENT)  # the agent already answered: it is theirs
 
 
+def _may_receive(conn: sqlite3.Connection, sender: str, candidates: list[str]) -> list[str]:
+    """Stand-ins the original sender may send to itself. Covering must not widen the fleet access policy.
+
+    Only ``enforce`` restricts, like ``fleet_acl.guard``. The Hub's own tasks (``hub``) have no sender to check."""
+    if fleet_acl.mode() != "enforce" or sender == "hub":
+        return candidates
+    principal = "service:hub-legacy-admin" if sender == "admin" else f"bot:{sender}"
+    try:
+        return [c for c in candidates
+                if fleet_acl._decision(conn, principal, "a2a.send", "resource", f"agent:{c}")[0]]
+    except sqlite3.Error:
+        return []  # fail closed: the task waits for its own agent
+
+
 def _move_one(conn: sqlite3.Connection, t: sqlite3.Row, mapping: dict[str, list[str]], policy: dict,
               ts: str) -> str | None:
     agent = t["to_agent"]
     if agent not in mapping or agent not in _paused(policy) or not _movable(conn, t, ts):
         return None
-    target = _first_available(conn, policy, mapping[agent], exclude=agent)
+    target = _first_available(conn, policy, _may_receive(conn, t["from_agent"], mapping[agent]), exclude=agent)
     if not target:
         return None
     meta = json.loads(t["metadata_json"] or "{}")
@@ -165,7 +181,7 @@ def _move_one(conn: sqlite3.Connection, t: sqlite3.Row, mapping: dict[str, list[
     cur = conn.execute(
         """UPDATE tasks SET to_agent=?, metadata_json=?, updated_at=?
             WHERE id=? AND to_agent=? AND state=? AND gate IS NULL
-              AND (lease_owner IS NULL OR lease_until < ?)""",
+              AND (lease_until < ? OR (lease_owner IS NULL AND lease_until IS NULL))""",
         (target, json.dumps(meta), ts, t["id"], agent, store.SUBMITTED, ts),
     )
     if cur.rowcount != 1:
@@ -211,7 +227,8 @@ def sweep(dry_run: bool = False) -> list[dict]:
         ).fetchall()
         for t in rows:
             if dry_run:
-                target = _first_available(conn, policy, mapping[t["to_agent"]], exclude=t["to_agent"])
+                target = _first_available(conn, policy, _may_receive(conn, t["from_agent"], mapping[t["to_agent"]]),
+                                          exclude=t["to_agent"])
                 if target and _movable(conn, t, ts):
                     moved.append({"task": t["id"], "from": t["to_agent"], "to": target})
                 continue

@@ -61,7 +61,8 @@ keeps its id: it is re-addressed, never copied, so exactly one agent owns it. Th
 updates and in the `standin` event, `metadata.standin` holds `for`, `originalTarget`, `to` and `at`, and the requester
 can still read and reply on the same task id. The paused agent can no longer claim it. Wake attempts and dead-letter
 state are reset, and the stand-in is woken through the usual path (spawner, Cursor adapter or gateway; budgets and
-sender allowlists unchanged). A stand-in that the hub cannot wake simply polls its inbox.
+sender allowlists unchanged). With `FLEET_ACL_MODE=enforce` a stand-in is used only if the original sender may
+send to it directly; otherwise the next one is tried, or the task waits. A stand-in that the hub cannot wake simply polls its inbox.
 
 **What never moves.** Claimed or `WORKING` tasks, `INPUT_REQUIRED`, `AUTH_REQUIRED` (gated) and finished tasks; tasks
 the agent has already answered; tasks that were moved once (no chains: a stand-in's own stand-ins are not followed,
