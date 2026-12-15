@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import spawner, store
+from . import spawner, standins, store
 
 log = logging.getLogger("acp-hub")
 
@@ -400,7 +400,8 @@ def _escalate(conn, pace_name: str, items: list[dict], ts: str, now: datetime) -
     every = timedelta(minutes=ESCALATION_EVERY.get(pace_name, 180))
     if last and _parse(last) + every > now:
         return None
-    if not conn.execute("SELECT 1 FROM agents WHERE id=?", (ESCALATE_TO,)).fetchone():
+    target = standins.escalation_target(conn)["target"]  # grokkapitan unless HUB_ESCALATE_TO says otherwise
+    if not conn.execute("SELECT 1 FROM agents WHERE id=?", (target,)).fetchone():
         return None
     lines = [f"- {i['agent']}: {i['why']} (úkoly: {', '.join(t[:8] for t in i['tasks'][:5])})" for i in items[:20]]
     text = ("Dispečer hubu: tyto úkoly se nepodařilo doručit. Stav je v Helmu (Dispatch). "
@@ -409,12 +410,12 @@ def _escalate(conn, pace_name: str, items: list[dict], ts: str, now: datetime) -
     conn.execute(
         """INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
                              created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (task_id, "dispatch-escalation", "hub", ESCALATE_TO, ESCALATION_SKILL, store.SUBMITTED, None,
+        (task_id, "dispatch-escalation", "hub", target, ESCALATION_SKILL, store.SUBMITTED, None,
          json.dumps({"dispatch": {"items": items[:20]}}), ts, ts),
     )
     store._insert_message(conn, task_id, "hub", store.ROLE_USER,
                           {"messageId": str(uuid.uuid4()), "role": store.ROLE_USER, "parts": [{"text": text}]})
-    store._event(conn, task_id, "hub", "created", {"to": ESCALATE_TO, "state": store.SUBMITTED, "gate": None})
+    store._event(conn, task_id, "hub", "created", {"to": target, "state": store.SUBMITTED, "gate": None})
     _put_json(conn, ESCALATION_KEY, {"at": ts, "task": task_id}, ts)
     return task_id
 
@@ -520,6 +521,7 @@ def status() -> dict:
         health = _get_json(conn, HEALTH_KEY, {})
         pace_name = store._read_pace(conn).get("pace") or "half"
         escalated = _get_json(conn, ESCALATION_KEY, {})
+        cover = standins.status(conn, now)
     agents: dict[str, dict] = {}
     for r in rows:
         a = agents.setdefault(r["to_agent"], {"agent": r["to_agent"], "kind": kind_of(r["to_agent"]), "pending": 0,
@@ -550,6 +552,7 @@ def status() -> dict:
         "health": health,
         "alerts": [{"agent": k, **v} for k, v in sorted(health.items()) if v.get("state") == "failing"],
         "lastEscalation": escalated or None,
+        **cover,
     }
 
 
@@ -744,6 +747,14 @@ def _digest_leads(entries_by_lead: dict[str, list[dict]]) -> list[str]:
 
 def tick(now: datetime | None = None) -> dict:
     """One pass: ask what is due, wake each agent once, record the outcome."""
+    try:  # stand-ins for paused agents: waiting tasks move before we look at what is due (not in dry run)
+        covered = standins.sweep(dry_run=dry_run())
+    except Exception as e:  # never let this stop the tick
+        covered = []
+        log.error(json.dumps({"message": f"dispatch.standins_failed {type(e).__name__}", "event": "dispatch.standins_failed"}))
+    if covered:
+        log.info(json.dumps({"message": f"dispatch.standins moved={len(covered)} dryRun={dry_run()}",
+                             "event": "dispatch.standins", "tasks": covered, "dryRun": dry_run()}))
     plan = due(now)
     if dry_run():
         _log_inventory(plan)
@@ -821,7 +832,8 @@ def tick(now: datetime | None = None) -> dict:
                                         f"woken={summary} deadLettered={len(plan['deadLettered'])}",
                              "event": "dispatch.tick", "woken": done, "deadLettered": plan["deadLettered"],
                              "dryRun": dry_run(), "pace": plan["pace"]}))
-    return {**plan, "results": done, "heldDigests": held_digests, "dryRun": dry_run(), "escalation": escalation}
+    return {**plan, "results": done, "heldDigests": held_digests, "dryRun": dry_run(), "escalation": escalation,
+            "standins": covered}
 
 
 async def run_forever() -> None:  # pragma: no cover - exercised in deployment, tick() is tested

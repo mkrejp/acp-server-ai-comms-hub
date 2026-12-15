@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import agent_profile, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, store
+from . import agent_profile, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, standins, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -464,6 +464,10 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
     )
     if idem:
         dispatch.remember_idempotent(caller, idem, task["id"])
+    covered = standins.cover(task["id"])  # HUB_STANDINS: the agent is paused, a stand-in takes the task
+    if covered:
+        _log("task.standin", task=task["id"], frm=target, to=covered["metadata"]["hub"]["to"])
+        task, target = covered, covered["metadata"]["hub"]["to"]
     _log("task.created", task=task["id"], frm=caller, to=target, gate=gate, route=kind)
     return task
 
@@ -1113,6 +1117,7 @@ async def admin_set_pace(request: Request):
     except pace.PaceError as e:
         raise HubError("INVALID_PARAMS", str(e))
     _log("pace.set", pace=saved["pace"], by=who["agent_id"])
+    await _cover_waiting()
     await run_in_threadpool(pace.audit, saved)  # best-effort GitHub audit, never raises
     return JSONResponse(saved)
 
@@ -1223,6 +1228,16 @@ async def admin_agent_pause_status(request: Request):
     return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
 
+async def _cover_waiting() -> None:
+    """After a pause: waiting tasks of covered agents go to their stand-ins. Never fails the pause itself."""
+    try:
+        moved = await run_in_threadpool(standins.sweep)
+        if moved:
+            _log("standins.moved", count=len(moved))
+    except Exception:
+        _log("standins.failed")
+
+
 @endpoint
 async def admin_agent_pause(request: Request):
     who = _caller(request)
@@ -1237,6 +1252,8 @@ async def admin_agent_pause(request: Request):
     except pace.PaceError as e:
         raise HubError("INVALID_PARAMS", str(e))
     _log("agent.pause", agent=agent, paused=paused, version=saved["version"], by=who["agent_id"])
+    if paused:
+        await _cover_waiting()
     if saved["version"] != version:
         await run_in_threadpool(pace.audit, saved)
     return JSONResponse(saved)
