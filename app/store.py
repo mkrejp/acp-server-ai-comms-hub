@@ -323,8 +323,11 @@ def set_agent_pause(agent: str, paused: bool, version: int, by: str,
 
     def manual(conn: sqlite3.Connection, doc: dict) -> None:
         if paused and within is None:  # a human pause, also over an automatic one: it is theirs from now on
-            from . import autopause
-            autopause.note_manual_pause(conn, agent)
+            try:
+                from . import autopause
+                autopause.note_manual_pause(conn, agent)
+            except Exception:  # bookkeeping must never block a human pause
+                pass
         elif within:
             within(conn, doc)
 

@@ -756,3 +756,44 @@ def test_human_resume_between_plan_and_pause_is_respected(c, env, monkeypatch):
     monkeypatch.setattr(store, "set_agent_pause", racing)
     out = autopause.run_tick(NOW)
     assert paused() == set() and out["paused"] == [] and ledger()["agents"] == {} and esc_tasks() == []
+
+
+@pytest.mark.parametrize("mode", ["off", "dry", "on"])
+@pytest.mark.parametrize("row", [
+    '{"agents": 5}', '{"agents": []}', '{"agents": {"grokdocs": 5}}', '{"agents": {"grokdocs": {"since": 1}}}',
+    '{"flags": {"grokdocs": 7}, "clean": {"grokdocs": null}, "periods": [1], "lastReset": 3, "lastTick": "x"}',
+    '[1]', 'null', 'not json',
+])
+def test_a_damaged_ledger_never_breaks_pauses_ticks_or_status(c, env, mode, row):
+    import app.autopause as ap
+    from app import dispatch, store
+    env.setenv("HUB_AUTOPAUSE", mode)
+    with store.tx() as conn:
+        for key in (ap.KEY, ap.KEY_DRY):
+            conn.execute("INSERT OR REPLACE INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?)",
+                         (key, row, store.now(), "test"))
+    pause_by_hand("grokdocs")
+    assert "grokdocs" in paused()
+    ap.catch_up(NOW)
+    ap.run_tick(NOW)
+    dispatch.status()
+    assert "grokdocs" in paused()   # the human pause stands
+
+
+def test_a_record_without_a_valid_reset_moment_is_resumed_within_a_week(c, env):
+    import json
+    import app.autopause as ap
+    from app import store
+    silent(c, "grokdocs")
+    ap.run_tick(NOW)
+    assert "grokdocs" in paused()
+    with store.tx() as conn:
+        st = ap._load(conn, ap.KEY)
+        st["agents"]["grokdocs"]["period"] = 12
+        conn.execute("UPDATE settings SET value_json=? WHERE key=?", (json.dumps(st), ap.KEY))
+    env.setenv("HUB_AUTOPAUSE", "off")
+    env.delenv("HUB_AUTOPAUSE_RESUME")
+    ap.catch_up(NOW + timedelta(days=6))
+    assert "grokdocs" in paused()
+    ap.catch_up(NOW + timedelta(days=7, minutes=1))
+    assert "grokdocs" not in paused()

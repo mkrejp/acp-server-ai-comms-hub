@@ -179,10 +179,35 @@ def _load(conn, key: str | None = None) -> dict:
         st = json.loads(row["value_json"]) if row else {}
     except ValueError:
         st = {}
-    st = st if isinstance(st, dict) else {}
+    return _clean_ledger(st)
+
+
+def _is_ts(value) -> bool:
+    try:
+        _parse(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _clean_ledger(st) -> dict:
+    """Drop anything malformed, so a damaged settings row can never break a pace write, a resume or the status."""
+    st = dict(st) if isinstance(st, dict) else {}
     for k in ("agents", "flags", "clean", "periods"):
-        st.setdefault(k, {})
-    st.setdefault("lastReset", None)
+        if not isinstance(st.get(k), dict):
+            st[k] = {}
+    st["agents"] = {a: r for a, r in st["agents"].items() if isinstance(r, dict) and _is_ts(r.get("since"))}
+    for rec in st["agents"].values():
+        if not _is_ts(rec.get("period")):
+            # Unknown reset moment: at most a week after the pause, so the agent is never stranded.
+            rec["period"] = _ts(_parse(rec["since"]) + timedelta(days=7))
+    for k in ("flags", "clean"):
+        st[k] = {a: t for a, t in st[k].items() if _is_ts(t)}
+    st["periods"] = {p: {a: n for a, n in c.items() if isinstance(n, int)}
+                     for p, c in st["periods"].items() if isinstance(c, dict)}
+    for k in ("lastReset", "lastTick"):
+        if not _is_ts(st.get(k)):
+            st[k] = None
     return st
 
 
