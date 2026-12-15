@@ -114,6 +114,11 @@ VOCABULARY: dict[str, tuple[frozenset, frozenset]] = {
     "manual_step": (frozenset({"owner", "title", "detail"}), frozenset()),
     "verify": (frozenset({"agent", "checks"}), frozenset()),
 }
+_FIELDS = frozenset(f for required, optional in VOCABULARY.values() for f in required | optional)
+# An empty role or context shows as empty to the approver; [] means every check; only a human can own a manual step.
+_DEFAULTS: dict[str, dict[str, Any]] = {
+    "register_agent": {"role": "", "context": ""}, "verify": {"checks": []}, "manual_step": {"owner": "human"},
+}
 DESTRUCTIVE = frozenset({"revoke_keys"})
 NOT_EXECUTED = frozenset({"verify", "manual_step"})  # verify runs at proposal; manual steps are for a human
 PROTECTED_AGENTS = frozenset({"admin", ROLE, decks.SYSTEM_SENDER})
@@ -287,17 +292,23 @@ def _deck(value: Any) -> str:
     return value
 
 
+def _known_names(names: set) -> str:
+    """Field names for a message. Names outside the vocabulary are model text, so they are only counted."""
+    known = sorted(n for n in names if n in _FIELDS)
+    return ", ".join(known + ([f"{len(names) - len(known)} unknown"] if len(names) > len(known) else []))
+
+
 def validate_step(step: Any) -> dict:
     if not isinstance(step, dict):
         raise PlanError("each step must be an object")
     op = step.get("op")
-    if op not in VOCABULARY:
-        raise PlanError(f"unknown step {str(op)[:40]!r}")
+    if not isinstance(op, str) or op not in VOCABULARY:
+        raise PlanError("unknown step")
     required, optional = VOCABULARY[op]
     present = {k for k, v in step.items() if k != "op" and not (k in optional and v is None)}
     unexpected = present - required - optional
     if unexpected:
-        raise PlanError(f"{op}: unexpected field(s) {sorted(unexpected)}")
+        raise PlanError(f"{op}: unexpected field(s) {_known_names(unexpected)}")
     missing = required - present
     if missing:
         raise PlanError(f"{op}: missing field(s) {sorted(missing)}")
@@ -331,12 +342,24 @@ def validate_step(step: Any) -> dict:
         checks = step["checks"]
         if not isinstance(checks, list) or len(checks) > len(boarding.CHECK_IDS):
             raise PlanError("verify checks must be a list of checkpoint ids")
-        bad = [c for c in checks if c not in boarding.CHECK_IDS]
+        bad = [c for c in checks if not isinstance(c, str) or c not in boarding.CHECK_IDS]
         if bad:
-            raise PlanError(f"verify: unknown check(s) {[str(b)[:40] for b in bad]}")
+            raise PlanError(f"verify: {len(bad)} unknown check(s)")
         out["checks"] = sorted(set(checks))
     else:
         out["agent"] = _agent(step["agent"])
+    return out
+
+
+def _fill_defaults(step: Any) -> Any:
+    """The output schema marks only ``op`` as required, so a model may leave out a field with one harmless value.
+    Fill exactly those, when missing or null. Anything that decides who, what or where is never guessed."""
+    if not isinstance(step, dict) or not isinstance(step.get("op"), str):
+        return step
+    out = dict(step)
+    for field, value in _DEFAULTS.get(step["op"], {}).items():
+        if out.get(field) is None:
+            out[field] = list(value) if isinstance(value, list) else value
     return out
 
 
@@ -359,7 +382,7 @@ def validate_plan(raw: Any) -> dict:
     steps = raw["steps"]
     if not isinstance(steps, list) or len(steps) > MAX_STEPS:
         raise PlanError(f"steps must be a list of at most {MAX_STEPS}")
-    return {"summary": summary, "steps": [validate_step(_drop_blank_fields(s)) for s in steps]}
+    return {"summary": summary, "steps": [validate_step(_drop_blank_fields(_fill_defaults(s))) for s in steps]}
 
 
 def plan_sha(plan: dict) -> str:
@@ -568,6 +591,7 @@ _PATH = re.compile(r"[A-Za-z0-9_.\[\]]{1,80}")
 _REASON = re.compile(r"[A-Z][A-Z0-9_]{2,63}")
 _BAD_NAME = re.compile(r"""Unknown name ["']([A-Za-z0-9_]{1,40})["']""")
 _BAD_PATH = re.compile(r"""\bat ['"]([A-Za-z0-9_.\[\]]{1,80})['"]""")
+_KEY_SHAPE = re.compile(r"sk-|AIza|AKIA|AQ\.|(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[a-z])[A-Za-z0-9_-]{24,}")
 _KEY_PHRASES = ("api key not valid", "api key expired")
 
 
@@ -620,7 +644,15 @@ def _diagnose(exc: BaseException, provider: str | None = None) -> str:
         parts.append(f"reason={type(exc.reason).__name__}")
     elif isinstance(exc, _ProviderIssue):
         parts.append(f"issue={exc}")
-    return " ".join(parts)
+    return " ".join(p for p in parts if not _looks_secret(p))
+
+
+def _looks_secret(token: str) -> bool:
+    """True when an extracted token could be a key: part of a configured one, or shaped like a credential."""
+    value = token.partition("=")[2]
+    keys = [os.environ.get(v) or "" for v in ("HUB_BOARDING_LLM_KEY", FALLBACK_VARS[2])]
+    return (any(len(value) >= 6 and value in k for k in keys) or bool(_KEY_SHAPE.search(value))
+            or gates.redact_message({"parts": [{"text": value}]})[1])
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -770,7 +802,8 @@ def _finish(job: Job, outcome: str, *, plan: dict | None = None, usage: dict | N
     return plan_id
 
 
-# A call is bounded at about 125 s (65 s deadline plus one 60 s socket wait). The fallback call starts only when
+# A call normally ends within about 125 s (65 s deadline plus one 60 s socket wait); slow DNS or a server that
+# trickles headers can exceed it, and then the lease check discards the late result. The fallback call starts only when
 # at least this much of the 300 s lease is left, so it ends with margin to spare.
 FALLBACK_MIN_LEASE_LEFT = 135
 
@@ -828,7 +861,8 @@ def run(job: Job) -> None:
             try:
                 plan = validate_plan(raw)
             except PlanError as e:
-                log.warning("boarding.invalid_plan task=%s provider=%s", job.task_id, name)
+                # PlanError texts are built from our own vocabulary only, never from model text.
+                log.warning("boarding.invalid_plan task=%s provider=%s reason=%s", job.task_id, name, e)
                 outcome, reason = "invalid", f"the proposal was rejected ({e})"
                 continue
             _finish(job, "proposed", plan=plan, usage=_usage_note(usage_total, calls, name), model=model)

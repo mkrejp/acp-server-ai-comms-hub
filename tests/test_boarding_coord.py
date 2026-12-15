@@ -704,7 +704,7 @@ def test_blank_foreign_and_optional_fields_are_dropped_but_not_required_ones():
     assert ok["steps"] == [{"op": "place_agent", "agent": "newbie", "deck": "commsbridge"}]
     for bad_step in (
         {"op": "pause_agent", "agent": ""},                       # blank required field still fails
-        {"op": "verify", "agent": "newbie", "checks": None},      # required checks missing
+        {"op": "verify", "agent": "", "checks": None},            # checks default, the agent never does
         {"op": "manual_step", "owner": "human", "title": "t", "detail": ""},
     ):
         with pytest.raises(coord.PlanError):
@@ -995,3 +995,66 @@ def test_empty_foreign_list_is_dropped_but_a_filled_one_rejects():
     assert coord.validate_plan(plan([]))["steps"] == [{"op": "pause_agent", "agent": "newbie"}]
     with pytest.raises(coord.PlanError):
         coord.validate_plan(plan(["registered"]))
+
+
+@pytest.mark.parametrize("step", [
+    {"op": ["x"]}, {"op": {"a": 1}}, {"op": None}, {"op": 1},
+    {"op": "verify", "agent": "newbie", "checks": [["deck"]]}, {"op": "verify", "agent": "newbie", "checks": [{}]},
+])
+def test_odd_json_types_are_a_plan_error_not_a_crash(step):
+    with pytest.raises(coord.PlanError):
+        coord.validate_plan({"summary_for_human": "x", "steps": [step]})
+
+
+def test_odd_json_type_finishes_the_request(coord_client):
+    c = coord_client
+    c.fake.outputs.append({"summary_for_human": "x", "steps": [{"op": ["x"]}]})
+    ask(c)
+    with store.connect() as conn:
+        assert [r["state"] for r in conn.execute("SELECT state FROM tasks WHERE to_agent='boardingcoord'")] == [store.INPUT_REQUIRED]
+        assert [r["outcome"] for r in conn.execute("SELECT outcome FROM boarding_attempts")] == ["invalid"]
+
+
+def test_plan_errors_never_contain_model_text():
+    evil = "SECRETISH" * 300
+    for step in ({"op": evil}, {"op": "pause_agent", "agent": "newbie", evil: "x", "deck": "d"},
+                 {"op": "verify", "agent": "newbie", "checks": [evil]}):
+        with pytest.raises(coord.PlanError) as e:
+            coord.validate_plan({"summary_for_human": "x", "steps": [step]})
+        assert "SECRETISH" not in str(e.value) and len(str(e.value)) < 200
+
+
+def test_only_harmless_missing_fields_get_a_default():
+    def plan(*steps):
+        return coord.validate_plan({"summary_for_human": "x", "steps": list(steps)})["steps"]
+    reg = {"op": "register_agent", "id": "claude-x", "display_name": "ClaudeX", "kind": "claude", "deck": "commsbridge"}
+    out = plan(reg, {"op": "verify", "agent": "claude-x"}, {"op": "manual_step", "title": "t", "detail": "d"})
+    assert out[0]["role"] == out[0]["context"] == "" and out[1]["checks"] == [] and out[2]["owner"] == "human"
+    for field in ("id", "display_name", "kind", "deck"):
+        with pytest.raises(coord.PlanError):
+            plan({k: v for k, v in reg.items() if k != field})
+    with pytest.raises(coord.PlanError):
+        plan({"op": "manual_step", "owner": "grok", "title": "t", "detail": "d"})
+
+
+@pytest.mark.parametrize("error", [
+    {"status": "sk-proj-abcdefghijklmnopqrstuvwxyz0123"},
+    {"details": [{"reason": "AKIAIOSFODNN7EXAMPLE"}]},
+    {"details": [{"fieldViolations": [{"field": "AIzaSyA1234567890abcdefghijklmnopqrstu"}]}]},
+    {"message": 'Unknown name "AIzaSyA1234567890abcdefghijklmnopqrstu"'},
+    {"status": "plainlookingkeypart"},
+])
+def test_key_like_tokens_never_reach_the_log_line(error, monkeypatch):
+    import io
+    from urllib.error import HTTPError
+    monkeypatch.setenv("HUB_BOARDING_LLM_KEY", "xx-plainlookingkeypart-yy")
+    line = coord._diagnose(HTTPError("https://x", 400, "bad", {}, io.BytesIO(json.dumps({"error": error}).encode())))
+    assert line == "kind=HTTPError status=400"
+
+
+def test_invalid_plan_reason_is_logged(coord_client, caplog):
+    c = coord_client
+    c.fake.outputs.append({"summary_for_human": "x", "steps": [{"op": "pause_agent", "agent": "newbie", "deck": "d"}]})
+    with caplog.at_level("WARNING"):
+        ask(c)
+    assert "boarding.invalid_plan" in caplog.text and "reason=pause_agent: unexpected field(s) deck" in caplog.text
