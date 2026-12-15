@@ -231,6 +231,8 @@ def _snapshot(conn, *, context: bool) -> dict:
         members.setdefault(row["deck_id"], []).append(row)
         placed.add(row["agent_id"])
     default = _default_id(conn)
+    from . import handover
+    ho = handover.views(conn, names, notes=context) if handover.enabled() else {}
     decks = []
     for deck in conn.execute("SELECT * FROM decks ORDER BY position, name"):
         rows = [_member(r, names, deck, context=context) for r in members.get(deck["id"], [])]
@@ -243,6 +245,7 @@ def _snapshot(conn, *, context: bool) -> dict:
             "leader": deck["leader"], "commsmate": deck["commsmate"],
             "isDefault": deck["id"] == DEFAULT_DECK, "members": rows,
             **team(deck["id"]), **_open_tasks(conn, deck["id"], listing=context),
+            **({"handover": ho[deck["id"]]} if deck["id"] in ho else {}),
         })
     return {"version": _version(conn), "defaultDeck": default, "decks": decks}
 
@@ -263,6 +266,12 @@ def admin_view() -> dict:
             "SELECT id,at,actor,action,deck_id AS deckId,agent_id AS agent,detail FROM deck_audit "
             "ORDER BY id DESC LIMIT 50")]
         return out
+
+
+def _handover_of(conn, deck_id: str, names: dict) -> dict:
+    from . import handover
+    view = handover.views(conn, names).get(deck_id) if handover.enabled() else None
+    return {"handover": view} if view else {}
 
 
 def mine(agent_id: str, *, record: bool = True) -> dict:
@@ -287,6 +296,7 @@ def mine(agent_id: str, *, record: bool = True) -> dict:
                 "leader": deck["leader"], "leaderName": names.get(deck["leader"] or "", None),
                 "commsmate": deck["commsmate"], "commsmateName": names.get(deck["commsmate"] or "", None),
                 **team(deck["id"]), **_open_tasks(conn, deck["id"], listing=True),
+                **_handover_of(conn, deck["id"], names),
             },
             "role": row["role"] if row else "", "context": row["context"] if row else "",
             "isLeader": deck["leader"] == agent_id, "isCommsmate": deck["commsmate"] == agent_id,

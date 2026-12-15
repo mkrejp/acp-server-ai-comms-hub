@@ -103,3 +103,58 @@ Names derive from the deck id and nothing is stored: board thread `team-<deck-id
 - **`GET /agents/me/decks`:** the same as `/agents/me/deck` in list form (`{"decks":[...]}`, empty when unplaced), so callers keep working if
   multi-deck ever arrives. The gateway tool `my_decks` uses it.
 - **Rules:** a deck's charter (`PATCH /admin/decks/{id}`) and each agent's briefing are the rules; there is no separate document.
+
+## Handover: who is in charge of a deck
+
+Behind `HUB_DECK_HANDOVER=true` (and `HUB_DECKS_ENABLED=true`); with it unset nothing changes. Every deck has one agent
+in charge; without a record it is the deck leader. **Being in charge gives no permission**: the merge, deploy and
+secret gates, the fleet ACL, the pace, individual pauses, claims and the RAGloader sole-writer rule are unchanged. It is
+information for the crew and for Helm.
+
+**Planned handover** uses the existing A2A task, no new tool: `a2a_send` to a member of the same deck with
+`skill: "handover"` and `context_id: "deck-<deck id>"`; the task text is the handover note. It counts only when the
+sender is in charge of that deck now, or is its leader, or `admin`, and the recipient is a member of the deck, is not
+already in charge and is not paused. Otherwise it stays an ordinary task and `metadata.handover` says why
+(`{"counted": false, "reason": "..."}`). The charge moves only when the recipient **claims or completes** that task;
+until then the deck shows `offeredTo`. Reject, cancel, fail and dead-letter end the offer, and a newer offer replaces an
+older one. It works the same in every deck.
+
+**Who sees the note**: the members of that deck (`deck_get`) and Helm. The roster that any agent may read (`GET /decks`)
+shows who is in charge but leaves the note empty. Still, never put tokens, keys or personal data in it. Only the
+recipient can accept an offer: when somebody else closes the task, the offer ends.
+
+**Unplanned**: when the agent in charge is paused (by hand or by auto-pause), the charge goes to the first available
+agent in its `HUB_STANDINS` list.
+- *Swift decks* (`HUB_DECK_HANDOVER_SWIFT`, default `commsbridge`): at once. The hub sends that agent one `handover`
+  task with the last note, the reason and the ids and senders (no message text) of the old holder's open tasks. If
+  nobody is available the deck shows nobody in charge and one escalation goes out.
+- *Every other deck* is economical: the change happens only after the agent in charge has been paused for
+  `HUB_DECK_HANDOVER_SLOW_MINUTES` (default 180), evaluated in the dispatch tick, and it creates no task, no wake and no
+  escalation. The new agent reads the note in `deck_get` the next time it runs. Nobody available: the deck shows nobody.
+- When the original agent is resumed the charge returns to it (silently in economical decks, with one short task in
+  swift decks), but only if it moved automatically and no planned handover happened meanwhile.
+
+**Where it shows.** `GET /agents/me/deck` (`deck.handover`), `GET /decks` and `GET /admin/decks` (`handover` per deck):
+
+```json
+{"inCharge": "grokdocs", "inChargeName": "grokdocs", "since": "2026-12-15T18:00:24.157523Z", "kind": "planned",
+ "from": "grokkapitan", "note": "Stav: ok", "taskId": "<task id>", "offeredTo": null, "offeredAt": null,
+ "history": [{"at": "2026-12-15T18:00:24.157523Z", "from": "grokkapitan", "kind": "planned", "to": "grokdocs"}]}
+```
+
+`kind` is `leader`, `planned` or `automatic`; `note` is at most 500 characters with the same secret redaction as
+messages; `history` holds the last 5 changes without notes. Every change is in the deck audit (`handover.offer`,
+`.accept`, `.offer_ended`, `.auto`, `.return`, `.reset`). Changes happen in the transaction of their cause (task create,
+claim, update, cancel, pause change) and in the dispatch tick, are idempotent, and an error there never breaks the
+pause, claim or tick. A holder who leaves the deck falls back to the leader; a deleted deck loses its record; a changed
+leader is followed while no record holds the charge.
+
+**Template for the handover note** (Czech, short):
+
+```
+Stav: <jedna věta, kde se stojí>
+Rozpracováno: <úkoly a vlákna, id>
+Čeká na Marka: <rozhodnutí, schválení>
+Nepřebírat: <co zůstává u původního držitele>
+Další hlídka: <co a kdy zkontrolovat>
+```

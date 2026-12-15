@@ -174,6 +174,17 @@ def _db_path() -> str:
     return os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3")
 
 
+def _handover(fn: str, conn, *args) -> None:
+    """Deck handover hook (HUB_DECK_HANDOVER): same transaction as its cause, errors never reach the caller."""
+    if os.environ.get("HUB_DECK_HANDOVER", "").strip().lower() != "true":
+        return
+    try:
+        from . import handover
+        handover.guard(fn, conn, *args)
+    except Exception:  # pragma: no cover
+        pass
+
+
 def now() -> str:
     # Fixed width so string comparison == time comparison.
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -312,6 +323,7 @@ def update_pace(update: Callable[[dict], dict], updated_by: str | None = None,
             autopause.on_pace_write(conn, before - after, updated_by, doc)
         except Exception:  # pragma: no cover - never break a pace write
             pass
+        _handover("sync", conn)  # a pause or resume may move the charge of a deck
         if within:
             within(conn, doc)
     return doc
@@ -1106,6 +1118,7 @@ def create_task(
         )
         _insert_message(conn, task_id, caller, ROLE_USER, message)
         _event(conn, task_id, caller, "created", {"to": to_agent, "state": state, "gate": gate})
+        _handover("on_created", conn, task_id, caller, to_agent, skill, context_id, message)
         return _task_dict(conn, _load(conn, task_id))
 
 
@@ -1226,6 +1239,7 @@ def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
         meta = json.loads(_load(conn, task_id)["metadata_json"])
         _merge_delivery(meta, claimedBy=caller, claimedAt=ts, sessionUrl=session_url)
         conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
+        _handover("sync", conn)
         return _task_dict(conn, _load(conn, task_id))
 
 
@@ -1402,6 +1416,7 @@ def post_event(
             "update",
             {"state": new_state, "gate": new_gate, "message": bool(message), "artifact": bool(artifact)},
         )
+        _handover("sync", conn)
         return _task_dict(conn, _load(conn, task_id))
 
 
@@ -1419,6 +1434,7 @@ def cancel(task_id: str, caller: str, admin: bool = False) -> dict:
             (CANCELED, now(), task_id),
         )
         _event(conn, task_id, caller, "canceled")
+        _handover("sync", conn)
         return _task_dict(conn, _load(conn, task_id))
 
 
