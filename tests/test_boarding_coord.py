@@ -981,3 +981,11 @@ def test_diagnose_key_phrase_fallback_and_no_details():
     assert _diag(odd) == "kind=HTTPError status=400 code=INVALID_ARGUMENT"
     assert _diag({"error": {"status": "INVALID_ARGUMENT", "details": [{"reason": "RATE_LIMIT_EXCEEDED"}]}}) == (
         "kind=HTTPError status=400 code=INVALID_ARGUMENT reason=RATE_LIMIT_EXCEEDED")
+
+
+def test_empty_foreign_list_is_dropped_but_a_filled_one_rejects():
+    def plan(checks):
+        return {"summary_for_human": "x", "steps": [{"op": "pause_agent", "agent": "newbie", "checks": checks}]}
+    assert coord.validate_plan(plan([]))["steps"] == [{"op": "pause_agent", "agent": "newbie"}]
+    with pytest.raises(coord.PlanError):
+        coord.validate_plan(plan(["registered"]))

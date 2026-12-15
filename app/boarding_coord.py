@@ -337,14 +337,14 @@ def validate_step(step: Any) -> dict:
 
 
 def _drop_blank_fields(step: Any) -> Any:
-    """The flat output schema lets a model pad a step with null or empty fields. Remove exactly those, and only
+    """The flat output schema lets a model pad a step with null, "" or [] fields. Remove exactly those, and only
     where the field is optional for or foreign to the op. A required field stays (so a blank one still fails), and
     any non-empty foreign field stays and rejects the whole plan in ``validate_step``."""
     if not isinstance(step, dict) or not isinstance(step.get("op"), str) or step["op"] not in VOCABULARY:
         return step
     required, _optional = VOCABULARY[step["op"]]
     return {k: v for k, v in step.items()
-            if k == "op" or k in required or not (v is None or (isinstance(v, str) and not v.strip()))}
+            if k == "op" or k in required or not (v is None or v == [] or (isinstance(v, str) and not v.strip()))}
 
 
 def validate_plan(raw: Any) -> dict:

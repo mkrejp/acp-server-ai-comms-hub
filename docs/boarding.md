@@ -56,8 +56,8 @@ The model never fetches anything and never sees a key.
 
 The schema sent to the provider is deliberately flat (see Limits): a step is one object whose only required property
 is `op`, and every other field is an optional string (`checks` is an array of check ids). The model may therefore pad a
-step with fields that do not belong to its op. Before validation, a field is dropped only when its value is `null` or
-an empty string **and** the field is optional for, or foreign to, that op. A required field is never dropped, and any
+step with fields that do not belong to its op. Before validation, a field is dropped only when its value is `null`,
+an empty string or an empty list **and** the field is optional for, or foreign to, that op. A required field is never dropped, and any
 non-empty foreign field still rejects the whole plan. The vocabulary stays closed and all-or-nothing.
 
 An unknown op, an unexpected or missing field, an id that is not lowercase, `admin`/`boardingcoord`/`hub` as a
