@@ -32,6 +32,8 @@ log = logging.getLogger("acp-hub")
 
 ACTOR = "autopause"
 KEY = "autopause"
+KEY_DRY = "autopause_dry"   # dry mode keeps its own books: they never touch the real ones or the pause policy
+HOLD_LEVELS = ("stop", "standby")
 MODES = ("off", "dry", "on")
 GROUP_WINDOW = timedelta(hours=3)
 RECENT_WORK = timedelta(minutes=60)
@@ -167,8 +169,12 @@ def _active() -> bool:
 
 # --- the ledger (one settings row) -----------------------------------------------------
 
-def _load(conn) -> dict:
-    row = conn.execute("SELECT value_json FROM settings WHERE key=?", (KEY,)).fetchone()
+def _key() -> str:
+    return KEY_DRY if (os.environ.get("HUB_AUTOPAUSE") or "").strip().lower() == "dry" else KEY
+
+
+def _load(conn, key: str | None = None) -> dict:
+    row = conn.execute("SELECT value_json FROM settings WHERE key=?", (key or _key(),)).fetchone()
     try:
         st = json.loads(row["value_json"]) if row else {}
     except ValueError:
@@ -180,12 +186,12 @@ def _load(conn) -> dict:
     return st
 
 
-def _save(conn, st: dict) -> None:
+def _save(conn, st: dict, key: str | None = None) -> None:
     ts = store.now()
     conn.execute(
         "INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?) "
         "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at, "
-        "updated_by=excluded.updated_by", (KEY, json.dumps(st), ts, ACTOR))
+        "updated_by=excluded.updated_by", (key or _key(), json.dumps(st), ts, ACTOR))
 
 
 def note_manual_pause(conn, agent: str) -> None:
@@ -198,16 +204,39 @@ def note_manual_pause(conn, agent: str) -> None:
         _save(conn, st)
 
 
-def on_pace_write(conn, removed: set[str], updated_by: str | None) -> None:
-    """Someone other than auto-pause resumed agents: forget our record, and give them a clean start."""
-    if not removed or updated_by == ACTOR or not _active():
+def level_of(policy: dict) -> str:
+    """The fleet pace by its levers. policy['pace'] says 'custom' while anyone is paused, so look past that."""
+    return pace.name_for({**policy["levers"], "pausedAgents": []})
+
+
+def held_agents(policy: dict, agents: list[str]) -> list[str]:
+    """Agents told to wait by the fleet pace (STOP, STAND BY) or by their own pace limit: silence is obedience."""
+    if level_of(policy) in HOLD_LEVELS:
+        return list(agents)
+    limits = policy.get("agentPaceLimits", {})
+    return [a for a in agents if limits.get(a) in HOLD_LEVELS]
+
+
+def on_pace_write(conn, removed: set[str], updated_by: str | None, doc: dict | None = None) -> None:
+    """A pace write by someone other than auto-pause: agents resumed by hand lose our record and get a clean start;
+    agents now told to wait (STOP, STAND BY, own limit) start counting silence only after the hold."""
+    if not _active() or updated_by == ACTOR:
+        return
+    ts = store.now()
+    held: list[str] = []
+    if doc is not None:
+        held = held_agents({"levers": doc["levers"], "agentPaceLimits": doc.get("agentPaceLimits", {})},
+                           parse_agents(os.environ.get("HUB_AUTOPAUSE_AGENTS"))[0])
+    if not removed and not held:
         return
     st = _load(conn)
-    ts = store.now()
     for agent in removed:
         st["agents"].pop(agent, None)
         st["flags"].pop(agent, None)
         st["clean"][agent] = ts
+    for agent in held:
+        st["clean"][agent] = ts
+        st["flags"].pop(agent, None)
     _save(conn, st)
 
 
@@ -221,37 +250,83 @@ def _last_work(conn, agent: str) -> str | None:
 
 
 def evaluate(conn, now: datetime, cfg: dict, policy: dict, st: dict) -> list[dict]:
-    """One row per listed, registered, not yet paused agent that has unanswered wakes."""
+    """One row per listed, registered, not yet paused agent that has unanswered wakes.
+
+    Agents told to wait (STOP, STAND BY, own limit) are skipped. At DEV SLOW only development tasks (the work
+    skills) count as waiting, and only wakes after the oldest of them count: content and accounting work is
+    meant to wait there, so an agent that ignores it is obedient, not out of credit."""
     ts = _ts(now)
-    paused = set(policy["levers"]["pausedAgents"])
+    paused = set(policy["levers"]["pausedAgents"]) | set(st["agents"]) if cfg["effective"] == "dry" \
+        else set(policy["levers"]["pausedAgents"])
+    held = set(held_agents(policy, cfg["agents"]))
+    limits = policy.get("agentPaceLimits", {})
+    dev_only_all = level_of(policy) == "dev_slow"
     rows = []
     for agent in cfg["agents"]:
-        if agent in paused or not conn.execute("SELECT 1 FROM agents WHERE id=?", (agent,)).fetchone():
+        if agent in paused or agent in held or not conn.execute("SELECT 1 FROM agents WHERE id=?", (agent,)).fetchone():
             continue
         work = _last_work(conn, agent)
         since = max((x for x in (work, st["clean"].get(agent)) if x), default="")
+        marks = ",".join("?" * len(routing.WORKER_SKILLS))
+        dev_only = dev_only_all or limits.get(agent) == "dev_slow"
+        task_filter = f" AND lower(coalesce(skill,'')) IN ({marks})" if dev_only else ""
+        skills = tuple(sorted(routing.WORKER_SKILLS)) if dev_only else ()
+        oldest = conn.execute(
+            "SELECT MIN(created_at), COUNT(*) FROM tasks WHERE to_agent=? AND state=? AND gate IS NULL" + task_filter,
+            (agent, store.SUBMITTED, *skills)).fetchone()
+        waiting = oldest[1]
+        if dev_only and oldest[0]:
+            since = max(since, oldest[0])
         wakes = [r[0] for r in conn.execute(
             "SELECT created_at FROM dispatch_wakes WHERE agent_id=? AND result='woke' AND created_at>? "
             "ORDER BY created_at", (agent, since))]
-        waiting = conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE to_agent=? AND state=? AND gate IS NULL",
-            (agent, store.SUBMITTED)).fetchone()[0]
         lease = conn.execute(
             "SELECT 1 FROM tasks WHERE lease_owner=? AND state=? AND lease_until>=? LIMIT 1",
             (agent, store.WORKING, ts)).fetchone() is not None
         recent = bool(work) and _parse(work) > now - RECENT_WORK
         first = _parse(wakes[0]) if wakes else None
         silent = bool(first) and len(wakes) >= cfg["wakes"] and now - first >= timedelta(minutes=cfg["minutes"])
+        idle_since = max((x for x in (work, st["clean"].get(agent)) if x), default="")
         rows.append({
             "agent": agent, "wakes": len(wakes), "firstWakeAt": wakes[0] if wakes else None, "lastWorkAt": work,
             "waitingTasks": waiting, "liveLease": lease, "workedLastHour": recent,
             "silent": silent and waiting > 0 and not lease and not recent,
-            "noWork3h": not since or _parse(since) < now - GROUP_WINDOW,
+            "noWork3h": not idle_since or _parse(idle_since) < now - GROUP_WINDOW,
         })
     return [r for r in rows if r["wakes"] or r["noWork3h"]]
 
 
 # --- pausing -------------------------------------------------------------------------------
+
+def _record(st: dict, agent: str, reason: str, evidence: dict, period: str, now: datetime, version) -> None:
+    st["agents"][agent] = {"since": _ts(now), "version": version, "reason": reason,
+                           "evidence": evidence, "period": period, "manual": False}
+    if reason == "unresponsive":
+        st["flags"][agent] = _ts(now)
+    counts = st["periods"].setdefault(period, {})
+    counts[agent] = counts.get(agent, 0) + 1
+    for old in sorted(st["periods"])[:-4]:
+        st["periods"].pop(old)
+
+
+def _fresh_start(conn, st: dict, cfg: dict, now: datetime, dry: bool) -> bool:
+    """Switching to 'on' (from dry or off, or with other agents or reset day), or a long gap, starts clean: wakes that
+    were unanswered before are not evidence, fresh silence is needed. Dry mode's own books never carry over."""
+    sig = f"{cfg['mode']}|{','.join(sorted(cfg['agents']))}|{cfg['spec']['raw'] if cfg['spec'] else ''}"
+    last = st.get("lastTick")
+    stale = bool(last) and _parse(last) < now - timedelta(hours=6)
+    dry_newer = False
+    if not dry:
+        d = _load(conn, KEY_DRY).get("lastTick")
+        dry_newer = bool(d) and (not last or d > last)
+    if st.get("sig") == sig and not stale and not dry_newer:
+        return False
+    st["sig"] = sig
+    for agent in cfg["agents"]:
+        st["clean"][agent] = _ts(now)
+        st["flags"].pop(agent, None)
+    return True
+
 
 def _pause(agent: str, reason: str, evidence: dict, period: str, now: datetime) -> dict | None:
     for _ in range(3):
@@ -261,16 +336,9 @@ def _pause(agent: str, reason: str, evidence: dict, period: str, now: datetime) 
             return None  # a human got there first: that pause is theirs
 
         def within(conn, doc):
-            st = _load(conn)
-            st["agents"][agent] = {"since": _ts(now), "version": doc["version"], "reason": reason,
-                                   "evidence": evidence, "period": period, "manual": False}
-            if reason == "unresponsive":
-                st["flags"][agent] = _ts(now)
-            counts = st["periods"].setdefault(period, {})
-            counts[agent] = counts.get(agent, 0) + 1
-            for old in sorted(st["periods"])[:-4]:
-                st["periods"].pop(old)
-            _save(conn, st)
+            st = _load(conn, KEY)
+            _record(st, agent, reason, evidence, period, now, doc["version"])
+            _save(conn, st, KEY)
 
         try:
             saved = store.set_agent_pause(agent, True, policy["version"], ACTOR, within=within)
@@ -313,10 +381,21 @@ def run_tick(now: datetime | None = None) -> dict | None:
     if cfg["effective"] == "off":
         return None
     period = _ts(cfg["next"])
-    with store.connect() as conn:
+    dry = cfg["effective"] == "dry"
+    key = _key()
+    with store.tx() as conn:
         policy = store._read_pace(conn)
-        st = _load(conn)
+        st = _load(conn, key)
+        changed = _fresh_start(conn, st, cfg, now, dry)
+        held = held_agents(policy, cfg["agents"])
+        for agent in held:  # told to wait: silence is obedience, counted only from when the hold ends
+            st["clean"][agent] = _ts(now)
+            st["flags"].pop(agent, None)
+        st["lastTick"] = _ts(now)
+        _save(conn, st, key)
         rows = evaluate(conn, now, cfg, policy, st)
+    if len(held) == len(cfg["agents"]):
+        return None  # nobody to judge: the whole fleet is asked to wait
     counts = st["periods"].get(period, {})
     plan: list[tuple[dict, str, dict]] = []
     capped: list[str] = []
@@ -345,8 +424,13 @@ def run_tick(now: datetime | None = None) -> dict | None:
     result = {"mode": cfg["mode"], "paused": [], "wouldPause": [], "capped": sorted(set(capped))}
     if not plan:
         return result if capped else None
-    if cfg["effective"] == "dry":
+    if dry:  # same decisions, kept in the dry books only; an agent leaves the plan once it is in there
         result["wouldPause"] = [{"agent": r["agent"], "reason": why, "evidence": ev} for r, why, ev in plan]
+        with store.tx() as conn:
+            st = _load(conn, key)
+            for r, why, ev in plan:
+                _record(st, r["agent"], why, ev, period, now, version=None)
+            _save(conn, st, key)
         log.info(json.dumps({"message": f"autopause.dry would_pause={[r['agent'] for r, _, _ in plan]}",
                              "event": "autopause.dry", "plan": result["wouldPause"]}))
         return result
@@ -429,20 +513,32 @@ def catch_up(now: datetime | None = None, force: bool = True) -> dict | None:
     if reset is None:
         return None
     reset_ts = _ts(reset)
+    dry = cfg["mode"] == "dry"
+    key = _key()
     with store.tx() as conn:
-        st = _load(conn)
+        st = _load(conn, key)
         last = st["lastReset"]
         if last is None:
             st["lastReset"] = reset_ts  # first run: nothing earlier to catch up
-            _save(conn, st)
+            _save(conn, st, key)
             return None
         if reset_ts <= last:
             return None
         due = sorted(a for a, rec in st["agents"].items() if rec["since"] < reset_ts)
-    if cfg["mode"] == "dry":
-        log.info(json.dumps({"message": f"autopause.dry would_resume={due}", "event": "autopause.dry_resume",
-                             "agents": due}))
-        return {"mode": "dry", "wouldResume": due}
+        if dry:  # the same bookkeeping as the real resume, in the dry books only, logged once per reset
+            outcome = {a: ("manual" if st["agents"][a].get("manual") else "resumed") for a in due}
+            for a in due:
+                st["agents"].pop(a, None)
+            st["lastReset"] = reset_ts
+            for agent in cfg["agents"]:
+                st["clean"][agent] = _ts(now)
+                st["flags"].pop(agent, None)
+            _save(conn, st, key)
+    if dry:
+        would = sorted(a for a, o in outcome.items() if o == "resumed")
+        log.info(json.dumps({"message": f"autopause.dry would_resume={would}", "event": "autopause.dry_resume",
+                             "agents": would}))
+        return {"mode": "dry", "wouldResume": would, "outcome": outcome}
     outcome = {a: _resume_one(a, now) for a in due}
     if "retry" not in outcome.values():
         with store.tx() as conn:
@@ -473,14 +569,16 @@ def status(conn, now: datetime | None = None) -> dict:
            "agents": cfg["agents"], "ignored": cfg["ignored"],
            "limits": {"wakes": cfg["wakes"], "minutes": cfg["minutes"], "groupMin": cfg["group_min"],
                       "maxPausesPerPeriod": MAX_PER_PERIOD},
-           "paused": [], "candidates": [], "capped": []}
+           "paused": [], "candidates": [], "capped": [], "held": []}
     if cfg["mode"] == "off":
         return out
     st = _load(conn)
-    out["paused"] = [{"agent": a, **{k: rec.get(k) for k in ("since", "reason", "evidence", "manual")}}
+    out["paused"] = [{"agent": a, "simulated": cfg["mode"] == "dry",
+                      **{k: rec.get(k) for k in ("since", "reason", "evidence", "manual")}}
                      for a, rec in sorted(st["agents"].items())]
     if cfg["effective"] != "off":
         policy = store._read_pace(conn)
+        out["held"] = held_agents(policy, cfg["agents"])  # told to wait by the pace: never judged
         counts = st["periods"].get(_ts(cfg["next"]), {})
         for r in evaluate(conn, now, cfg, policy, st):
             if r["wakes"]:

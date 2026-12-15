@@ -71,12 +71,12 @@ only RAG writer; such an entry is refused when the setting is read and listed un
 (`a=a`) is ignored. If no stand-in is available the task simply waits as before.
 
 **Automatic pause and resume (`HUB_AUTOPAUSE`).** The Grok agents share one credit quota. When it runs out, gateway
-wakes still answer 200 but nobody claims anything. Off by default; `off`, `dry` (compute and log, change nothing) or `on`.
+wakes still answer 200 but nobody claims anything. Off by default; `off`, `dry` or `on`. `dry` computes and logs everything but never pauses or resumes anyone: it changes no pause, sends no escalation, and keeps its own bookkeeping under a separate settings key (`autopause_dry`) that never affects the pause policy or a later `on`.
 It runs in the dispatch tick, after that tick's wakes were recorded.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HUB_AUTOPAUSE` | `off` | `off`, `dry` or `on` |
+| `HUB_AUTOPAUSE` | `off` | `off`, `dry` or `on` (dry mode simulates the pauses, the group rule, the caps and the reset in its own books, so it predicts the real run; it logs would-pause once per agent and would-resume once per reset) |
 | `HUB_AUTOPAUSE_AGENTS` | unset | Explicit ids. No wildcards, never `admin` or a Claude role (`claude-*`, `fleetclaude`); refused entries are in `ignored`. `grokragloader` may be listed: pausing only makes its tasks wait, it has no stand-in |
 | `HUB_AUTOPAUSE_WAKES` / `_MINUTES` | `2` / `30` | Unanswered successful gateway wakes, and the first one at least this old |
 | `HUB_AUTOPAUSE_GROUP_MIN` | `2` | This many silent listed agents within 3 h pause every listed agent that did no work in those 3 h (`0` = off) |
@@ -86,7 +86,14 @@ It runs in the dispatch tick, after that tick's wakes were recorded.
   first one no claim, update, message or task created by the agent. Reading the inbox is not work. Failed wakes
   (`failed`, `no_route`) are delivery problems and do not count. An agent with a live lease, or that worked in the last
   60 minutes, is never paused. Already dead-lettered tasks of a paused agent can move to a stand-in like any waiting task.
-- **Timing** (task created at minute 0, one tick every 2 minutes; measured in the tests): paused at about minute 30 at
+- **Told to wait is not silent.** At STOP and STAND BY, and for an agent whose own pace limit is stop or standby,
+  nothing is detected (no pause, no dry plan) and silence is counted only from the moment the hold ends. At DEV SLOW
+  only development work counts (tasks with a work skill: code, dev, docs, review, runbook, implement, pr, write), and
+  only wakes after the oldest such waiting task: content, ingestion and accounting work is meant to wait there
+  (`docs/fleet-pace.md`).
+- **Starting clean.** Switching to `on` (from `off` or `dry`), changing the agent list or reset time, or a gap of more
+  than 6 hours between ticks starts a clean period: wakes that went unanswered before do not count, fresh silence is needed.
+- **Timing** (development task created at minute 0, one tick every 2 minutes; measured in the tests): paused at about minute 30 at
   SLOW, DEV SLOW, HALF and FULL; without auto-pause the task is dead-lettered at 90 (SLOW, DEV SLOW), 60 (HALF) and
   44 (FULL).
 - **The pause** is the manual one (`store.set_agent_pause`: version check, history, audit, stand-in sweep) with actor

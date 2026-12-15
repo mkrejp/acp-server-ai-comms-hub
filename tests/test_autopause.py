@@ -37,6 +37,8 @@ def env(tmp_path, monkeypatch):
 def c(env):
     from app.main import app
     with TestClient(app) as client:
+        from app import autopause
+        autopause.run_tick(NOW - timedelta(hours=4))     # switching on starts clean; the first tick sets that start
         yield client
 
 
@@ -96,10 +98,19 @@ def unpause_by_hand(agent):
     return store.set_agent_pause(agent, False, store.get_pace()["version"], "marek")
 
 
-def ledger():
+def ledger(key=None):
     from app import autopause, store
     with store.connect() as conn:
-        return autopause._load(conn)
+        return autopause._load(conn, key or autopause.KEY)
+
+
+def keep_alive(at, key=None):
+    """Pretend the hub ticked a minute before `at`: tests jump over days, a real hub ticks every 2 minutes."""
+    from app import autopause, store
+    with store.tx() as conn:
+        st = autopause._load(conn, key or autopause.KEY)
+        st["lastTick"] = ts(at - timedelta(minutes=1))
+        autopause._save(conn, st, key or autopause.KEY)
 
 
 def esc_tasks():
@@ -176,12 +187,13 @@ def test_silent_agent_is_paused_like_a_manual_pause_with_record_and_one_escalati
 def test_dry_mode_changes_nothing(c, env):
     from app import autopause, store
     env.setenv("HUB_AUTOPAUSE", "dry")
+    autopause.run_tick(NOW - timedelta(hours=4))              # dry has its own books and its own clean start
     silent(c, "grokdocs")
     out = autopause.run_tick(NOW)
     assert [p["agent"] for p in out["wouldPause"]] == ["grokdocs"] and paused() == set()
-    assert esc_tasks() == [] and ledger()["agents"] == {}
+    assert esc_tasks() == [] and ledger(autopause.KEY)["agents"] == {}
     st = c.get("/admin/dispatch/status", headers=AH).json()["autopause"]
-    assert st["candidates"][0]["agent"] == "grokdocs" and st["candidates"][0]["silent"] is True
+    assert st["paused"][0]["agent"] == "grokdocs" and st["paused"][0]["simulated"] is True
 
 
 def test_thresholds_and_what_counts_as_work(c, env):
@@ -348,6 +360,7 @@ def test_pause_after_the_reset_belongs_to_the_next_period(c, env):
     later = after + timedelta(hours=2)                        # wakes before the grace start (the catch-up) never count
     wake("grokdocs", 50, base=later)
     wake("grokdocs", 20, base=later)
+    keep_alive(later)
     autopause.run_tick(later)
     autopause.catch_up(later + timedelta(minutes=10))
     assert paused() == {"grokdocs"}                           # since > reset: not resumed until the next one
@@ -471,14 +484,15 @@ def test_manual_pause_racing_the_resume_rolls_the_resume_back(c, env, monkeypatc
 
 # --- the timing table -------------------------------------------------------------------------
 
-def _simulate(c, env, pace_name, mode):
+def _simulate(c, env, pace_name, mode, skill=None):
     """Minutes (2-minute ticks) until grokdocs is auto-paused, or its task is dead-lettered."""
     from app import autopause, dispatch, pace, store
     env.setattr(dispatch, "wake_via_gateway", lambda agent, tasks, attempt: "woke")
     env.setenv("HUB_AUTOPAUSE", mode)
     store.set_pace(pace.validate({"pace": pace_name}, by="test"), "test")
-    t = send(c, "grokkapitan", "grokdocs")
+    t = send(c, "grokkapitan", "grokdocs", **({"skill": skill} if skill else {}))
     base = datetime.now(timezone.utc)
+    autopause.run_tick(base - timedelta(hours=4))
     for minute in range(0, 240, 2):
         out = dispatch.tick(base + timedelta(minutes=minute))
         if t["id"] in out["deadLettered"]:
@@ -492,7 +506,7 @@ def _simulate(c, env, pace_name, mode):
 def test_autopause_always_fires_before_the_dead_letter_rule(c, env, pace_name, capsys):
     env.setenv("HUB_AUTOPAUSE_RESUME", "wed 18:30 Europe/Prague")
     env.setenv("HUB_AUTOPAUSE_GROUP_MIN", "0")
-    what, paused_at = _simulate(c, env, pace_name, "on")
+    what, paused_at = _simulate(c, env, pace_name, "on", skill="code")
     assert what == "paused"
     from app import store
     with store.tx() as conn:  # same scenario without auto-pause
@@ -500,7 +514,7 @@ def test_autopause_always_fires_before_the_dead_letter_rule(c, env, pace_name, c
         conn.execute("DELETE FROM dispatch_wakes")
         conn.execute("DELETE FROM dispatch_deliveries")
         conn.execute("DELETE FROM tasks")
-    what2, dead_at = _simulate(c, env, pace_name, "off")
+    what2, dead_at = _simulate(c, env, pace_name, "off", skill="code")
     print(f"TIMING {pace_name}: paused at {paused_at} min, dead-letter at {dead_at} min")
     assert what2 == "dead" and paused_at < dead_at
 
@@ -512,3 +526,133 @@ def test_manual_pause_and_resume_work_as_before_when_off(c, env):
     pause_by_hand("grokdocs")
     unpause_by_hand("grokdocs")
     assert paused() == set()
+
+
+# --- the fleet pace: waiting is obedience, not silence --------------------------------------------
+
+def set_level(level):
+    from app import pace, store
+    store.set_pace(pace.validate({"pace": level}, by="test"), "test")
+
+
+def set_clean(agent, at):
+    from app import autopause, store
+    with store.tx() as conn:
+        st = autopause._load(conn, autopause.KEY)
+        st["clean"][agent] = ts(at)
+        autopause._save(conn, st, autopause.KEY)
+
+
+@pytest.mark.parametrize("level", ["stop", "standby"])
+def test_stop_and_standby_do_nothing_and_silence_counts_from_the_return(c, env, level):
+    from app import autopause
+    silent(c, "grokdocs")                                     # two wakes, then the order to wait
+    set_level(level)
+    assert "grokdocs" in ledger()["clean"]                    # the pace write itself starts the clean period
+    assert autopause.run_tick(NOW) is None and paused() == set()
+    env.setenv("HUB_AUTOPAUSE", "dry")
+    autopause.run_tick(NOW - timedelta(hours=4))
+    assert autopause.run_tick(NOW) is None and ledger(autopause.KEY_DRY)["agents"] == {}   # no dry plan either
+    env.setenv("HUB_AUTOPAUSE", "on")
+    set_level("half")
+    for agent in AGENTS.split(","):
+        set_clean(agent, NOW)                                 # the hold ended at NOW
+    keep_alive(NOW + timedelta(minutes=10))
+    assert autopause.run_tick(NOW + timedelta(minutes=10)) is None and paused() == set()   # old wakes: obedient
+    later = NOW + timedelta(minutes=40)
+    wake("grokdocs", 35, base=later)
+    wake("grokdocs", 15, base=later)
+    keep_alive(later)
+    assert [p["agent"] for p in autopause.run_tick(later)["paused"]] == ["grokdocs"]
+
+
+def test_an_agent_held_by_its_own_pace_limit_is_not_judged(c, env):
+    from app import autopause, store
+    env.setenv("HUB_AUTOPAUSE_GROUP_MIN", "0")
+    silent(c, "grokdocs")
+    silent(c, "grokcontent")
+    store.set_agent_pace_limit("grokdocs", "standby", store.get_pace()["version"] if store.get_pace() else 0, "marek")
+    clean = ledger()["clean"]                                 # the limit write restarted only grokdocs' clean period
+    assert clean["grokdocs"] > clean["grokcontent"]
+    out = autopause.run_tick(NOW)
+    assert [p["agent"] for p in out["paused"]] == ["grokcontent"] and paused() == {"grokcontent"}
+    assert c.get("/admin/dispatch/status", headers=AH).json()["autopause"]["held"] == ["grokdocs"]
+
+
+def test_dev_slow_only_development_work_counts(c, env):
+    from app import autopause, store
+    set_level("dev_slow")
+    for agent in AGENTS.split(","):
+        set_clean(agent, NOW - timedelta(hours=4))
+    content = send(c, "grokkapitan", "grokdocs", skill="ingest")      # meant to wait at DEV SLOW
+    wake("grokdocs", 50)
+    wake("grokdocs", 20)
+    assert autopause.run_tick(NOW) is None and paused() == set()
+    dev = send(c, "grokkapitan", "grokcontent", skill="code")
+    late = send(c, "grokkapitan", "grokhelper", skill="code")
+    spare = send(c, "grokkapitan", "grokspare", skill="code")
+    with store.tx() as conn:
+        conn.execute("UPDATE tasks SET created_at=? WHERE id=?", (ago(60), dev["id"]))
+        conn.execute("UPDATE tasks SET created_at=? WHERE id IN (?,?)", (ago(10), late["id"], spare["id"]))
+    for agent in ("grokcontent", "grokhelper"):
+        wake(agent, 50)
+        wake(agent, 20)
+    env.setenv("HUB_AUTOPAUSE_GROUP_MIN", "0")
+    out = autopause.run_tick(NOW)                             # the wakes of grokhelper came before its code task
+    assert [p["agent"] for p in out["paused"]] == ["grokcontent"] and "grokdocs" not in paused()
+
+
+# --- dry mode keeps its own books --------------------------------------------------------------------
+
+def test_dry_mode_logs_once_per_reset_applies_grace_and_never_touches_real_books(c, env, caplog):
+    import logging
+    from app import autopause
+    env.setenv("HUB_AUTOPAUSE", "dry")
+    autopause.run_tick(NOW - timedelta(hours=4))
+    autopause.catch_up(NOW)
+    silent(c, "grokdocs")
+    autopause.run_tick(NOW)
+    assert autopause.run_tick(NOW + timedelta(minutes=2)) is None            # planned once, not on every tick
+    real_before = ledger(autopause.KEY)
+    with caplog.at_level(logging.INFO, logger="acp-hub"):
+        first = autopause.catch_up(RESET + timedelta(minutes=1))
+        again = autopause.catch_up(RESET + timedelta(minutes=3))
+    assert first["wouldResume"] == ["grokdocs"] and again is None
+    assert sum("autopause.dry_resume" in r.getMessage() for r in caplog.records) == 1
+    dry = ledger(autopause.KEY_DRY)
+    assert dry["lastReset"] == ts(RESET) and dry["agents"] == {} and dry["clean"]["grokdocs"]
+    assert ledger(autopause.KEY) == real_before and paused() == set()        # real books and policy untouched
+    after = RESET + timedelta(hours=1)
+    assert all(r["wakes"] == 0 for r in _rows(after))                         # grace: pre-reset silence never counts
+
+
+def test_dry_group_rule_predicts_the_real_run(c, env):
+    from app import autopause
+    env.setenv("HUB_AUTOPAUSE", "dry")
+    autopause.run_tick(NOW - timedelta(hours=4))
+    silent(c, "grokdocs")
+    autopause.run_tick(NOW)                                                    # first agent flagged, in dry books
+    later = NOW + timedelta(hours=2)
+    send(c, "grokkapitan", "grokcontent")
+    wake("grokcontent", 100, base=later)
+    wake("grokcontent", 70, base=later)
+    keep_alive(later, autopause.KEY_DRY)
+    out = autopause.run_tick(later)
+    assert {p["agent"]: p["reason"] for p in out["wouldPause"]} == {
+        "grokcontent": "unresponsive", "grokhelper": "group", "grokspare": "group"}
+    assert paused() == set() and esc_tasks() == []
+
+
+def test_switching_dry_to_on_needs_fresh_evidence(c, env):
+    from app import autopause
+    env.setenv("HUB_AUTOPAUSE", "dry")
+    autopause.run_tick(NOW - timedelta(hours=4))
+    silent(c, "grokdocs")
+    assert autopause.run_tick(NOW)["wouldPause"]                               # silence seen in dry mode
+    env.setenv("HUB_AUTOPAUSE", "on")
+    assert autopause.run_tick(NOW + timedelta(minutes=1)) is None and paused() == set()
+    later = NOW + timedelta(minutes=41)
+    wake("grokdocs", 35, base=later)                                           # fresh wakes after the switch
+    wake("grokdocs", 15, base=later)
+    keep_alive(later)
+    assert [p["agent"] for p in autopause.run_tick(later)["paused"]] == ["grokdocs"]

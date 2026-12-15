@@ -296,7 +296,7 @@ def update_pace(update: Callable[[dict], dict], updated_by: str | None = None,
         )
         try:  # auto-pause bookkeeping: a pause removed by anyone else ends the automatic one
             from . import autopause
-            autopause.on_pace_write(conn, before - after, updated_by)
+            autopause.on_pace_write(conn, before - after, updated_by, doc)
         except Exception:  # pragma: no cover - never break a pace write
             pass
         if within:
