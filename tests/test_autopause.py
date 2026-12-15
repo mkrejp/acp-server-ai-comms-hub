@@ -797,3 +797,22 @@ def test_a_record_without_a_valid_reset_moment_is_resumed_within_a_week(c, env):
     assert "grokdocs" in paused()
     ap.catch_up(NOW + timedelta(days=7, minutes=1))
     assert "grokdocs" not in paused()
+
+
+def test_roster_marks_only_automatic_pauses(c, env):
+    import app.autopause as ap
+    from app import store
+
+    def flags():
+        return {r["agent"]: r["autoPaused"] for r in store.agent_pause_snapshot()["agents"] if r["manuallyPaused"]}
+
+    silent(c, "grokdocs")
+    ap.run_tick(NOW)
+    pause_by_hand("grokspare")
+    assert flags() == {"grokdocs": True, "grokspare": False}
+    with store.tx() as conn:
+        ap.note_manual_pause(conn, "grokdocs")                 # a human pause over the automatic one
+    assert flags() == {"grokdocs": False, "grokspare": False}
+    with store.tx() as conn:
+        conn.execute("UPDATE settings SET value_json='[1]' WHERE key=?", (ap.KEY,))
+    assert flags() == {"grokdocs": False, "grokspare": False}  # damaged bookkeeping does not break the roster

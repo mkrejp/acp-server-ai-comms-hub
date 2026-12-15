@@ -142,6 +142,12 @@ CREATE TABLE IF NOT EXISTS agent_pause_receipts (
     command_version INTEGER NOT NULL,
     receipt_json TEXT
 );
+CREATE TABLE IF NOT EXISTS agent_pause_times (
+    agent_id   TEXT PRIMARY KEY,
+    paused_at  TEXT,                       -- last time the agent was put on pausedAgents, by a human or auto-pause
+    resumed_at TEXT                        -- last time it was taken off
+);
+CREATE INDEX IF NOT EXISTS events_actor ON events(actor, created_at);
 
 CREATE TABLE IF NOT EXISTS pace_acks (
     agent_id         TEXT PRIMARY KEY,
@@ -294,6 +300,13 @@ def update_pace(update: Callable[[dict], dict], updated_by: str | None = None,
                ON CONFLICT(agent_id) DO UPDATE SET command_version=excluded.command_version, receipt_json=NULL""",
             [(agent, doc["version"]) for agent in changed],
         )
+        ts = now()
+        for column, agents in (("paused_at", after - before), ("resumed_at", before - after)):
+            conn.executemany(
+                f"""INSERT INTO agent_pause_times(agent_id, {column}) VALUES (?, ?)
+                    ON CONFLICT(agent_id) DO UPDATE SET {column}=excluded.{column}""",
+                [(agent, ts) for agent in agents],
+            )
         try:  # auto-pause bookkeeping: a pause removed by anyone else ends the automatic one
             from . import autopause
             autopause.on_pace_write(conn, before - after, updated_by, doc)
@@ -358,13 +371,34 @@ def _agent_dispatch_blocked(policy: dict, agent: str) -> bool:
             or policy.get("agentPaceLimits", {}).get(agent) in ("stop", "standby"))
 
 
+# States in which the recipient has put the task down: finished, or waiting for somebody else.
+STOPPED_STATES = (*sorted(TERMINAL), INPUT_REQUIRED, AUTH_REQUIRED)
+
+
+def _auto_paused(conn: sqlite3.Connection) -> dict[str, dict]:
+    """Agents whose current pause is an automatic one (no answer to their wakes), not a human decision."""
+    try:
+        from . import autopause
+        return {a: rec for a, rec in autopause._load(conn, autopause.KEY)["agents"].items() if not rec.get("manual")}
+    except Exception:  # the roster must not depend on auto-pause bookkeeping
+        return {}
+
+
 def agent_pause_snapshot(agent: str | None = None) -> dict:
     observed_at = now()
     with connect() as conn:
         conn.execute("BEGIN")
         policy = _read_pace(conn)
+        auto = _auto_paused(conn)
+        marks = ",".join("?" * len(STOPPED_STATES))
         rows = conn.execute(
-            """SELECT a.id, a.display_name, a.kind, a.last_seen_at, r.command_version, r.receipt_json,
+            f"""SELECT a.id, a.display_name, a.kind, a.last_seen_at, r.command_version, r.receipt_json,
+                      p.paused_at, p.resumed_at,
+                      (SELECT MAX(e.created_at) FROM events e WHERE e.actor=a.id) AS last_event,
+                      (SELECT MAX(e.created_at) FROM events e WHERE e.actor=a.id AND e.type='claimed') AS work_started,
+                      (SELECT MAX(e.created_at) FROM events e JOIN tasks t ON t.id=e.task_id AND t.to_agent=a.id
+                       WHERE e.actor=a.id AND e.type='update'
+                         AND json_extract(e.payload_json, '$.state') IN ({marks})) AS work_stopped,
                       (SELECT COUNT(*) FROM tasks t
                        WHERE t.to_agent=a.id AND t.state=?
                          AND (t.lease_owner=a.id OR (a.id='grokdocs' AND t.lease_owner=?))
@@ -372,8 +406,9 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
                       (SELECT COUNT(*) FROM spawns s
                        WHERE s.role=a.id AND s.status='pending') AS pending
                FROM agents a LEFT JOIN agent_pause_receipts r ON r.agent_id=a.id
+                             LEFT JOIN agent_pause_times p ON p.agent_id=a.id
                WHERE a.id != 'admin' AND (? IS NULL OR a.id=?) ORDER BY a.id""",
-            (WORKING, DOCUMENTATOR_LEASE_OWNER, observed_at, agent, agent),
+            (*STOPPED_STATES, WORKING, DOCUMENTATOR_LEASE_OWNER, observed_at, agent, agent),
         ).fetchall()
     if agent is not None and not rows:
         raise HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
@@ -387,6 +422,12 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
             "agent": row["id"], "name": row["display_name"], "kind": row["kind"],
             "paused": _agent_dispatch_blocked(policy, row["id"]),
             "manuallyPaused": row["id"] in paused,
+            "autoPaused": row["id"] in paused and row["id"] in auto,
+            "pausedAt": row["paused_at"] or auto.get(row["id"], {}).get("since"),
+            "resumedAt": row["resumed_at"],
+            "workStartedAt": row["work_started"], "workStoppedAt": row["work_stopped"],
+            # Claude roles act through a shared identity, so their own last_seen_at stays empty: use their last event too.
+            "lastActiveAt": max((t for t in (row["last_seen_at"], row["last_event"]) if t), default=None),
             "paceLimit": policy.get("agentPaceLimits", {}).get(row["id"]),
             "controllable": row["id"] == row["id"].lower(),
             "activeLeases": row["leases"], "pendingSpawns": row["pending"], "lastSeenAt": row["last_seen_at"],
