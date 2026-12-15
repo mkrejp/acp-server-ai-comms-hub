@@ -301,3 +301,57 @@ def test_status_reports_map_ignored_and_no_secrets(c, env):
     assert st["standins"]["active"] == {"grokdocs": "grokhelper"}
     assert len(st["standins"]["ignored"]) == 1
     assert "key" not in str(st["standins"]).lower()
+
+
+# --- permissions and failures ---------------------------------------------------
+
+def _row(task_id):
+    from app import store
+    with store.connect() as conn:
+        return dict(conn.execute("SELECT to_agent, state FROM tasks WHERE id=?", (task_id,)).fetchone())
+
+
+def test_enforced_policy_limits_stand_ins_to_those_the_sender_may_reach(c, env):
+    from app import fleet_acl, standins, store
+    task = send(c, "grokhelper", "grokdocs")["id"]
+    env.setenv("HUB_STANDINS", "grokdocs=claude-hook,grokspare")
+    quiet_pause("grokdocs")
+    env.setenv("FLEET_ACL_MODE", "enforce")
+    assert standins.sweep() == [] and _row(task)["to_agent"] == "grokdocs"  # no grant: the task waits
+    with store.tx() as conn:
+        conn.execute("INSERT INTO fleet_principals VALUES ('bot:grokhelper','bot','h','active',?)", (store.now(),))
+        conn.execute("INSERT INTO fleet_grants(subject_type,subject_id,role,scope_type,scope_id) "
+                     "VALUES ('principal','bot:grokhelper','crew','resource','agent:grokspare')")
+    assert standins.sweep(dry_run=True) == [{"task": task, "from": "grokdocs", "to": "grokspare"}]
+    standins.sweep()
+    assert _row(task)["to_agent"] == "grokspare"  # the first stand-in is skipped, the permitted one gets it
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_policy_not_enforced_means_no_restriction(c, env, mode):
+    from app import standins
+    task = send(c, "grokhelper", "grokdocs")["id"]
+    env.setenv("HUB_STANDINS", "grokdocs=claude-hook")
+    quiet_pause("grokdocs")
+    env.setenv("FLEET_ACL_MODE", mode)
+    standins.sweep()
+    assert _row(task)["to_agent"] == "claude-hook"
+
+
+def test_a_failing_cover_never_fails_the_send(c, env):
+    from app import standins, store
+    env.setattr(standins, "cover", lambda task_id: 1 / 0)
+    task = send(c, "grokhelper", "grokdocs")["id"]
+    with store.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE to_agent='grokdocs'").fetchone()[0] == 1
+    assert _row(task)["state"] == store.SUBMITTED
+
+
+def test_a_live_lease_without_an_owner_is_left_alone(c, env):
+    from app import standins, store
+    task = send(c, "grokhelper", "grokdocs")["id"]
+    env.setenv("HUB_STANDINS", "grokdocs=claude-hook")
+    with store.tx() as conn:
+        conn.execute("UPDATE tasks SET lease_until=? WHERE id=?", (store._later(600), task))
+    quiet_pause("grokdocs")
+    assert standins.sweep() == [] and _row(task)["to_agent"] == "grokdocs"

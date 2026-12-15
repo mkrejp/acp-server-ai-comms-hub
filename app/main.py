@@ -464,7 +464,11 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
     )
     if idem:
         dispatch.remember_idempotent(caller, idem, task["id"])
-    covered = standins.cover(task["id"])  # HUB_STANDINS: the agent is paused, a stand-in takes the task
+    try:  # HUB_STANDINS: the agent is paused, a stand-in takes the task
+        covered = standins.cover(task["id"])
+    except Exception as e:  # the task exists: failing here would make the sender create it twice
+        covered = None
+        _log("standins.failed", task=task["id"], kind=type(e).__name__)
     if covered:
         _log("task.standin", task=task["id"], frm=target, to=covered["metadata"]["hub"]["to"])
         task, target = covered, covered["metadata"]["hub"]["to"]
