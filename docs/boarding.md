@@ -22,7 +22,7 @@ The checklist itself is in [decks.md](decks.md#onboarding-checkpoints) (`GET /ad
 | `GET /admin/boarding/verify[?agents=a,b]` | admin key | The verification report: every check as `pass` / `fail` / `unobservable` (`done` and `na` pass, `pending` and `attention` fail, `manual` is unobservable), the next human-readable action, totals and `awaitingPlacement`. No model. |
 | `POST /admin/boarding/{agent}/manual` | admin key | `{item: "gateway" \| "webhook", confirmed: bool}`: a human confirms what the Hub cannot see. The checkpoint then shows `done` with who and when. Stored in `boarding_manual`. |
 | `POST /admin/boarding/{agent}/welcome` | admin key | Queue the welcome task again, for example for agents placed by the initial layout. |
-| `POST /admin/boarding/{agent}/profile` | admin key | Optional fields `{chatUrl?, wakeVia?}`: a link to the agent's chat (shown on its Helm card) and the agent that wakes it. See [card-wake.md](card-wake.md#waker-relay-and-chat-link-boarding-fields). |
+| `POST /admin/boarding/{agent}/profile` | admin key | Mate card fields `{chatUrl?, wakeVia?, summary?, contact?}`: chat link, waker, one-sentence summary, and contact JSON (ids/skills/howto/notes). See [card-wake.md](card-wake.md#waker-relay-and-mate-contact-card-boarding-fields). |
 
 The fixed paths `verify`, `status`, `requests` and `plans` are matched before `/admin/boarding/{agent}`, so an agent
 with one of those ids cannot be read through that one route (use `GET /admin/boarding` or `/verify?agents=`).
@@ -152,4 +152,23 @@ Approved by Marek on 2026-12-10. Checkpoint `wake` is part of `ready`:
 | `pending` | No wake path. Next action: give it one of the above. |
 
 `webhook` is now `done` on its own when the gateway reports the agent's webhook. The boarding report also carries
-`chatUrl` and `wakeVia`.
+`chatUrl`, `wakeVia`, `summary` and `contact`.
+
+## Mate contact card checkpoint (required)
+
+Approved with the CursorSecondOfficer boarding work on 2026-12-15. Checkpoint `contact` is part of `ready`:
+
+| Status | When |
+| --- | --- |
+| `done` | Non-empty `summary`, a valid https `chatUrl`, and `contact` with at least one of `ids`, `skills`, or `howto`. |
+| `pending` | Any of those missing. Next action: `POST /admin/boarding/{id}/profile`. |
+
+Example body for **cursorofficer** (also in [examples/cursorofficer-profile.json](examples/cursorofficer-profile.json)):
+
+```bash
+curl -X POST "$HUB/admin/boarding/cursorofficer/profile" \
+  -H "Authorization: Bearer $HUB_ADMIN_KEY" -H "Content-Type: application/json" \
+  --data-binary @docs/examples/cursorofficer-profile.json
+```
+
+Or save the same fields in Helm → Fleet → Boarding profile → **Save mate contact card**.

@@ -1,0 +1,13 @@
+{
+  "chatUrl": "https://cursor.com/agents/bc-c761b8db-7afc-4447-978a-cb71a658b8d6",
+  "summary": "CursorSecondOfficer is the fleet's second officer and dispatcher: board and A2A only, covering Kapitán and ClaudeFirstOfficer when they are away.",
+  "contact": {
+    "ids": {
+      "automation": "b28ad247-b2ed-4cef-a79f-a626db45502d",
+      "aliases": ["CursorSecondOfficer", "cursor-second-officer"]
+    },
+    "skills": ["dispatch", "board", "a2a", "pace"],
+    "howto": "A2A to cursorofficer; Helm Wake uses gateway webhook.",
+    "notes": "Dispatcher only — no code/PRs."
+  }
+}

@@ -65,8 +65,10 @@ Same flag and admin key as the deck routes.
 | `gateway` | inferred from `inbox` | `manual` until the agent reaches its inbox; `na` for roles |
 | `webhook` | gateway `GET /internal/v1/wake-targets` | `done` when the gateway reports a webhook, else `manual` |
 | `wake` | card-wake routing | **required**; see [boarding.md](boarding.md#wake-path-checkpoint-required) |
+| `contact` | agent_profile | **required**; summary + chatUrl + contact ids/skills/howto — see [card-wake.md](card-wake.md#waker-relay-and-mate-contact-card-boarding-fields) |
 
-`ready` means registered, placed, brief read, inbox seen and a wake path (since 10 Dec 2026). `manualSteps` lists the operator's commands and the
+`ready` means registered, placed, brief read, inbox seen, a wake path (since 10 Dec 2026), and a mate contact card
+(since 15 Dec 2026). `manualSteps` lists the operator's commands and the
 variable **names** to set (`MCP_TOKEN_<ID>_HASH`, ...); it never contains a value.
 
 ## Fleet ACL

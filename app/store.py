@@ -915,8 +915,19 @@ def get_agent(agent_id: str) -> dict | None:
 
 
 def list_agents() -> list[dict]:
+    from . import agent_profile
+
     with connect() as conn:
-        return [_agent_dict(r) for r in conn.execute("SELECT * FROM agents ORDER BY id")]
+        agents = [_agent_dict(r) for r in conn.execute("SELECT * FROM agents ORDER BY id")]
+    profiles = agent_profile.all_profiles()
+    for agent in agents:
+        profile = profiles.get(agent["id"]) or {}
+        agent["summary"] = profile.get("summary") or agent.get("description") or None
+        agent["chatUrl"] = profile.get("chatUrl")
+        agent["contact"] = profile.get("contact") or {}
+        if profile.get("wakeVia"):
+            agent["wakeVia"] = profile["wakeVia"]
+    return agents
 
 
 # --- tasks -------------------------------------------------------------------

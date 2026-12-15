@@ -326,17 +326,24 @@ async def agent_card(request: Request):
     agent = store.get_agent(request.path_params["agent_id"])
     if not agent:
         raise HubError("AGENT_NOT_FOUND", "Unknown agent", 404)
+    profile = await run_in_threadpool(agent_profile.get, agent["id"])
     base = _base_url(request)
-    return JSONResponse(
-        _card(
-            base,
-            name=agent["displayName"],
-            description=agent["description"] or f"{agent['kind']} agent in the fleet",
-            a2a_url=f"{base}/agents/{agent['id']}/a2a",
-            skills=agent["skills"],
-            direct_url=agent["directUrl"],
-        )
+    card = _card(
+        base,
+        name=agent["displayName"],
+        description=(profile.get("summary") or agent["description"]
+                     or f"{agent['kind']} agent in the fleet"),
+        a2a_url=f"{base}/agents/{agent['id']}/a2a",
+        skills=(profile.get("contact") or {}).get("skills") or agent["skills"],
+        direct_url=agent["directUrl"] or profile.get("chatUrl"),
     )
+    if profile.get("chatUrl"):
+        card["chatUrl"] = profile["chatUrl"]
+    if profile.get("contact"):
+        card["contact"] = profile["contact"]
+    if profile.get("summary"):
+        card["summary"] = profile["summary"]
+    return JSONResponse(card)
 
 
 @endpoint
@@ -901,12 +908,12 @@ async def admin_boarding_manual(request: Request):
 
 @endpoint
 async def admin_boarding_profile(request: Request):
-    """Optional boarding fields: chatUrl (link to the agent's chat) and wakeVia (the agent that wakes it)."""
+    """Boarding mate card: chatUrl, wakeVia, summary (one sentence), contact (ids/skills/howto/notes)."""
     decks.require_enabled()
     _helm_admin(request)
     data = await _json(request)
     out = await run_in_threadpool(agent_profile.set_profile, request.path_params["agent_id"], data, "admin")
-    _log("boarding.profile", agent=out["agent"], fields=sorted(data), wakeVia=out["wakeVia"])
+    _log("boarding.profile", agent=out["agent"], fields=sorted(data), wakeVia=out.get("wakeVia"))
     return JSONResponse(out)
 
 
@@ -1213,9 +1220,12 @@ async def admin_agent_pause_status(request: Request):
     profiles = await run_in_threadpool(agent_profile.all_profiles)
     for agent in snapshot["agents"]:
         agent_id = agent["agent"]
-        for field, value in profiles.get(agent_id, {}).items():
-            if value:
-                agent[field] = value  # chatUrl, wakeVia: only when set in boarding
+        profile = profiles.get(agent_id) or {}
+        for field in ("chatUrl", "wakeVia", "summary"):
+            if profile.get(field):
+                agent[field] = profile[field]
+        if profile.get("contact"):
+            agent["contact"] = profile["contact"]
         if agent_id in configured:
             route = configured[agent_id]
             agent["cardWakeAvailable"] = True

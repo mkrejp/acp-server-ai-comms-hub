@@ -65,20 +65,37 @@ gateway does not answer (an older gateway), the button stays available and an ag
 Cooldowns accept 60 to 86400 seconds. A relay is budgeted on the **waker's** path. Attempts that reached nobody
 (`no_route`) count for nothing. Pace, `spawn` lever and pauses (the agent's, and the waker's) still block a wake.
 
-## Waker relay and chat link (boarding fields)
+## Waker relay and mate contact card (boarding fields)
 
-`POST /admin/boarding/{agent}/profile` (admin key, decks flag) sets two optional fields; `null` or `""` clears one:
+`POST /admin/boarding/{agent}/profile` (admin key, decks flag) sets any of these; `null` or `""` clears a scalar field,
+and `contact: {}` clears the contact object. Fields not sent stay as they are:
 
-- `chatUrl`: an `https://` link to the agent's chat or conversation, shown on the agent card in Helm. Links with
-  credentials or token-like query keys are refused.
+- `chatUrl`: an `https://` link to the agent's chat or conversation, shown on the agent card in Helm and on mate-facing
+  agent lists. Links with credentials or token-like query keys are refused.
 - `wakeVia`: another registered agent that wakes this one, for agents that have no wake route of their own. A click
   on the agent creates its inbox-check task as usual **and** a small `helm-wake-relay` task to the waker (context = the
   inbox-check task id, text with the two ids only), then wakes the waker on the waker's own route. The waker wakes the
   agent its own way and answers the relay task with one short line. It never sees the agent's inbox. No chains: the
   waker's own `wakeVia` is ignored. Only the hub creates `helm-inbox-check` and `helm-wake-relay` tasks.
+- `summary`: one longer sentence describing the agent for mates and Helm. Also written to `agents.description` so the
+  A2A agent card stays aligned. Tokens and key-shaped strings are refused.
+- `contact`: a closed JSON object mates use for how to reach the agent:
 
-`GET /admin/agents/pause` adds `cardWakeTransport`, `cardWakeVia`, `chatUrl` and `wakeVia` when they apply.
-Boarding shows the same fields and a **required** checkpoint `wake` (see [boarding.md](boarding.md)).
+```json
+{
+  "ids": { "automation": "b28ad247-…", "aliases": ["CursorSecondOfficer"] },
+  "skills": ["dispatch", "board", "pace"],
+  "howto": "A2A to hub id cursorofficer; wake via gateway webhook.",
+  "notes": "Dispatcher only — no code/PRs."
+}
+```
+
+  Only keys `ids`, `skills`, `howto`, `notes` are accepted. Values must be public identifiers or short text — no
+  webhook secrets, `crsr_` / `mcpg_` / `acph_` tokens, or credentialed URLs. When `contact.skills` is set, it also
+  updates `agents.skills_json`.
+
+`GET /admin/agents/pause` and `GET /agents` add `chatUrl`, `wakeVia`, `summary` and `contact` when they apply.
+Boarding shows the same fields and **required** checkpoints `wake` and `contact` (see [boarding.md](boarding.md)).
 
 ## Runtime contract
 

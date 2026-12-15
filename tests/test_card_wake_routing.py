@@ -204,10 +204,52 @@ def test_chat_url_validation(client, monkeypatch):
     assert client.post(url, headers=H(ADMIN), json={"wakeVia": "nobody"}).status_code == 404
     good = "https://chatgpt.com/c/6939a1b2-0000"
     assert client.post(url, headers=H(ADMIN), json={"chatUrl": good}).json()["chatUrl"] == good
-    assert agent_profile.get("gptagent") == {"chatUrl": good, "wakeVia": None}
+    assert agent_profile.get("gptagent") == {
+        "chatUrl": good, "wakeVia": None, "summary": None, "contact": {},
+    }
     board = client.get("/admin/boarding/gptagent", headers=H(ADMIN)).json()
     assert board["chatUrl"] == good
     assert client.post(url, headers=H(ADMIN), json={"chatUrl": ""}).json()["chatUrl"] is None
+
+
+def test_mate_contact_card(client, monkeypatch):
+    make_agent(client, "cursorofficer")
+    monkeypatch.setenv("HUB_DECKS_ENABLED", "true")
+    url = "/admin/boarding/cursorofficer/profile"
+    assert client.post(url, headers=H(ADMIN), json={"contact": {"evil": 1}}).status_code == 400
+    assert client.post(url, headers=H(ADMIN), json={
+        "summary": "Bearer crsr_abcdefghijklmnopqrstuvwxyz",
+    }).status_code == 400
+    body = {
+        "chatUrl": "https://cursor.com/agents/bc-c761b8db-7afc-4447-978a-cb71a658b8d6",
+        "summary": (
+            "CursorSecondOfficer is the fleet's second officer and dispatcher: board and A2A only, "
+            "covering Kapitán and ClaudeFirstOfficer when they are away."
+        ),
+        "contact": {
+            "ids": {
+                "automation": "b28ad247-b2ed-4cef-a79f-a626db45502d",
+                "aliases": ["CursorSecondOfficer", "cursor-second-officer"],
+            },
+            "skills": ["dispatch", "board", "a2a", "pace"],
+            "howto": "A2A to cursorofficer; Helm Wake uses gateway webhook.",
+            "notes": "Dispatcher only — no code/PRs.",
+        },
+    }
+    ok = client.post(url, headers=H(ADMIN), json=body)
+    assert ok.status_code == 200
+    data = ok.json()
+    assert data["summary"].startswith("CursorSecondOfficer")
+    assert data["contact"]["ids"]["automation"].startswith("b28ad247")
+    board = client.get("/admin/boarding/cursorofficer", headers=H(ADMIN)).json()
+    assert board["ready"] is False or {s["id"]: s["status"] for s in board["checkpoints"]}.get("contact") == "done"
+    contact_step = {s["id"]: s for s in board["checkpoints"]}["contact"]
+    assert contact_step["status"] == "done"
+    agents = client.get("/agents", headers=H(ADMIN)).json()["agents"]
+    row = next(a for a in agents if a["id"] == "cursorofficer")
+    assert row["chatUrl"] == body["chatUrl"] and row["contact"]["skills"] == body["contact"]["skills"]
+    agent = client.get("/agents/cursorofficer/.well-known/agent-card.json", headers=H(ADMIN)).json()
+    assert agent["summary"].startswith("CursorSecondOfficer") and agent["chatUrl"] == body["chatUrl"]
 
 
 def test_boarding_wake_checkpoint(client, monkeypatch):

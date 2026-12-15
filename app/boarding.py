@@ -15,10 +15,10 @@ import sqlite3
 from . import agent_profile, card_wake, decks, dispatch, store
 
 DONE, PENDING, NA, MANUAL, ATTENTION = "done", "pending", "na", "manual", "attention"
-CORE = ("registered", "deck", "brief", "inbox", "wake")  # wake: required since Marek, 10 Dec 2026
+CORE = ("registered", "deck", "brief", "inbox", "wake", "contact")  # contact: mate card since 15 Dec 2026
 GATEWAY_ID = re.compile(r"[a-z][a-z0-9]{1,47}\Z")
 CHECK_IDS = frozenset({"registered", "key", "deck", "welcome", "brief", "inbox", "pace", "pause", "gateway", "webhook",
-                       "wake"})
+                       "wake", "contact"})
 MANUAL_ITEMS = ("gateway", "webhook")  # what a human can confirm; the Hub cannot see either
 # Verification wording: pass / fail / unobservable.
 VERDICT = {DONE: "pass", NA: "pass", PENDING: "fail", ATTENTION: "fail", MANUAL: "unobservable"}
@@ -34,6 +34,8 @@ NEXT_ACTION = {
     "wake": ("Give the agent a wake path: a Claude role route, a gateway webhook (MCP_WEBHOOK_URL_<ID>), "
              "a waker agent (boarding field wakeVia), or mark it not wakeable with <id>=none in "
              "HUB_DISPATCH_WAKE_TARGETS."),
+    "contact": ("Set the mate contact card: POST /admin/boarding/{id}/profile with chatUrl (https), "
+                "summary (one longer sentence), and contact {ids|skills|howto}."),
 }
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS boarding_manual (
@@ -176,6 +178,24 @@ def _checkpoints(conn: sqlite3.Connection, agent: sqlite3.Row, default_deck: str
     else:
         out.append(_step("webhook", "Wake-up webhook (optional)", MANUAL, "Only the gateway environment can confirm it"))
     out.append(_wake_step(agent_id, hooked))
+    profile = agent_profile.get(agent_id)
+    if agent_profile.contact_ready(profile):
+        out.append(_step("contact", "Mate contact card", DONE, "summary + chatUrl + contact"))
+    else:
+        missing = []
+        if not (isinstance(profile.get("summary"), str) and profile["summary"].strip()):
+            missing.append("summary")
+        if not (isinstance(profile.get("chatUrl"), str) and profile["chatUrl"].startswith("https://")):
+            missing.append("chatUrl")
+        contact = profile.get("contact") or {}
+        if not (
+            (isinstance(contact.get("ids"), dict) and contact["ids"])
+            or (isinstance(contact.get("skills"), list) and contact["skills"])
+            or (isinstance(contact.get("howto"), str) and contact["howto"].strip())
+        ):
+            missing.append("contact")
+        out.append(_step("contact", "Mate contact card", PENDING,
+                         "Need " + ", ".join(missing) if missing else "Incomplete mate contact card"))
     return out
 
 
@@ -232,7 +252,7 @@ def report(agent_id: str | None = None) -> dict:
         for agent in rows:
             steps = _checkpoints(conn, agent, default, hooked)
             entry = _summary(agent, steps)
-            entry.update(profiles.get(agent["id"], {"chatUrl": None, "wakeVia": None}))
+            entry.update(profiles.get(agent["id"], {"chatUrl": None, "wakeVia": None, "summary": None, "contact": {}}))
             if agent_id is not None:
                 entry["checkpoints"] = steps
                 entry["manualSteps"] = manual_steps(agent["id"], agent["display_name"])
