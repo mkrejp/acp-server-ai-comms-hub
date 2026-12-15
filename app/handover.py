@@ -54,6 +54,7 @@ def slow_minutes() -> int:
 
 def _note(text: str) -> str:
     text, _ = gates._redact_str(" ".join((text or "").split()))
+    text = re.sub(r"(?i)\b(bearer|basic|token|authorization)(\s*[:=]\s*|\s+)(?=\S{12,})\S+(\s+(?=\S*\d)\S{16,})?", r"\1 [redacted]", text)
     return text[:MAX_NOTE]
 
 
@@ -63,10 +64,35 @@ def _load(conn) -> dict:
         st = json.loads(row["value_json"]) if row else {}
     except ValueError:
         st = {}
+    return _clean(st)
+
+
+def _clean(st) -> dict:
+    """Drop anything malformed: a damaged row must never break a deck view, a pause or a claim."""
     st = st if isinstance(st, dict) else {}
-    st.setdefault("decks", {})
-    st.setdefault("paused", {})
-    return st
+    raw_decks, raw_paused = st.get("decks"), st.get("paused")
+    out = {"decks": {}, "paused": {a: t for a, t in raw_paused.items() if _is_ts(t)} if isinstance(raw_paused, dict) else {}}
+    for did, rec in (raw_decks.items() if isinstance(raw_decks, dict) else ()):
+        if not isinstance(rec, dict) or rec.get("kind", "leader") not in ("leader", "planned", "automatic"):
+            continue
+        rec = {k: v for k, v in rec.items() if k in ("offer", "history") or v is None or isinstance(v, str)}
+        if rec.get("kind") == "planned" and not rec.get("holder"):
+            continue  # nobody to be in charge: start again from the leader
+        offer = rec.get("offer")
+        if not (isinstance(offer, dict) and all(isinstance(offer.get(k), str) for k in ("to", "at", "task", "note"))):
+            rec.pop("offer", None)
+        history = rec.get("history")
+        rec["history"] = [h for h in history if isinstance(h, dict)][-HISTORY:] if isinstance(history, list) else []
+        out["decks"][did] = rec
+    return out
+
+
+def _is_ts(value) -> bool:
+    try:
+        _parse(value)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _save(conn, st: dict) -> None:
@@ -99,9 +125,17 @@ def view(rec: dict | None, deck, names: dict[str, str]) -> dict:
     }
 
 
-def views(conn, names: dict[str, str]) -> dict[str, dict]:
-    st = _load(conn)
-    return {d["id"]: view(st["decks"].get(d["id"]), d, names) for d in conn.execute("SELECT * FROM decks")}
+def views(conn, names: dict[str, str], *, notes: bool = True) -> dict[str, dict]:
+    """Every deck's handover. ``notes=False`` for the roster that any agent may read: a note is for its own deck."""
+    try:
+        st = _load(conn)
+        out = {d["id"]: view(st["decks"].get(d["id"]), d, names) for d in conn.execute("SELECT * FROM decks")}
+    except Exception:  # the deck pages must not depend on this
+        return {}
+    if not notes:
+        for item in out.values():
+            item["note"] = ""
+    return out
 
 
 # --- system tasks -----------------------------------------------------------------------------
@@ -147,8 +181,14 @@ def sync(conn, now: datetime | None = None) -> bool:
                                 (offer["task"],)).fetchone() if t else None
             gone = (not t or t["state"] in (store.REJECTED, store.CANCELED, store.FAILED) or dead
                     or offer["to"] not in members)
-            took = t and not gone and offer["to"] not in paused and (
+            # Only the recipient can accept: an admin or the sender closing the task ends the offer instead.
+            mine = t and conn.execute(
+                "SELECT 1 FROM events WHERE task_id=? AND actor=? AND (type='claimed' OR (type='update' AND "
+                "json_extract(payload_json, '$.state')=?)) LIMIT 1",
+                (offer["task"], offer["to"], store.COMPLETED)).fetchone()
+            took = t and not gone and offer["to"] not in paused and mine and (
                 t["state"] == store.COMPLETED or (t["state"] == store.WORKING and t["lease_owner"] == offer["to"]))
+            gone = gone or (t and t["state"] == store.COMPLETED and not mine)
             if took:
                 old = _holder(rec, deck)
                 rec = {"kind": "planned", "holder": offer["to"], "since": ts, "from": old, "note": offer["note"],

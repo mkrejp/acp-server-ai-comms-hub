@@ -114,7 +114,7 @@ def test_leader_is_in_charge_without_a_record_and_the_json_is_complete(c):
 # --- planned handover ------------------------------------------------------------------------------
 
 def test_planned_handover_moves_only_when_the_recipient_claims(c):
-    from app import store
+    from app import decks, store
     t = offer("grokkapitan", "grokdocs")
     assert t["metadata"]["handover"] == {"counted": True, "deck": "commsbridge"}
     h = ho()
@@ -122,7 +122,7 @@ def test_planned_handover_moves_only_when_the_recipient_claims(c):
     store.claim(t["id"], "grokdocs", 600)
     h = ho()
     assert (h["inCharge"], h["kind"], h["from"], h["taskId"]) == ("grokdocs", "planned", "grokkapitan", t["id"])
-    assert h["note"].startswith("Stav: ok") and h["offeredTo"] is None
+    assert decks.mine("grokdocs")["deck"]["handover"]["note"].startswith("Stav: ok") and h["offeredTo"] is None
     assert [e["kind"] for e in h["history"]] == ["planned"] and "note" not in h["history"][0]
     assert audit() == ["handover.offer", "handover.accept"]
     sync(), sync()
@@ -382,3 +382,68 @@ def test_when_the_stand_in_is_paused_too_the_next_one_of_the_original_takes_over
     assert ho()["inCharge"] == "grokdocs" and ho()["from"] == "gptagent"
     resume("grokkapitan")
     assert ho()["inCharge"] == "grokkapitan" and ho()["kind"] == "leader"
+
+
+def admin_ho(c, deck="commsbridge"):
+    return next(d for d in c.get("/admin/decks", headers=H(ADMIN)).json()["decks"] if d["id"] == deck).get("handover")
+
+
+def test_the_note_is_for_its_own_deck_and_helm_only(c):
+    from app import decks, store
+    t = offer("grokkapitan", "grokdocs", text="Stav: klid")
+    store.claim(t["id"], "grokdocs", 60)
+    assert ho()["inCharge"] == "grokdocs" and ho()["note"] == ""          # the roster every agent may read
+    assert decks.mine("gptagent")["deck"]["handover"]["note"] == "Stav: klid"
+    assert admin_ho(c)["note"] == "Stav: klid"
+
+
+@pytest.mark.parametrize("secret", ["Authorization: Bearer abcDEF123456789012345", "bearer abcDEF123456789012345",
+                                    "token=abcDEF123456789012345"])
+def test_header_like_secrets_never_reach_the_note(secret):
+    from app import handover
+    assert "abcDEF" not in handover._note(f"Stav: ok {secret} konec")
+    assert handover._note("Token process is ready, basic checks done") == "Token process is ready, basic checks done"
+
+
+@pytest.mark.parametrize("row", ['{"decks": 5}', '{"decks": {"commsbridge": 5}}', '{"decks": {"commsbridge": {"offer": 5}}}',
+                                 '{"decks": {"commsbridge": {"kind": "planned", "holder": 7, "history": 3}}}',
+                                 '{"decks": {"commsbridge": {"kind": []}}, "paused": {"grokkapitan": 1}}', '[1]', 'null', 'x'])
+def test_a_damaged_record_breaks_nothing(c, row):
+    from app import decks, handover, store
+    with store.tx() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?)",
+                     (handover.KEY, row, store.now(), "t"))
+    assert len(decks.roster()["decks"]) == 10 and decks.mine("grokkapitan")["deck"]["id"] == "commsbridge"
+    assert c.get("/admin/decks", headers=H(ADMIN)).status_code == 200
+    pause("grokkapitan")
+    assert ho()["inCharge"] == "gptagent"                                  # and it repairs itself
+
+
+def test_only_the_recipient_accepts_by_completing(c):
+    from app import store
+    t = offer("grokkapitan", "grokdocs")
+    store.post_event(t["id"], "admin", state=store.COMPLETED, admin=True)
+    assert ho()["inCharge"] == "grokkapitan" and ho()["offeredTo"] is None
+    t = offer("grokkapitan", "grokdocs")
+    store.post_event(t["id"], "grokdocs", state=store.COMPLETED)
+    assert ho()["inCharge"] == "grokdocs"
+
+
+def test_credit_outage_and_wednesday_reset(c, env):
+    """All Groks paused one after another by auto-pause, then all resumed: one task each way, charge back with the leader."""
+    env.setenv("HUB_STANDINS", "grokkapitan=grokdocs,fleetclaude; grokcontrolapps=fleetclaude")
+    groks = ("grokkapitan", "grokdocs", "grokcontrolapps", "grokrailway", "grokhf")
+    for agent in groks:
+        pause(agent, by="autopause")
+    for minute in range(0, 400, 10):
+        sync(minute)
+    assert ho()["inCharge"] == "fleetclaude" and ho("shipcontrols")["inCharge"] == "fleetclaude"
+    before = len(tasks("handover"))
+    assert before == 2                                                     # grokdocs for a moment, then fleetclaude
+    for agent in groks:
+        resume(agent)
+    for minute in range(0, 60, 2):
+        sync(minute)
+    assert ho()["inCharge"] == "grokkapitan" and ho("shipcontrols")["inCharge"] == "grokcontrolapps"
+    assert len(tasks("handover")) == before + 1
+    assert {t["context_id"] for t in tasks("handover")} == {"deck-commsbridge"}

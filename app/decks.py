@@ -232,7 +232,7 @@ def _snapshot(conn, *, context: bool) -> dict:
         placed.add(row["agent_id"])
     default = _default_id(conn)
     from . import handover
-    ho = handover.views(conn, names) if handover.enabled() else {}
+    ho = handover.views(conn, names, notes=context) if handover.enabled() else {}
     decks = []
     for deck in conn.execute("SELECT * FROM decks ORDER BY position, name"):
         rows = [_member(r, names, deck, context=context) for r in members.get(deck["id"], [])]
@@ -270,7 +270,8 @@ def admin_view() -> dict:
 
 def _handover_of(conn, deck_id: str, names: dict) -> dict:
     from . import handover
-    return {"handover": handover.views(conn, names)[deck_id]} if handover.enabled() else {}
+    view = handover.views(conn, names).get(deck_id) if handover.enabled() else None
+    return {"handover": view} if view else {}
 
 
 def mine(agent_id: str, *, record: bool = True) -> dict:

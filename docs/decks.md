@@ -119,6 +119,10 @@ already in charge and is not paused. Otherwise it stays an ordinary task and `me
 until then the deck shows `offeredTo`. Reject, cancel, fail and dead-letter end the offer, and a newer offer replaces an
 older one. It works the same in every deck.
 
+**Who sees the note**: the members of that deck (`deck_get`) and Helm. The roster that any agent may read (`GET /decks`)
+shows who is in charge but leaves the note empty. Still, never put tokens, keys or personal data in it. Only the
+recipient can accept an offer: when somebody else closes the task, the offer ends.
+
 **Unplanned**: when the agent in charge is paused (by hand or by auto-pause), the charge goes to the first available
 agent in its `HUB_STANDINS` list.
 - *Swift decks* (`HUB_DECK_HANDOVER_SWIFT`, default `commsbridge`): at once. The hub sends that agent one `handover`
