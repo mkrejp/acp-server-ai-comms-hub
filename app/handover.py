@@ -1,0 +1,291 @@
+"""Deck handover: one agent is in charge of each deck, and the charge moves in an orderly way.
+
+Behind ``HUB_DECK_HANDOVER=true`` (and ``HUB_DECKS_ENABLED=true``); off, nothing here runs and nothing changes.
+Being in charge gives **no permission**: the merge, deploy and secret gates, the fleet ACL, the pace, individual
+pauses, claims and the RAGloader sole-writer rule are exactly as before. It is information for the crew and Helm.
+
+* Without a record the agent in charge is the deck leader.
+* Planned: an ordinary A2A task with skill ``handover`` and ``context_id`` ``deck-<id>`` sent by the agent in charge,
+  the leader or an admin to a member of the same deck that is not paused. The charge moves only when the recipient
+  claims or completes it. Reject, cancel, fail and dead-letter end the offer; a newer offer replaces an older one.
+* Unplanned: when the agent in charge is paused, the charge goes to the first available agent in its HUB_STANDINS
+  list. Swift decks (``HUB_DECK_HANDOVER_SWIFT``, default ``commsbridge``) move at once and send one handover task
+  (and an escalation when nobody is available). Every other deck is economical: it moves only after the pause has
+  lasted ``HUB_DECK_HANDOVER_SLOW_MINUTES`` (default 180), silently: no task, no wake, no escalation.
+  After a resume the charge returns to the original agent, but only if it moved automatically and no planned
+  handover happened meanwhile.
+
+Everything runs inside the transaction of its cause (task create, claim, update, cancel, pause change) or the dispatch
+tick, through ``sync``, which is idempotent. A failure here never breaks the cause (a savepoint is rolled back).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+from . import decks, gates, standins, store
+
+SKILL = "handover"
+KEY = "deck_handover"
+MAX_NOTE = 500
+HISTORY = 5
+OPEN_STATES = (store.SUBMITTED, store.WORKING, store.INPUT_REQUIRED, store.AUTH_REQUIRED)
+
+
+def enabled() -> bool:
+    return decks.enabled() and os.environ.get("HUB_DECK_HANDOVER", "").strip().lower() == "true"
+
+
+def swift_decks() -> set[str]:
+    raw = os.environ.get("HUB_DECK_HANDOVER_SWIFT")
+    raw = "commsbridge" if raw is None else raw
+    return {p.strip().lower() for p in raw.split(",") if p.strip()}
+
+
+def slow_minutes() -> int:
+    try:
+        return max(0, int(os.environ.get("HUB_DECK_HANDOVER_SLOW_MINUTES", "180")))
+    except ValueError:
+        return 180
+
+
+def _note(text: str) -> str:
+    text, _ = gates._redact_str(" ".join((text or "").split()))
+    return text[:MAX_NOTE]
+
+
+def _load(conn) -> dict:
+    row = conn.execute("SELECT value_json FROM settings WHERE key=?", (KEY,)).fetchone()
+    try:
+        st = json.loads(row["value_json"]) if row else {}
+    except ValueError:
+        st = {}
+    st = st if isinstance(st, dict) else {}
+    st.setdefault("decks", {})
+    st.setdefault("paused", {})
+    return st
+
+
+def _save(conn, st: dict) -> None:
+    ts = store.now()
+    conn.execute(
+        "INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at, "
+        "updated_by=excluded.updated_by", (KEY, json.dumps(st, sort_keys=True), ts, "handover"))
+
+
+def _holder(rec: dict | None, deck) -> str | None:
+    if not rec or rec.get("kind", "leader") == "leader":
+        return deck["leader"]
+    return rec.get("holder")
+
+
+def _hist(rec: dict, kind: str, frm: str | None, to: str | None, ts: str) -> None:
+    rec["history"] = (rec.get("history", []) + [{"at": ts, "kind": kind, "from": frm, "to": to}])[-HISTORY:]
+
+
+def view(rec: dict | None, deck, names: dict[str, str]) -> dict:
+    rec = rec or {}
+    holder = _holder(rec, deck)
+    offer = rec.get("offer") or {}
+    return {
+        "inCharge": holder, "inChargeName": names.get(holder or "", holder),
+        "since": rec.get("since") or deck["updated_at"], "kind": rec.get("kind", "leader"),
+        "from": rec.get("from"), "note": rec.get("note", ""), "taskId": rec.get("taskId"),
+        "offeredTo": offer.get("to"), "offeredAt": offer.get("at"), "history": rec.get("history", []),
+    }
+
+
+def views(conn, names: dict[str, str]) -> dict[str, dict]:
+    st = _load(conn)
+    return {d["id"]: view(st["decks"].get(d["id"]), d, names) for d in conn.execute("SELECT * FROM decks")}
+
+
+# --- system tasks -----------------------------------------------------------------------------
+
+def _open_tasks_text(conn, agent: str) -> str:
+    marks = ",".join("?" * len(OPEN_STATES))
+    rows = conn.execute(f"SELECT id, from_agent FROM tasks WHERE to_agent=? AND state IN ({marks}) "
+                        f"ORDER BY created_at LIMIT 20", (agent, *OPEN_STATES)).fetchall()
+    return "; ".join(f"{r['id']} (from {r['from_agent']})" for r in rows) or "none"
+
+
+def _system_task(conn, to: str, deck_id: str, text: str, kind: str, ts: str) -> None:
+    from . import dispatch
+    dispatch.post_escalation(conn, text, {"handover": {"system": True, "deck": deck_id, "kind": kind}}, ts,
+                             to=to, skill=SKILL, context=f"deck-{deck_id}", sender="hub")
+
+
+# --- the one idempotent evaluation -----------------------------------------------------------------
+
+def sync(conn, now: datetime | None = None) -> bool:
+    """Bring every deck's record in line with offers, pauses, members and leaders. True when something changed."""
+    now = now or datetime.now(timezone.utc)
+    ts = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    st = _load(conn)
+    before = json.dumps(st, sort_keys=True)
+    policy = store._read_pace(conn)
+    paused = set(policy["levers"]["pausedAgents"])
+    st["paused"] = {a: st["paused"].get(a, ts) for a in paused}      # when we first saw each pause
+    mapping, _ = standins.config()
+    swift = swift_decks()
+    all_decks = {d["id"]: d for d in conn.execute("SELECT * FROM decks")}
+    for did in [d for d in st["decks"] if d not in all_decks]:        # a deleted deck
+        del st["decks"][did]
+    audits: list[tuple[str, str, str | None, str]] = []
+    for did, deck in all_decks.items():
+        rec = st["decks"].get(did) or {"kind": "leader", "history": []}
+        members = {r[0] for r in conn.execute("SELECT agent_id FROM deck_members WHERE deck_id=?", (did,))}
+        # 1. the offer
+        offer = rec.get("offer")
+        if offer:
+            t = conn.execute("SELECT state, to_agent, lease_owner FROM tasks WHERE id=?", (offer["task"],)).fetchone()
+            dead = conn.execute("SELECT 1 FROM dispatch_deliveries WHERE task_id=? AND phase='dead_letter'",
+                                (offer["task"],)).fetchone() if t else None
+            gone = (not t or t["state"] in (store.REJECTED, store.CANCELED, store.FAILED) or dead
+                    or offer["to"] not in members)
+            took = t and not gone and offer["to"] not in paused and (
+                t["state"] == store.COMPLETED or (t["state"] == store.WORKING and t["lease_owner"] == offer["to"]))
+            if took:
+                old = _holder(rec, deck)
+                rec = {"kind": "planned", "holder": offer["to"], "since": ts, "from": old, "note": offer["note"],
+                       "taskId": offer["task"], "origin": None, "history": rec.get("history", [])}
+                _hist(rec, "planned", old, offer["to"], ts)
+                audits.append(("handover.accept", did, offer["to"], f"from {old} task {offer['task'][:8]}"))
+            elif gone:
+                rec.pop("offer", None)
+                audits.append(("handover.offer_ended", did, offer["to"], f"task {offer['task'][:8]}"))
+        # 2. a holder that left the deck: back to the leader
+        holder = _holder(rec, deck)
+        if rec.get("kind") != "leader" and holder and holder not in members:
+            _hist(rec, "leader", holder, deck["leader"], ts)
+            rec = {"kind": "leader", "since": ts, "from": holder, "note": "", "taskId": None,
+                   "history": rec["history"], **({"offer": rec["offer"]} if rec.get("offer") else {})}
+            audits.append(("handover.reset", did, deck["leader"], f"{holder} left the deck"))
+            holder = deck["leader"]
+        # 3. the holder is paused: move (swift at once with a task, economical after a delay and silently)
+        if holder and holder in paused:
+            waited = now - _parse(st["paused"][holder])
+            is_swift = did in swift
+            if is_swift or waited >= timedelta(minutes=slow_minutes()):
+                policy_now = policy
+                target = next((c for c in mapping.get(holder, [])
+                               if c != holder and standins._registered(conn, c)
+                               and not store._agent_dispatch_blocked(policy_now, c)), None)
+                origin = rec.get("origin") if rec.get("kind") == "automatic" and rec.get("origin") else holder
+                note = rec.get("note", "")
+                rec = {"kind": "automatic", "holder": target, "since": ts, "from": holder, "note": note,
+                       "taskId": rec.get("taskId"), "origin": origin, "history": rec.get("history", []),
+                       **({"offer": rec["offer"]} if rec.get("offer") else {})}
+                _hist(rec, "automatic", holder, target, ts)
+                audits.append(("handover.auto", did, target, f"from {holder}, paused" if target
+                               else f"from {holder}: nobody available"))
+                if is_swift:
+                    if target:
+                        _system_task(conn, target, did, (
+                            f"Handover (automatic) for deck {did}: {holder} was paused and you are now in charge.\n"
+                            f"Last note: {note or 'none'}\nOpen tasks of {holder} (ids and senders only): "
+                            f"{_open_tasks_text(conn, holder)}\nBeing in charge gives no extra permission."),
+                            "automatic", ts)
+                    else:
+                        from . import dispatch
+                        dispatch.post_escalation(
+                            conn, f"Deck {did}: {holder} was paused and nobody is available to be in charge "
+                                  f"(see HUB_STANDINS). The deck shows nobody in charge.",
+                            {"handover": {"deck": did, "kind": "nobody"}}, ts)
+        # 4. the original agent is back: the charge returns, only after an automatic change
+        elif rec.get("kind") == "automatic" and rec.get("origin") and rec["origin"] != holder:
+            origin = rec["origin"]
+            if origin in members and origin not in paused and standins._registered(conn, origin):
+                frm = holder
+                note = rec.get("note", "")
+                back_to_leader = origin == deck["leader"]
+                rec = {"kind": "leader" if back_to_leader else "automatic", "since": ts, "from": frm, "note": note,
+                       "taskId": rec.get("taskId"), "history": rec.get("history", []),
+                       **({} if back_to_leader else {"holder": origin, "origin": None}),
+                       **({"offer": rec["offer"]} if rec.get("offer") else {})}
+                _hist(rec, "automatic", frm, origin, ts)
+                audits.append(("handover.return", did, origin, f"from {frm}"))
+                if did in swift:
+                    _system_task(conn, origin, did, (
+                        f"Handover (automatic) for deck {did}: you are back in charge. "
+                        f"Last note: {note or 'none'}"), "return", ts)
+        st["decks"][did] = rec
+    for did in [d for d, r in st["decks"].items() if r == {"kind": "leader", "history": []}]:
+        del st["decks"][did]
+    if json.dumps(st, sort_keys=True) == before:
+        return False
+    _save(conn, st)
+    for action, did, agent, detail in audits:
+        decks._audit(conn, "hub", action, did, agent, detail)
+    if audits:
+        decks._bump(conn)
+    return True
+
+
+def _parse(ts: str) -> datetime:
+    return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+
+
+# --- planned handover: the task is created ------------------------------------------------------------
+
+def on_created(conn, task_id: str, caller: str, to: str, skill: str | None, context_id: str, message: dict) -> None:
+    """A task with skill 'handover' counts as an offer only when the rules hold; the metadata says why not."""
+    if (skill or "") != SKILL or caller == "hub":
+        return
+    reason, did = None, None
+    m = re.fullmatch(r"deck-(.+)", context_id or "")
+    deck = conn.execute("SELECT * FROM decks WHERE id=?", (m.group(1),)).fetchone() if m else None
+    if not deck:
+        reason = "context_id must be deck-<id> of an existing deck"
+    else:
+        did = deck["id"]
+        sync(conn)
+        st = _load(conn)
+        rec = st["decks"].get(did)
+        holder = _holder(rec, deck)
+        policy = store._read_pace(conn)
+        member = conn.execute("SELECT 1 FROM deck_members WHERE agent_id=? AND deck_id=?", (to, did)).fetchone()
+        if caller not in (holder, deck["leader"], "admin"):
+            reason = "the sender is not in charge of the deck, its leader or an admin"
+        elif not member:
+            reason = "the recipient is not a member of the deck"
+        elif to == holder:
+            reason = "the recipient is already in charge"
+        elif store._agent_dispatch_blocked(policy, to):
+            reason = "the recipient is paused"
+    meta = json.loads(conn.execute("SELECT metadata_json FROM tasks WHERE id=?", (task_id,)).fetchone()[0])
+    meta["handover"] = {"counted": reason is None, "deck": did, **({"reason": reason} if reason else {})}
+    conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
+    if reason:
+        return
+    from . import routing
+    ts = store.now()
+    rec = st["decks"].get(did) or {"kind": "leader", "history": []}
+    rec["offer"] = {"to": to, "at": ts, "task": task_id, "from": caller, "note": _note(routing.message_text(message))}
+    st["decks"][did] = rec
+    _save(conn, st)
+    decks._audit(conn, caller, "handover.offer", did, to, f"task {task_id[:8]}")
+    decks._bump(conn)
+
+
+def guard(fn_name: str, conn, *args) -> None:
+    """Run a hook inside the caller's transaction. An error rolls back to a savepoint and never reaches the caller."""
+    try:
+        if not enabled():
+            return
+        conn.execute("SAVEPOINT handover")
+        try:
+            getattr(sys.modules[__name__], fn_name)(conn, *args)
+            conn.execute("RELEASE handover")
+        except Exception:
+            conn.execute("ROLLBACK TO handover")
+            conn.execute("RELEASE handover")
+    except Exception:  # pragma: no cover
+        pass
+
+
+import sys  # noqa: E402  (used by guard)

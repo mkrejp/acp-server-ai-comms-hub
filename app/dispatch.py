@@ -410,21 +410,22 @@ def _escalate(conn, pace_name: str, items: list[dict], ts: str, now: datetime) -
     return task_id
 
 
-def post_escalation(conn, text: str, meta: dict, ts: str) -> str | None:
-    """One task to the first available escalation target (HUB_ESCALATE_TO, else grokkapitan). No rate limit here."""
-    target = standins.escalation_target(conn)["target"]  # grokkapitan unless HUB_ESCALATE_TO says otherwise
+def post_escalation(conn, text: str, meta: dict, ts: str, *, to: str | None = None, skill: str = ESCALATION_SKILL,
+                    context: str = "dispatch-escalation", sender: str = "hub") -> str | None:
+    """One task to the first available escalation target (HUB_ESCALATE_TO, else grokkapitan), or to ``to``."""
+    target = to or standins.escalation_target(conn)["target"]  # grokkapitan unless HUB_ESCALATE_TO says otherwise
     if not conn.execute("SELECT 1 FROM agents WHERE id=?", (target,)).fetchone():
         return None
     task_id = str(uuid.uuid4())
     conn.execute(
         """INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
                              created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (task_id, "dispatch-escalation", "hub", target, ESCALATION_SKILL, store.SUBMITTED, None,
+        (task_id, context, sender, target, skill, store.SUBMITTED, None,
          json.dumps(meta), ts, ts),
     )
-    store._insert_message(conn, task_id, "hub", store.ROLE_USER,
+    store._insert_message(conn, task_id, sender, store.ROLE_USER,
                           {"messageId": str(uuid.uuid4()), "role": store.ROLE_USER, "parts": [{"text": text}]})
-    store._event(conn, task_id, "hub", "created", {"to": target, "state": store.SUBMITTED, "gate": None})
+    store._event(conn, task_id, sender, "created", {"to": target, "state": store.SUBMITTED, "gate": None})
     return task_id
 
 
@@ -769,6 +770,13 @@ def tick(now: datetime | None = None) -> dict:
     if covered:
         log.info(json.dumps({"message": f"dispatch.standins moved={len(covered)} dryRun={dry_run()}",
                              "event": "dispatch.standins", "tasks": covered, "dryRun": dry_run()}))
+    try:  # deck handover: offers ended by dead-letter or an admin cancel, delayed automatic changes, returns
+        from . import handover
+        if handover.enabled():
+            with store.tx() as conn:
+                handover.sync(conn, now)
+    except Exception as e:
+        log.error(json.dumps({"message": f"handover.failed {type(e).__name__}", "event": "handover.failed"}))
     plan = due(now)
     if dry_run():
         _log_inventory(plan)
