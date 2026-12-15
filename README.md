@@ -181,7 +181,7 @@ pytest -q
 
 ### Individual pause and relay policy
 
-Admins can read `GET /admin/agents/pause` for the roster or `GET /admin/agents/{id}/pause` for one agent. Send `POST /admin/agents/{id}/pause` with `paused` and `expectedVersion` to set the desired state. The Hub rejects stale versions with 409. Pause blocks new Hub claims and spawn reservations. Existing leases can drain.
+Admins can read `GET /admin/agents/pause` for the roster or `GET /admin/agents/{id}/pause` for one agent. Send `POST /admin/agents/{id}/pause` with `paused` and `expectedVersion` to set the desired state. The Hub rejects stale versions with 409. Pause blocks new Hub claims and spawn reservations. Existing leases can drain. Each roster row also carries `autoPaused` (the current pause was set by auto-pause, not by a person), `pausedAt`, `resumedAt`, `workStartedAt` (last claim), `workStoppedAt` (last task finished or handed back) and `lastActiveAt` (last call or task event). Pause and resume times are recorded from this version on.
 
 Agents read `GET /agents/me/pause` under their own identity before taking new work, including on wake. An always-on relay can poll `GET /agents/pause-feed` using an identity listed in `HUB_PAUSE_RELAY_AGENTS`. Compare each agent's desired state with the last one delivered and forward changes over the existing targeted channel. Agents use the version to ignore older deliveries. Keep relay polling active during STOP and STAND BY. Reads and individual resumes leave global spawning policy in force.
 

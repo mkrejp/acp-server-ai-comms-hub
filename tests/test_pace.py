@@ -190,7 +190,11 @@ def test_paused_worker_can_drain_but_cannot_start_new_work(c):
     assert store.mailbox(worker)["inbox"] == []
     assert c.get("/admin/agents/pause").status_code == 401
     snapshot = c.get(f"/admin/agents/{worker}/pause", headers=A).json()
-    assert snapshot["agents"][0].pop("lastSeenAt") == store.get_agent(worker)["lastSeenAt"]
+    row = snapshot["agents"][0]
+    assert row.pop("lastSeenAt") == store.get_agent(worker)["lastSeenAt"]
+    assert row.pop("pausedAt") and row.pop("workStartedAt") and row.pop("lastActiveAt")
+    assert row.pop("resumedAt") is None and row.pop("workStoppedAt") is None
+    assert row.pop("autoPaused") is False
     assert snapshot["agents"] == [{"agent": worker, "name": worker, "kind": "agent", "paused": True,
                                    "activeLeases": 1, "pendingSpawns": 0, "commandVersion": 1, "ack": None, "controllable": True,
                                    "manuallyPaused": True, "paceLimit": None}]
@@ -339,3 +343,34 @@ def test_agent_ack_reports_runtime_context_and_feedback(c):
     assert c.post(command, headers=A, json={"paused": False, "expectedVersion": 2}).status_code == 200
     assert c.post(path, headers=worker, json=report).status_code == 409
     assert c.get("/admin/agents/worker/pause", headers=A).json()["agents"][0]["ack"] is None
+
+
+def test_roster_shows_when_an_agent_was_seen_worked_and_was_paused(c):
+    from app import autopause, store
+
+    def row(agent="groktester"):
+        return store.agent_pause_snapshot(agent)["agents"][0]
+
+    store.ensure_agent("helm")
+    store.ensure_agent("groktester")
+    assert [row()[k] for k in ("pausedAt", "resumedAt", "workStartedAt", "workStoppedAt")] == [None] * 4
+    task = store.create_task("helm", "groktester", {"role": "user", "parts": [{"text": "x"}]})["id"]
+    store.claim(task, "groktester", 60)
+    started = row()["workStartedAt"]
+    assert started and row()["workStoppedAt"] is None and row()["lastActiveAt"] >= started
+    store.post_event(task, "groktester", state=store.WORKING)
+    assert row()["workStoppedAt"] is None                      # progress is not the end
+    store.post_event(task, "groktester", state=store.COMPLETED)
+    assert row()["workStoppedAt"] >= started
+    assert row("helm")["workStoppedAt"] is None                # the requester did not do the work
+
+    v = store.set_agent_pause("groktester", True, 0, "admin")["version"]
+    first = row()
+    assert first["pausedAt"] and first["resumedAt"] is None and first["autoPaused"] is False
+    v = store.set_agent_pace_limit("groktester", "slow", v, "admin")["version"]
+    assert row()["pausedAt"] == first["pausedAt"]              # a speed limit is not a pause
+    store.set_agent_pause("groktester", False, v, "admin")
+    assert row()["resumedAt"] >= first["pausedAt"] and row()["pausedAt"] == first["pausedAt"]
+    with store.tx() as conn:
+        autopause._save(conn, {"agents": {"groktester": {"since": store.now(), "period": store.now()}}}, autopause.KEY)
+    assert row()["autoPaused"] is False                        # a leftover record does not mark a running agent
