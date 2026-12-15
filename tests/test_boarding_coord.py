@@ -577,7 +577,7 @@ def test_provider_request_output_limit_and_reasoning_effort(monkeypatch, base_ur
     monkeypatch.setattr(coord, "build_opener", lambda *a, **k: Opener())
     with pytest.raises(OSError):
         coord._generate("context")
-    assert sent["max_tokens"] == 4096 == coord.MAX_OUTPUT_TOKENS
+    assert sent["max_tokens"] == 8192 == coord.MAX_OUTPUT_TOKENS
     assert sent.get("reasoning_effort") == effort and sent["timeout"] == coord.SOCKET_TIMEOUT_SECONDS
 
 
