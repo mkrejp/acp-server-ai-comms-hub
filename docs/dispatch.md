@@ -70,6 +70,41 @@ and a task is never moved back); anything addressed to `grokragloader` or with s
 only RAG writer; such an entry is refused when the setting is read and listed under `ignored`). A self-reference
 (`a=a`) is ignored. If no stand-in is available the task simply waits as before.
 
+**Automatic pause and resume (`HUB_AUTOPAUSE`).** The Grok agents share one credit quota. When it runs out, gateway
+wakes still answer 200 but nobody claims anything. Off by default; `off`, `dry` (compute and log, change nothing) or `on`.
+It runs in the dispatch tick, after that tick's wakes were recorded.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HUB_AUTOPAUSE` | `off` | `off`, `dry` or `on` |
+| `HUB_AUTOPAUSE_AGENTS` | unset | Explicit ids. No wildcards, never `admin` or a Claude role (`claude-*`, `fleetclaude`); refused entries are in `ignored`. `grokragloader` may be listed: pausing only makes its tasks wait, it has no stand-in |
+| `HUB_AUTOPAUSE_WAKES` / `_MINUTES` | `2` / `30` | Unanswered successful gateway wakes, and the first one at least this old |
+| `HUB_AUTOPAUSE_GROUP_MIN` | `2` | This many silent listed agents within 3 h pause every listed agent that did no work in those 3 h (`0` = off) |
+| `HUB_AUTOPAUSE_RESUME` | unset | `wed 18:30 Europe/Prague` (every week; daylight saving follows the zone) or an ISO datetime with offset (once) |
+
+- **Silent** means: at least `WAKES` successful wakes for waiting tasks, the first at least `MINUTES` old, and since the
+  first one no claim, update, message or task created by the agent. Reading the inbox is not work. Failed wakes
+  (`failed`, `no_route`) are delivery problems and do not count. An agent with a live lease, or that worked in the last
+  60 minutes, is never paused. Already dead-lettered tasks of a paused agent can move to a stand-in like any waiting task.
+- **Timing** (task created at minute 0, one tick every 2 minutes; measured in the tests): paused at about minute 30 at
+  SLOW, DEV SLOW, HALF and FULL; without auto-pause the task is dead-lettered at 90 (SLOW, DEV SLOW), 60 (HALF) and
+  44 (FULL).
+- **The pause** is the manual one (`store.set_agent_pause`: version check, history, audit, stand-in sweep) with actor
+  `autopause`. If the policy changed meanwhile (stale version) it looks again and never overwrites a human decision.
+  The record per agent (when, why, evidence, period) is one settings row, shown in `GET /admin/dispatch/status` under
+  `autopause` with the mode, `nextResumeAt`, `paused`, `candidates`, `capped` and `ignored`.
+- **Without a valid `HUB_AUTOPAUSE_RESUME`** (missing, malformed, unknown zone, one-off in the past) auto-pause stays
+  off and status says why, so nobody can stay paused forever.
+- **Resume.** At the first tick, startup, mailbox or pause-policy request, or status call after the reset moment, agents
+  whose current pause is still the automatic one are resumed; a missed moment (the hub slept) is caught up. A manual
+  pause, also one placed over an automatic one, is never touched, and a human can resume earlier by hand.
+  Listed agents then get a clean start: silence from before the reset never counts. If one is silent again it is
+  paused again until the next reset, at most twice per reset period; after that it is left alone and shown under `capped`.
+- **Escalation.** One task per event (not per agent) goes to the first available escalation target: who was paused, the
+  evidence, who covers, when they resume. The resume gets the same. Set `HUB_ESCALATE_TO` to something other than an agent
+  that is itself auto-paused.
+- **Turning it off:** `HUB_AUTOPAUSE=off` and restart. Agents that are paused stay paused until resumed by hand.
+
 **Switching back.** Resume the agents (`POST /admin/agents/{id}/pause` with `paused: false`). Only tasks created
 afterwards go to them; tasks that were handed over stay with the stand-in. Unset `HUB_STANDINS` / `HUB_ESCALATE_TO`
 and restart to return to the old behaviour completely.

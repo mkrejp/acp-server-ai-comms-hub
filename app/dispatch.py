@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import spawner, standins, store
+from . import autopause, spawner, standins, store
 
 log = logging.getLogger("acp-hub")
 
@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS dispatch_wakes (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS dispatch_wakes_created ON dispatch_wakes(created_at);
+CREATE INDEX IF NOT EXISTS events_actor ON events(actor, created_at);
 CREATE TABLE IF NOT EXISTS idempotency (
     from_agent  TEXT NOT NULL,
     key         TEXT NOT NULL,
@@ -400,23 +401,30 @@ def _escalate(conn, pace_name: str, items: list[dict], ts: str, now: datetime) -
     every = timedelta(minutes=ESCALATION_EVERY.get(pace_name, 180))
     if last and _parse(last) + every > now:
         return None
-    target = standins.escalation_target(conn)["target"]  # grokkapitan unless HUB_ESCALATE_TO says otherwise
-    if not conn.execute("SELECT 1 FROM agents WHERE id=?", (target,)).fetchone():
-        return None
     lines = [f"- {i['agent']}: {i['why']} (úkoly: {', '.join(t[:8] for t in i['tasks'][:5])})" for i in items[:20]]
     text = ("Dispečer hubu: tyto úkoly se nepodařilo doručit. Stav je v Helmu (Dispatch). "
             "Prosím rozhodni nebo předej Markovi.\n" + "\n".join(lines))
+    task_id = post_escalation(conn, text, {"dispatch": {"items": items[:20]}}, ts)
+    if task_id:
+        _put_json(conn, ESCALATION_KEY, {"at": ts, "task": task_id}, ts)
+    return task_id
+
+
+def post_escalation(conn, text: str, meta: dict, ts: str) -> str | None:
+    """One task to the first available escalation target (HUB_ESCALATE_TO, else grokkapitan). No rate limit here."""
+    target = standins.escalation_target(conn)["target"]  # grokkapitan unless HUB_ESCALATE_TO says otherwise
+    if not conn.execute("SELECT 1 FROM agents WHERE id=?", (target,)).fetchone():
+        return None
     task_id = str(uuid.uuid4())
     conn.execute(
         """INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
                              created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (task_id, "dispatch-escalation", "hub", target, ESCALATION_SKILL, store.SUBMITTED, None,
-         json.dumps({"dispatch": {"items": items[:20]}}), ts, ts),
+         json.dumps(meta), ts, ts),
     )
     store._insert_message(conn, task_id, "hub", store.ROLE_USER,
                           {"messageId": str(uuid.uuid4()), "role": store.ROLE_USER, "parts": [{"text": text}]})
     store._event(conn, task_id, "hub", "created", {"to": target, "state": store.SUBMITTED, "gate": None})
-    _put_json(conn, ESCALATION_KEY, {"at": ts, "task": task_id}, ts)
     return task_id
 
 
@@ -522,6 +530,7 @@ def status() -> dict:
         pace_name = store._read_pace(conn).get("pace") or "half"
         escalated = _get_json(conn, ESCALATION_KEY, {})
         cover = standins.status(conn, now)
+        autopause_status = autopause.status(conn, now)
     agents: dict[str, dict] = {}
     for r in rows:
         a = agents.setdefault(r["to_agent"], {"agent": r["to_agent"], "kind": kind_of(r["to_agent"]), "pending": 0,
@@ -553,6 +562,7 @@ def status() -> dict:
         "alerts": [{"agent": k, **v} for k, v in sorted(health.items()) if v.get("state") == "failing"],
         "lastEscalation": escalated or None,
         **cover,
+        "autopause": autopause_status,
     }
 
 
@@ -747,6 +757,10 @@ def _digest_leads(entries_by_lead: dict[str, list[dict]]) -> list[str]:
 
 def tick(now: datetime | None = None) -> dict:
     """One pass: ask what is due, wake each agent once, record the outcome."""
+    try:  # credit reset day: resume what auto-pause paused (a missed moment is caught up here)
+        autopause.catch_up(now)
+    except Exception as e:
+        log.error(json.dumps({"message": f"autopause.resume_failed {type(e).__name__}", "event": "autopause.resume_failed"}))
     try:  # stand-ins for paused agents: waiting tasks move before we look at what is due (not in dry run)
         covered = standins.sweep(dry_run=dry_run())
     except Exception as e:  # never let this stop the tick
@@ -812,6 +826,11 @@ def tick(now: datetime | None = None) -> dict:
                         result = res2
         report(agent, tasks, result, detail, now)
         done.append({"agent": agent, "result": result, "tasks": len(tasks)})
+    auto = None
+    try:  # silent agents are paused after this tick's wakes were recorded, before any dead-letter
+        auto = autopause.run_tick(now)
+    except Exception as e:
+        log.error(json.dumps({"message": f"autopause.failed {type(e).__name__}", "event": "autopause.failed"}))
     failures = [{"agent": d["agent"], "why": "buzení selhalo", "tasks": next(
         e["tasks"] for e in plan["agents"] if e["agent"] == d["agent"])} for d in done if d["result"] == "failed"]
     escalation = None
@@ -833,7 +852,7 @@ def tick(now: datetime | None = None) -> dict:
                              "event": "dispatch.tick", "woken": done, "deadLettered": plan["deadLettered"],
                              "dryRun": dry_run(), "pace": plan["pace"]}))
     return {**plan, "results": done, "heldDigests": held_digests, "dryRun": dry_run(), "escalation": escalation,
-            "standins": covered}
+            "standins": covered, "autopause": auto}
 
 
 async def run_forever() -> None:  # pragma: no cover - exercised in deployment, tick() is tested
