@@ -160,40 +160,49 @@ def sync(conn, now: datetime | None = None) -> bool:
                 audits.append(("handover.offer_ended", did, offer["to"], f"task {offer['task'][:8]}"))
         # 2. a holder that left the deck: back to the leader
         holder = _holder(rec, deck)
-        if rec.get("kind") != "leader" and holder and holder not in members:
+        # An automatic stand-in may come from another deck (HUB_STANDINS decides), so only its registration counts.
+        outside = holder not in members and not (rec.get("kind") == "automatic" and holder
+                                                 and standins._registered(conn, holder))
+        if rec.get("kind") != "leader" and holder and outside:
             _hist(rec, "leader", holder, deck["leader"], ts)
             rec = {"kind": "leader", "since": ts, "from": holder, "note": "", "taskId": None,
                    "history": rec["history"], **({"offer": rec["offer"]} if rec.get("offer") else {})}
             audits.append(("handover.reset", did, deck["leader"], f"{holder} left the deck"))
             holder = deck["leader"]
         # 3. the holder is paused: move (swift at once with a task, economical after a delay and silently)
-        if holder and holder in paused:
-            waited = now - _parse(st["paused"][holder])
+        origin_now = rec.get("origin") if rec.get("kind") == "automatic" else None
+        vacant = holder is None and origin_now in paused          # nobody was available: keep looking
+        if (holder and holder in paused) or vacant:
+            waited = now - _parse(st["paused"][holder or origin_now])
             is_swift = did in swift
             if is_swift or waited >= timedelta(minutes=slow_minutes()):
                 policy_now = policy
-                target = next((c for c in mapping.get(holder, [])
-                               if c != holder and standins._registered(conn, c)
+                candidates = mapping.get(holder, []) + mapping.get(origin_now, [])
+                target = next((c for c in candidates if c != holder and standins._registered(conn, c)
                                and not store._agent_dispatch_blocked(policy_now, c)), None)
-                origin = rec.get("origin") if rec.get("kind") == "automatic" and rec.get("origin") else holder
+                if vacant and not target:
+                    st["decks"][did] = rec                        # still nobody: already shown and reported once
+                    continue
+                left = holder or origin_now                       # whose note and open tasks the new agent gets
+                origin = origin_now or holder
                 note = rec.get("note", "")
-                rec = {"kind": "automatic", "holder": target, "since": ts, "from": holder, "note": note,
+                rec = {"kind": "automatic", "holder": target, "since": ts, "from": left, "note": note,
                        "taskId": rec.get("taskId"), "origin": origin, "history": rec.get("history", []),
                        **({"offer": rec["offer"]} if rec.get("offer") else {})}
                 _hist(rec, "automatic", holder, target, ts)
-                audits.append(("handover.auto", did, target, f"from {holder}, paused" if target
-                               else f"from {holder}: nobody available"))
+                audits.append(("handover.auto", did, target, f"from {left}, paused" if target
+                               else f"from {left}: nobody available"))
                 if is_swift:
                     if target:
                         _system_task(conn, target, did, (
-                            f"Handover (automatic) for deck {did}: {holder} was paused and you are now in charge.\n"
-                            f"Last note: {note or 'none'}\nOpen tasks of {holder} (ids and senders only): "
-                            f"{_open_tasks_text(conn, holder)}\nBeing in charge gives no extra permission."),
+                            f"Handover (automatic) for deck {did}: {left} was paused and you are now in charge.\n"
+                            f"Last note: {note or 'none'}\nOpen tasks of {left} (ids and senders only): "
+                            f"{_open_tasks_text(conn, left)}\nBeing in charge gives no extra permission."),
                             "automatic", ts)
                     else:
                         from . import dispatch
                         dispatch.post_escalation(
-                            conn, f"Deck {did}: {holder} was paused and nobody is available to be in charge "
+                            conn, f"Deck {did}: {left} was paused and nobody is available to be in charge "
                                   f"(see HUB_STANDINS). The deck shows nobody in charge.",
                             {"handover": {"deck": did, "kind": "nobody"}}, ts)
         # 4. the original agent is back: the charge returns, only after an automatic change

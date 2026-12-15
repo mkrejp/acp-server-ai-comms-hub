@@ -347,3 +347,38 @@ def test_removed_member_deleted_deck_and_changed_leader(c):
     with store.connect() as conn:
         from app import handover
         assert "shipcontrols" not in handover._load(conn)["decks"]
+
+
+# --- found in review ------------------------------------------------------------------------------
+
+def test_a_stand_in_from_another_deck_keeps_the_charge_without_repeated_tasks(c, env):
+    env.setenv("HUB_STANDINS", "grokkapitan=grokrailway")      # a ShipControls member covers CommsBridge
+    pause("grokkapitan")
+    assert ho()["inCharge"] == "grokrailway" and ho()["kind"] == "automatic"
+    for minute in range(5):
+        sync(minute)
+    assert ho()["inCharge"] == "grokrailway" and len(tasks("handover")) == 1
+    resume("grokkapitan")
+    assert ho()["inCharge"] == "grokkapitan"
+
+
+def test_a_deck_without_anyone_in_charge_tries_again(c):
+    pause("gptagent")
+    pause("grokdocs")
+    pause("grokkapitan")
+    assert ho()["inCharge"] is None
+    sync(1)
+    assert len(tasks("dispatch-escalation")) == 1 and tasks("handover") == []
+    resume("grokdocs")                                          # the second stand-in is back first
+    assert ho()["inCharge"] == "grokdocs" and len(tasks("handover")) == 1
+    resume("grokkapitan")
+    assert ho()["inCharge"] == "grokkapitan"
+
+
+def test_when_the_stand_in_is_paused_too_the_next_one_of_the_original_takes_over(c):
+    pause("grokkapitan")
+    assert ho()["inCharge"] == "gptagent"
+    pause("gptagent")                                           # gptagent has no stand-ins of its own
+    assert ho()["inCharge"] == "grokdocs" and ho()["from"] == "gptagent"
+    resume("grokkapitan")
+    assert ho()["inCharge"] == "grokkapitan" and ho()["kind"] == "leader"
