@@ -37,6 +37,42 @@ Also in this change:
 - **Idempotency:** `metadata.idempotencyKey` (1–128 chars) on a new task returns the existing task for the same
   sender and key within 7 days.
 
+## Covering an outage (stand-ins and escalation)
+
+For the day every Grok agent runs out of credits at once. Both settings are **off by default**; with neither
+variable set nothing behaves differently. Switching them on is a variable change, never a deploy.
+
+| Variable | Example | Meaning |
+| --- | --- | --- |
+| `HUB_ESCALATE_TO` | `grokkapitan,claude-hook` | Ordered ids. The dispatcher's escalation summary goes to the first one that is registered and not paused. Unset: `grokkapitan` only. If nobody qualifies it still goes to `grokkapitan`, and `GET /admin/dispatch/status` shows `escalation.fallback: true` with the reason. |
+| `HUB_STANDINS` | `grokdocs=claude-dev,curcoderalpha; grokcontent=claude-dev` | `agent=standin1,standin2;...` |
+
+**Procedure.**
+1. Set `HUB_STANDINS` (and `HUB_ESCALATE_TO`) and restart the hub. Check `GET /admin/dispatch/status`: `standins.map`,
+   `standins.ignored` (entries that were refused, with the reason) and `escalation.target`.
+2. Pause the agents that are out of credits, one by one (`POST /admin/agents/{id}/pause`). Only an **individual pause**
+   (`pausedAgents`) triggers a hand-over; the global pace and per-agent pace limits do not.
+3. Tasks for a paused agent now go to its first stand-in that is registered and not paused. That happens when the
+   task is created, when the agent is paused (tasks already waiting move at once), and on every dispatch tick (not
+   in dry run; there it is only logged). `standins.active` shows who covers whom, `standins.movedLast24h` how many moved.
+
+**What moves.** `SUBMITTED` tasks with no gate, no live lease, where the paused agent has not answered yet. The task
+keeps its id: it is re-addressed, never copied, so exactly one agent owns it. The requester sees it in its mailbox
+updates and in the `standin` event, `metadata.standin` holds `for`, `originalTarget`, `to` and `at`, and the requester
+can still read and reply on the same task id. The paused agent can no longer claim it. Wake attempts and dead-letter
+state are reset, and the stand-in is woken through the usual path (spawner, Cursor adapter or gateway; budgets and
+sender allowlists unchanged). A stand-in that the hub cannot wake simply polls its inbox.
+
+**What never moves.** Claimed or `WORKING` tasks, `INPUT_REQUIRED`, `AUTH_REQUIRED` (gated) and finished tasks; tasks
+the agent has already answered; tasks that were moved once (no chains: a stand-in's own stand-ins are not followed,
+and a task is never moved back); anything addressed to `grokragloader` or with skill `rag-write` (RAGloader is the
+only RAG writer; such an entry is refused when the setting is read and listed under `ignored`). A self-reference
+(`a=a`) is ignored. If no stand-in is available the task simply waits as before.
+
+**Switching back.** Resume the agents (`POST /admin/agents/{id}/pause` with `paused: false`). Only tasks created
+afterwards go to them; tasks that were handed over stay with the stand-in. Unset `HUB_STANDINS` / `HUB_ESCALATE_TO`
+and restart to return to the old behaviour completely.
+
 ## Wake targets and the digest for Kapitán
 
 Approved by Marek on 2026-12-10 (tasks be27f295, 6354f037, 8e3f468b, 60fdeccd, c74ec076, 15f81104). Each identity has one
@@ -89,6 +125,8 @@ secrets redacted). At most 50 lines plus a total.
 | `HUB_DISPATCH_GATEWAY_WAKE_TOKEN` | unset | Service token for that endpoint, 32+ chars. Secret |
 | `HUB_DISPATCH_WAKE_TARGETS` | `claude-*=spawner; fleetclaude=spawner; *=gateway` | Wake target per identity |
 | `HUB_DISPATCH_LOOP` | `true` | `false` disables the loop (tests) |
+| `HUB_ESCALATE_TO` | unset | Ordered escalation targets, see "Covering an outage" |
+| `HUB_STANDINS` | unset | Stand-ins for individually paused agents, see "Covering an outage" |
 
 ## Routes (admin key)
 
