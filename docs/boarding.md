@@ -54,6 +54,12 @@ The model never fetches anything and never sees a key.
 | `manual_step` | `owner: "human", title, detail` | Nobody: listed for the human as `pending_human`. |
 | `verify` | `agent, checks[]` | Read-only; runs at proposal time and again at execution. |
 
+The schema sent to the provider is deliberately flat (see Limits): a step is one object whose only required property
+is `op`, and every other field is an optional string (`checks` is an array of check ids). The model may therefore pad a
+step with fields that do not belong to its op. Before validation, a field is dropped only when its value is `null`,
+an empty string or an empty list **and** the field is optional for, or foreign to, that op. A required field is never dropped, and any
+non-empty foreign field still rejects the whole plan. The vocabulary stays closed and all-or-nothing.
+
 An unknown op, an unexpected or missing field, an id that is not lowercase, `admin`/`boardingcoord`/`hub` as a
 subject, more than 20 steps, or any credential-looking text rejects the **whole** plan. Nothing runs.
 
@@ -64,7 +70,7 @@ A reply with no steps (a question) stores no plan.
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /admin/boarding/status` | admin key | Readiness reasons, model name, day cap and use, busy, pending plans, last 10 attempts. |
+| `GET /admin/boarding/status` | admin key | Readiness reasons, model name, day cap and use, busy, pending plans, last 10 attempts, `fallbackModel` and `fallbackIgnored` (names of the fallback variables that are missing or invalid, never values). |
 | `POST /admin/boarding/requests` | admin key | `{text, intent?, agents?, taskId?}`: new request (`intent` is `onboard`, `offboard`, `verify` or `other`), or a reply. Returns the task with `metadata.hub.boarding` = `reserved`, `budget`, `paused`, `busy`, `disabled`, `secret`, … |
 | `GET /admin/boarding/plans[?status=]` | admin key | Newest first. |
 | `GET /admin/boarding/plans/{id}` | admin key | One plan with results. |
@@ -86,12 +92,14 @@ nothing to do, so approving the same plan again is harmless. One `deck_audit` ro
 | --- | --- |
 | Enable | `HUB_BOARDING_ENABLED=true`, `HUB_DECKS_ENABLED=true`, `HUB_BOARDING_LLM_KEY`, `HUB_BOARDING_LLM_BASE_URL` (https, OpenAI-compatible, `/chat/completions` is appended), `HUB_BOARDING_LLM_MODEL` |
 | Fleet ACL | refuses to run or execute unless `FLEET_ACL_MODE` is `off` |
-| Concurrency | one run at a time (120 s lease) |
+| Concurrency | one run at a time |
 | Model calls | at most 3 per request; `HUB_BOARDING_HOUR_CAP` per rolling hour (default 6, hard max 30) and `HUB_BOARDING_DAY_CAP` per rolling 24 h (default 10, hard max 30; invalid = 0), counted at reservation. Pace still gates it: Stop and a paused agent block it, and Stand By's tighter `maxHour` / `maxDay` (below Dev Slow's 2 / 10) still bound it. At Dev Slow and above the coordinator's own caps decide, because its calls are cheap compared with the Claude runs the pace levers are sized for. `GET /admin/boarding/status` reports `hourLimit`, `dayLimit` and `nextSlotAt` |
-| Output | 1600 tokens (a thinking model spends part of this on reasoning), JSON-schema response format, temperature 0 |
+| Fallback provider | optional, enabled only when `HUB_BOARDING_LLM_FALLBACK_MODEL`, `HUB_BOARDING_LLM_FALLBACK_BASE_URL` (same https rules as the primary) and `HUB_BOARDING_LLM_FALLBACK_KEY` are **all** set; a partial set is ignored and `GET /admin/boarding/status` lists the missing names in `fallbackIgnored`. Used at most once per attempt, only after the primary raised a provider error, returned unparsable JSON or returned a plan that fails validation. Never used when the primary's output tripped the secret check (discarded as before). **One attempt can therefore make up to two provider calls.** The attempt still counts once against the hour, day and per-request caps, so the real call count can be up to twice the cap. With nothing set there is exactly one call, as before |
+| Lease | one run at a time (120 s lease). A call is bounded at about 45 s; the fallback call starts only if the lease is still ours, pace still allows the run, and at least 60 s of the lease remain |
+| Output | 1600 tokens per call (a thinking model spends part of this on reasoning), JSON-schema response format (flat schema derived from the vocabulary: no `anyOf`, null or union types, `additionalProperties`, `maxItems` or `strict`, because Gemini's OpenAI-compatible endpoint is not proven to accept them; the Hub validates the reply itself), temperature 0 |
 | Pace and pause | no run while pace `spawn` is false, `maxHour`/`maxDay` is 0, or `boardingcoord` is paused / stop / standby |
 | Failure | no automatic retry. Provider errors and invalid output leave the request in `INPUT_REQUIRED` with the reason; the requester can reply to try again within the per-request limit. |
-| Checkpoints | every attempt in `boarding_attempts`: prompt hash, brief hash, model, outcome, token usage |
+| Checkpoints | every attempt in `boarding_attempts`: prompt hash, brief hash, model, outcome, token usage. When a fallback call was made, `model` is the model of the last call (the one that decided the outcome) and `usage` sums the tokens of both calls and adds `calls: 2` and `provider` (`primary` or `fallback`) |
 | Secrets | a request with credential-like text is redacted and gated (`AUTH_REQUIRED`, `secret`) and never reaches the model; model output with one is discarded |
 
 The role brief is [`app/role_briefs/boarding-coordinator-v1.txt`](../app/role_briefs/boarding-coordinator-v1.txt);
@@ -99,6 +107,21 @@ its SHA-256 is stored with every attempt. Change the brief by adding `-v2`, not 
 
 Pick the cheapest non-reasoning model on the provider that supports JSON-schema output. Prices are not hardcoded:
 reconcile `usage` with Bookie's cost book.
+
+### Reading a provider failure
+
+The log line `boarding.provider_error` carries only tokens extracted by strict patterns, never the provider's message,
+body, prompt, headers or key (error bodies can echo the request). It names the provider (`provider=primary` or
+`fallback`), `kind`, `status` and `code`, and when the provider sent them:
+
+| Token | Meaning | What to do |
+| --- | --- | --- |
+| `reason=API_KEY_INVALID` (or any `API_KEY_*`), `hint=api_key_rejected` | Gemini answers an invalid, expired or restricted key with HTTP 400 `INVALID_ARGUMENT`, which looks like a bad request. | Check the key variable (`HUB_BOARDING_LLM_KEY` or `..._FALLBACK_KEY`): that it is the current key, has no stray whitespace, is allowed for the Generative Language API and is not restricted by IP or referrer. Replace it in Railway if in doubt. Do not change the schema. |
+| `violation=<path>`, `field=<name>`, `path=<path>` | The provider rejected part of the request body, usually the response schema. | The path says where. Report it with the Hub version; the fallback provider (if set) keeps requests working meanwhile. |
+| `status` and `code` only | The provider gave no usable detail. | Check `..._BASE_URL` (it must be the OpenAI-compatible root, `/chat/completions` is appended) and the model name; look at the provider's own console. A `5xx`, `429` or `URLError` is the provider or the network. |
+| `kind=JSONDecodeError`, `issue=finish_reason=length` | The reply was unparsable or cut off. | Use a non-thinking model, or the fallback. |
+
+Do not turn on body logging. If you need the provider's text, reproduce the call from your own machine with a throwaway key.
 
 ## Rollout
 
@@ -108,10 +131,13 @@ reconcile `usage` with Bookie's cost book.
 4. For the coordinator: provision a dedicated provider key with a provider-side spend limit. Set
    `HUB_BOARDING_LLM_KEY`, `HUB_BOARDING_LLM_BASE_URL`, `HUB_BOARDING_LLM_MODEL`, `HUB_BOARDING_DAY_CAP=1`, then
    `HUB_BOARDING_ENABLED=true` (one variable change at a time).
+   Optionally add a second provider as a fallback: `HUB_BOARDING_LLM_FALLBACK_MODEL`,
+   `HUB_BOARDING_LLM_FALLBACK_BASE_URL`, `HUB_BOARDING_LLM_FALLBACK_KEY` (a separate key with its own spend limit),
+   all three or none. Check `fallbackModel` in `GET /admin/boarding/status`; `fallbackIgnored` must be empty.
 5. Canary: ask for a verification of one agent from Helm. Check the attempt row, then a small onboarding plan.
 6. Add `HUB_BOARDING_SENDERS` only after the Helm canary, one officer at a time.
 
-Rollback: unset `HUB_BOARDING_ENABLED`. Plans and attempts stay in the volume and are ignored.
+Rollback: unset `HUB_BOARDING_ENABLED` (or just the three fallback variables to return to one call per attempt). Plans and attempts stay in the volume and are ignored.
 
 ## Wake path checkpoint (required)
 
