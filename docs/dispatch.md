@@ -23,6 +23,9 @@ Off by default. With `HUB_DISPATCH_ENABLED` unset nothing runs and `/admin/dispa
      its lease is not active: the next tick may fire again. See [a2a-delivery.md](a2a-delivery.md).
    - Everyone else: the gateway's `/internal/v1/wake` (ids only; the gateway keeps webhook URLs and secrets).
      Until that gateway endpoint exists, these wakes report `no_route`.
+   The speed is the one the captain ordered, also while agents are paused (`/pace` then shows `custom`).
+   **On hold, the clock stops:** at `STOP` and `STAND BY` waiting tasks use up no attempts and are not given up. When the
+   fleet moves again they start over, including tasks that were dead-lettered during the hold.
 4. **Backoff and dead-letter.** Attempts at 0, +3, +9, +27 min. After 4 attempts, or after the claim deadline
    (30 min at HALF/FULL, 90 min otherwise) with 3 attempts made, the task is dead-lettered and shows red in
    `GET /admin/dispatch/status`. A claim after a wake starts a fresh cycle.
