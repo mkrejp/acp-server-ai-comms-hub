@@ -37,7 +37,9 @@ def env(tmp_path, monkeypatch):
 def c(env):
     from app.main import app
     with TestClient(app) as client:
-        from app import autopause
+        from app import autopause, store
+        with store.tx() as conn:                         # startup catch-up used the real clock: forget it, tests use NOW
+            conn.execute("DELETE FROM settings WHERE key IN ('autopause','autopause_dry')")
         autopause.run_tick(NOW - timedelta(hours=4))     # switching on starts clean; the first tick sets that start
         yield client
 
@@ -113,6 +115,12 @@ def keep_alive(at, key=None):
         autopause._save(conn, st, key or autopause.KEY)
 
 
+def status_at(at):
+    from app import autopause, store
+    with store.connect() as conn:
+        return autopause.status(conn, at)
+
+
 def esc_tasks():
     from app import store
     with store.connect() as conn:
@@ -180,8 +188,9 @@ def test_silent_agent_is_paused_like_a_manual_pause_with_record_and_one_escalati
     assert len(esc) == 1 and esc[0]["to_agent"] == "grokkapitan"
     assert "Covered by: grokdocs -> grokhelper" in str(store.get_task(esc[0]["id"], "grokkapitan")["history"])
     assert autopause.run_tick(NOW + timedelta(minutes=2)) is None and len(esc_tasks()) == 1  # no second event
-    st = c.get("/admin/dispatch/status", headers=AH).json()["autopause"]
+    st = status_at(NOW)                                       # the route uses the real clock; ask for the test clock
     assert st["mode"] == "on" and st["nextResumeAt"] == ts(RESET) and st["paused"][0]["agent"] == "grokdocs"
+    assert c.get("/admin/dispatch/status", headers=AH).json()["autopause"]["paused"][0]["agent"] == "grokdocs"
 
 
 def test_dry_mode_changes_nothing(c, env):
@@ -407,8 +416,7 @@ def test_silent_again_is_paused_again_at_most_twice_per_period(c, env):
         autopause._save(conn, s)
     out = autopause.run_tick(NOW + timedelta(minutes=2))
     assert "grokdocs" not in paused() and out["capped"] == ["grokdocs"]    # left alone and reported
-    st = c.get("/admin/dispatch/status", headers=AH).json()["autopause"]
-    assert st["capped"] == ["grokdocs"]
+    assert status_at(NOW + timedelta(minutes=2))["capped"] == ["grokdocs"]
 
 
 def test_dead_lettered_tasks_become_movable_again_once_paused(c, env):

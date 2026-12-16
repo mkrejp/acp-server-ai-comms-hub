@@ -26,7 +26,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from . import decks, gates, standins, store
+from . import decks, gates, orders, pace, standins, store
 
 SKILL = "handover"
 KEY = "deck_handover"
@@ -76,6 +76,9 @@ def _clean(st) -> dict:
         if not isinstance(rec, dict) or rec.get("kind", "leader") not in ("leader", "planned", "automatic"):
             continue
         rec = {k: v for k, v in rec.items() if k in ("offer", "history") or v is None or isinstance(v, str)}
+        via = raw_decks[did].get("viaOrder")
+        if isinstance(via, dict) and isinstance(via.get("version"), int) and isinstance(via.get("at"), str):
+            rec["viaOrder"] = {"version": via["version"], "at": via["at"]}
         if rec.get("kind") == "planned" and not rec.get("holder"):
             continue  # nobody to be in charge: start again from the leader
         offer = rec.get("offer")
@@ -84,6 +87,12 @@ def _clean(st) -> dict:
         history = rec.get("history")
         rec["history"] = [h for h in history if isinstance(h, dict)][-HISTORY:] if isinstance(history, list) else []
         out["decks"][did] = rec
+    raw_order = st.get("order")
+    if isinstance(raw_order, dict) and isinstance(raw_order.get("version"), int) and isinstance(raw_order.get("decks"), dict):
+        out["order"] = {"version": raw_order["version"], "decks": {
+            d: {k: v for k, v in od.items() if isinstance(v, (str, bool))
+                or (isinstance(v, list) and all(isinstance(x, str) for x in v))}
+            for d, od in raw_order["decks"].items() if isinstance(od, dict)}}
     return out
 
 
@@ -113,23 +122,47 @@ def _hist(rec: dict, kind: str, frm: str | None, to: str | None, ts: str) -> Non
     rec["history"] = (rec.get("history", []) + [{"at": ts, "kind": kind, "from": frm, "to": to}])[-HISTORY:]
 
 
-def view(rec: dict | None, deck, names: dict[str, str]) -> dict:
-    rec = rec or {}
+def view(rec: dict | None, deck, names: dict[str, str], order: dict | None = None, conn=None) -> dict:
+    rec = rec if isinstance(rec, dict) else {}
     holder = _holder(rec, deck)
-    offer = rec.get("offer") or {}
-    return {
+    offer = rec.get("offer") if isinstance(rec.get("offer"), dict) else {}
+    out = {
         "inCharge": holder, "inChargeName": names.get(holder or "", holder),
         "since": rec.get("since") or deck["updated_at"], "kind": rec.get("kind", "leader"),
         "from": rec.get("from"), "note": rec.get("note", ""), "taskId": rec.get("taskId"),
         "offeredTo": offer.get("to"), "offeredAt": offer.get("at"), "history": rec.get("history", []),
     }
+    if rec.get("reason"):
+        out["reason"] = rec["reason"]
+    if order and conn is not None:
+        out["order"] = orders.summary(conn, order, holder)
+    return out
+
+
+def officers_in_charge(conn) -> set[str]:
+    """Agents in charge of a swift deck, or being offered the charge of one (the only ones a hold may wake)."""
+    out: set[str] = set()
+    st = _load(conn)
+    for did in swift_decks():
+        deck = conn.execute("SELECT * FROM decks WHERE id=?", (did,)).fetchone()
+        if not deck:
+            continue
+        rec = st["decks"].get(did)
+        holder = _holder(rec, deck)
+        if holder:
+            out.add(holder)
+        offer = (rec or {}).get("offer")
+        if isinstance(offer, dict) and isinstance(offer.get("to"), str):
+            out.add(offer["to"])
+    return out
 
 
 def views(conn, names: dict[str, str], *, notes: bool = True) -> dict[str, dict]:
     """Every deck's handover. ``notes=False`` for the roster that any agent may read: a note is for its own deck."""
     try:
         st = _load(conn)
-        out = {d["id"]: view(st["decks"].get(d["id"]), d, names) for d in conn.execute("SELECT * FROM decks")}
+        order = orders.latest(conn) if orders.enabled() else None
+        out = {d["id"]: view(st["decks"].get(d["id"]), d, names, order, conn) for d in conn.execute("SELECT * FROM decks")}
     except Exception:  # the deck pages must not depend on this
         return {}
     if not notes:
@@ -170,8 +203,18 @@ def sync(conn, now: datetime | None = None) -> bool:
     for did in [d for d in st["decks"] if d not in all_decks]:        # a deleted deck
         del st["decks"][did]
     audits: list[tuple[str, str, str | None, str]] = []
+    order = orders.latest(conn) if orders.enabled() else None
+    order_on = order is not None
+    quiet = pace.base_name(policy) in ("stop", "standby")      # STOP / STAND BY: records move, no work task, no wake
+    if not isinstance(st.get("order"), dict) or (order and st["order"].get("version") != order["version"]):
+        st["order"] = {"version": order["version"], "decks": {}} if order else {}
+    if not isinstance(st["order"].get("decks", {}), dict):
+        st["order"]["decks"] = {}
     for did, deck in all_decks.items():
-        rec = st["decks"].get(did) or {"kind": "leader", "history": []}
+        rec = st["decks"].get(did)
+        rec = rec if isinstance(rec, dict) and rec else {"kind": "leader", "history": []}
+        if not isinstance(rec.get("history"), list):
+            rec["history"] = []
         members = {r[0] for r in conn.execute("SELECT agent_id FROM deck_members WHERE deck_id=?", (did,))}
         # 1. the offer
         offer = rec.get("offer")
@@ -248,7 +291,9 @@ def sync(conn, now: datetime | None = None) -> bool:
         # 4. the original agent is back: the charge returns, only after an automatic change
         elif rec.get("kind") == "automatic" and rec.get("origin") and rec["origin"] != holder:
             origin = rec["origin"]
-            if origin in members and origin not in paused and standins._registered(conn, origin):
+            via = rec.get("viaOrder") if isinstance(rec.get("viaOrder"), dict) else None
+            back = origin not in paused and (not via or orders.receipt(conn, origin, via))  # moved for silence: wait for it
+            if origin in members and back and standins._registered(conn, origin):
                 frm = holder
                 note = rec.get("note", "")
                 back_to_leader = origin == deck["leader"]
@@ -258,10 +303,15 @@ def sync(conn, now: datetime | None = None) -> bool:
                        **({"offer": rec["offer"]} if rec.get("offer") else {})}
                 _hist(rec, "automatic", frm, origin, ts)
                 audits.append(("handover.return", did, origin, f"from {frm}"))
-                if did in swift:
+                if did in swift and not (via and quiet):
                     _system_task(conn, origin, did, (
                         f"Handover (automatic) for deck {did}: you are back in charge. "
                         f"Last note: {note or 'none'}"), "return", ts)
+        if order_on and did in swift:
+            try:
+                rec = _order_check(conn, st, did, deck, rec, order, members, paused, mapping, now, ts, quiet, audits)
+            except Exception:  # a damaged order record must not stop the rest
+                pass
         st["decks"][did] = rec
     for did in [d for d, r in st["decks"].items() if r == {"kind": "leader", "history": []}]:
         del st["decks"][did]
@@ -273,6 +323,99 @@ def sync(conn, now: datetime | None = None) -> bool:
     if audits:
         decks._bump(conn)
     return True
+
+
+def _order_check(conn, st, did, deck, rec, order, members, paused, mapping, now, ts, quiet, audits) -> dict:
+    """Swift deck: the one in charge did not confirm the latest order in time. Never pauses anyone."""
+    holder = _holder(rec, deck)
+    od = st["order"].setdefault("decks", {}).setdefault(did, {})
+    if not holder or holder in paused or orders.receipt(conn, holder, order):
+        return rec
+    deadline = timedelta(minutes=orders.receipt_minutes())
+    # A full receipt period counts from the latest of: the order, the start of this charge, and the first wake sent to
+    # the holder since then (its task may wait in the dispatcher's coalescing window). That wait is capped by the window.
+    start = _parse(order["at"])
+    try:
+        took = _parse(rec["since"]) if isinstance(rec.get("since"), str) else None
+    except ValueError:
+        took = None
+    if took and took > start:       # the charge started after the order: the order itself did not reach him as his own
+        start = took
+        from . import dispatch
+        window = timedelta(minutes=dispatch.WINDOW.get(pace.base_name(store._read_pace(conn)), 30))
+        woke = conn.execute("SELECT MIN(created_at) FROM dispatch_wakes WHERE agent_id=? AND created_at>=?",
+                            (holder, start.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))).fetchone()[0]
+        start = min(max(start, _parse(woke)) if woke else start + window, start + window)
+    if (now < start + deadline or od.get("moved")) and not (quiet and od.get("seq")):  # not yet; or moved once
+        return rec
+    origin = rec.get("origin") if rec.get("kind") == "automatic" and rec.get("origin") else holder
+    policy = store._read_pace(conn)
+    from . import dispatch
+    ok = (lambda c: standins._registered(conn, c) and not store._agent_dispatch_blocked(policy, c)
+          and (not quiet or dispatch.hold_wakeable(policy, c)))   # at STOP / STAND BY a blocked Claude role is skipped
+    via = {"version": order["version"], "at": order["at"]}
+
+    def give(target: str, why: str) -> dict:
+        note = rec.get("note", "")
+        new = {"kind": "automatic", "holder": target, "since": ts, "from": holder, "note": note,
+               "taskId": rec.get("taskId"), "origin": origin, "reason": "did not confirm the order",
+               "viaOrder": via, "history": rec.get("history", []), **({"offer": rec["offer"]} if rec.get("offer") else {})}
+        _hist(new, "automatic", holder, target, ts)
+        audits.append(("handover.order_move", did, target, f"from {holder}: {why} v{order['version']}"))
+        _system_task(conn, target, did, (   # also at STOP / STAND BY: the one agent taking charge may be woken for it
+            f"Handover (automatic) for deck {did}: {holder} did not confirm the speed order {order['level'].upper()} "
+            f"and you are now in charge.\nLast note: {note or 'none'}\nOpen tasks of {holder} (ids and senders "
+            f"only): {_open_tasks_text(conn, holder)}\nBeing in charge gives no extra permission."), "automatic", ts)
+        return new
+
+    def repeat_to(who: str) -> None:
+        dispatch.post_escalation(conn, (
+            f"Speed order {order['level'].upper()} (pace v{order['version']}): please read GET /pace and "
+            f"confirm with fleet_speed_ack. Deck {did} needs someone in charge who has received it."),
+            {"order": {"version": order["version"], "deck": did}}, ts, to=who, skill="speed-order",
+            context="speed-order")
+
+    def escalate() -> None:
+        od["escalated"] = ts
+        if not any(v.get("escalated") for k, v in st["order"]["decks"].items() if k != did):  # one per order
+            dispatch.post_escalation(conn, (
+                f"Speed order {order['level'].upper()} (pace v{order['version']}): the agent in charge of deck {did} "
+                f"({holder}) has not confirmed it and nobody in its stand-in chain has either."),
+                {"order": {"version": order["version"], "deck": did}}, ts)
+        audits.append(("handover.order_escalated", did, holder, f"v{order['version']}"))
+
+    if quiet and od.get("seq"):   # STOP / STAND BY: one agent at a time, one receipt period each, then one escalation
+        if now < _parse(od["tryAt"]) + deadline or od.get("escalated"):
+            return rec
+        nxt = next((c for c in mapping.get(origin, []) if c not in od["tried"] and c != holder and ok(c)), None)
+        if nxt:
+            od["tried"] = [*od["tried"], nxt]
+            od["tryAt"] = ts
+            return give(nxt, "no receipt, next in the chain")
+        escalate()
+        return rec
+    if od.get("moved"):
+        return rec
+    if now < start + deadline:
+        return rec
+    target = next((c for c in mapping.get(origin, []) if c != holder and ok(c) and orders.receipt(conn, c, order)), None)
+    if target:
+        od["moved"] = ts
+        return give(target, "did not confirm the order")
+    if not od.get("repeat"):
+        od["repeat"] = ts
+        if quiet:
+            od.update(seq=True, tryAt=ts, tried=[holder])
+            if dispatch.hold_wakeable(policy, holder):
+                repeat_to(holder)
+        else:
+            for who in dict.fromkeys([holder, *mapping.get(origin, [])]):
+                if ok(who):
+                    repeat_to(who)
+        audits.append(("handover.order_repeat", did, holder, f"v{order['version']}"))
+    elif not od.get("escalated") and now >= _parse(od["repeat"]) + deadline:
+        escalate()
+    return rec
 
 
 def _parse(ts: str) -> datetime:

@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import autopause, pace, spawner, standins, store
+from . import autopause, orders, pace, spawner, standins, store
 
 log = logging.getLogger("acp-hub")
 
@@ -83,6 +83,8 @@ HOLD_LEVELS = ("stop", "standby")
 HOLD_KEY = "dispatch_hold"
 CLAIM_DEADLINE = {"full": 30, "half": 30, "slow": 90, "dev_slow": 90, "standby": 90, "stop": 90}
 OWNER_SENDERS = {"admin", "helm"}
+HOLD_SKILLS = ("handover", "speed-order")   # the only hub tasks that may wake the officer in charge at STOP / STAND BY
+HOLD_WAKES_KEY = "hold_wakes"
 KICK_TIMEOUT = 3
 
 
@@ -221,7 +223,7 @@ def remember_idempotent(from_agent: str, key: str, task_id: str) -> None:
 
 def _candidates(conn, ts: str) -> list:
     return conn.execute(
-        """SELECT t.id, t.to_agent, t.from_agent, t.state, t.lease_until, t.created_at,
+        """SELECT t.id, t.to_agent, t.from_agent, t.skill, t.state, t.lease_until, t.created_at,
                   (SELECT role FROM messages m WHERE m.task_id=t.id ORDER BY seq DESC LIMIT 1) AS last_role
              FROM tasks t
             WHERE t.gate IS NULL
@@ -268,17 +270,98 @@ def _track_hold(conn, on_hold: bool, policy: dict, ts: str) -> str | None:
     return released
 
 
+ORDER_WAKE_DETAIL = "woken by the fleet_speed order"
+
+
+def card_wake_key(agent: str) -> str:
+    from . import card_wake
+    return card_wake.env_key(agent)
+
+
+_order_error_logged = False
+
+
+def _order_error(e: Exception) -> None:
+    global _order_error_logged
+    if not _order_error_logged:
+        _order_error_logged = True
+        log.error(json.dumps({"message": f"orders.failed {type(e).__name__}: the order logic is skipped",
+                              "event": "orders.failed"}))
+
+
+def _order_grace(conn, order, grace_end, hooked, row, agent, d, now, ts, later) -> bool:
+    """After an order the gateway's fleet_speed webhook already woke hooked agents: hold the dispatcher's first wake
+    for tasks that existed when the order was rung (later ones were not announced by it). True = skip this task."""
+    if not (now < grace_end and hooked is not None and kind_of(agent) == "gateway"
+            and card_wake_key(agent) in hooked and _parse(order["at"]) <= now
+            and row["created_at"] < order["at"] and (d is None or d["last_detail"] == ORDER_WAKE_DETAIL)):
+        return False
+    if d is not None or not orders.receipt(conn, agent, order):
+        later(grace_end)
+    elif not dry_run():  # active since the order: counts as woken, the claim deadline runs
+        conn.execute(
+            """INSERT INTO dispatch_deliveries(task_id, agent_id, attempts, phase, last_attempt_at,
+                   next_attempt_at, last_result, last_detail, updated_at) VALUES (?,?,1,'pending',?,?,?,?,?)""",
+            (row["id"], agent, ts, _ts(now + timedelta(minutes=BACKOFF_MINUTES[0])), "woke", ORDER_WAKE_DETAIL, ts))
+    return True
+
+
+def hold_wakeable(policy: dict, agent: str) -> bool:
+    """May the officer be woken at STOP / STAND BY? A Claude role (spawner, Cursor) only when the pace levers allow
+    runs; a gateway agent always (the gateway's wake endpoint is not blocked by the pace)."""
+    kind = kind_of(agent)
+    if kind in ("spawner", "cursor"):
+        lv = policy["levers"]
+        return lv.get("spawn") is not False and lv.get("maxHour", 1) > 0 and lv.get("maxDay", 1) > 0
+    return kind == "gateway"
+
+
+def hold_wakes_cap() -> int:
+    try:
+        return max(0, int(os.environ.get("HUB_HOLD_WAKES_PER_DAY", "6")))
+    except ValueError:
+        return 6
+
+
+def _hold_wakes(conn, now: datetime) -> list[str]:
+    raw = _get_json(conn, HOLD_WAKES_KEY, [])
+    cutoff = _ts(now - timedelta(days=1))
+    return [t for t in raw if isinstance(t, str) and t > cutoff] if isinstance(raw, list) else []
+
+
 def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
     """Agents to wake now, each with its due task ids, plus when to ask again (nextDue)."""
     now = now or datetime.now(timezone.utc)
     ts = _ts(now)
+    hooked = None
+    if orders.enabled():  # who has a webhook on the gateway (cached, read before the transaction)
+        from . import card_wake
+        try:
+            hooked = card_wake.gateway_hooked()
+        except Exception:
+            hooked = None
     with store.tx() as conn:
         policy = store._read_pace(conn)
         pace_name = pace.base_name(policy)
+        order, grace_end = None, None
+        try:
+            order = orders.latest(conn) if orders.enabled() else None
+            grace_end = _parse(order["at"]) + timedelta(minutes=orders.grace_minutes()) if order else None
+        except Exception as e:  # the order logic must never cost a dispatch
+            order = None
+            _order_error(e)
         window = timedelta(minutes=WINDOW.get(pace_name, 15))
         deadline = timedelta(minutes=CLAIM_DEADLINE.get(pace_name, 30))
         owner_only = pace_name in HOLD_LEVELS
         released = _track_hold(conn, owner_only, policy, ts)
+        officers: set[str] = set()
+        if owner_only and orders.enabled():  # the officer in charge of a swift deck keeps a minimal watch
+            from . import handover
+            try:
+                officers = handover.officers_in_charge(conn)
+            except Exception as e:
+                _order_error(e)
+        officer_only: dict[str, bool] = {}
         wakes_day = conn.execute(
             "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
             (_ts(now - timedelta(days=1)),),
@@ -307,7 +390,14 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
             if store._agent_dispatch_blocked(policy, agent):
                 continue
             if owner_only and row["from_agent"] not in OWNER_SENDERS:
-                continue
+                # Only a task the hub itself created (the recorded sender, not text an agent can set) with the handover
+                # or speed-order purpose, for the officer in charge or taking over, and only if he may be woken.
+                if not (row["from_agent"] == "hub" and row["skill"] in HOLD_SKILLS and agent in officers
+                        and hold_wakeable(policy, agent)):
+                    continue
+                officer_only.setdefault(agent, True)
+            elif owner_only:
+                officer_only[agent] = False
             d = conn.execute("SELECT * FROM dispatch_deliveries WHERE task_id=?", (row["id"],)).fetchone()
             d = _reset_if_claimed_since(conn, row, d)
             if d is not None and d["phase"] == "dead_letter":
@@ -339,6 +429,13 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
             if d is not None and d["next_attempt_at"] and _parse(d["next_attempt_at"]) > now:
                 later(_parse(d["next_attempt_at"]))
                 continue
+            try:
+                held = bool(grace_end) and _order_grace(conn, order, grace_end, hooked, row, agent, d, now, ts, later)
+            except Exception as e:
+                held = False
+                _order_error(e)
+            if held:
+                continue
             per_agent.setdefault(agent, []).append(row["id"])
             attempt_of[agent] = max(attempt_of.get(agent, 0), attempts + 1)
 
@@ -352,7 +449,18 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
                 later(_parse(last) + window)
                 continue
             agents.append({"agent": agent, "kind": kind_of(agent), "fallback": fallback_of(agent), "tasks": task_ids,
-                           "attempt": attempt_of[agent]})
+                           "attempt": attempt_of[agent], **({"hold": True} if officer_only.get(agent) else {})})
+        held_hold = []
+        if officer_only:  # hard cap for the wakes allowed while on hold, whole fleet, rolling 24 h
+            left = max(0, hold_wakes_cap() - len(_hold_wakes(conn, now)))
+            for e in [a for a in agents if a.get("hold")]:
+                if left <= 0:
+                    held_hold.append(e["agent"])
+                    agents.remove(e)
+                else:
+                    left -= 1
+            if held_hold:
+                later(now + timedelta(hours=1))
 
         held_by_budget = []
         webhook = [a for a in agents if a["kind"] == "gateway"]
@@ -376,7 +484,7 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
         "pace": pace_name,
         "agents": agents,
         "deadLettered": dead,
-        "heldByBudget": held_by_budget,
+        "heldByBudget": held_by_budget + held_hold,
         "nextDue": _ts(next_due) if next_due else None,
     }
 
@@ -557,6 +665,7 @@ def status() -> dict:
         pace_name = pace.base_name(store._read_pace(conn))
         escalated = _get_json(conn, ESCALATION_KEY, {})
         cover = standins.status(conn, now)
+        order_status = _order_status(conn)
         autopause_status = autopause.status(conn, now)
     agents: dict[str, dict] = {}
     for r in rows:
@@ -589,8 +698,31 @@ def status() -> dict:
         "alerts": [{"agent": k, **v} for k, v in sorted(health.items()) if v.get("state") == "failing"],
         "lastEscalation": escalated or None,
         **cover,
+        **({"order": order_status} if order_status else {}),
         "autopause": autopause_status,
     }
+
+
+def _order_status(conn) -> dict | None:
+    """The latest speed order and who is in charge of each swift deck (additive; only with HUB_ORDER_RECEIPT=on)."""
+    if not orders.enabled():
+        return None
+    order = orders.latest(conn)
+    if not order:
+        return {"enabled": True, "latest": None}
+    from . import handover
+    st = handover._load(conn)
+    decks_out = {}
+    for did in sorted(handover.swift_decks()):
+        deck = conn.execute("SELECT * FROM decks WHERE id=?", (did,)).fetchone()
+        if not deck:
+            continue
+        holder = handover._holder(st["decks"].get(did), deck)
+        od = (st.get("order") or {}).get("decks", {}).get(did, {}) if isinstance(st.get("order"), dict) else {}
+        decks_out[did] = {"inCharge": holder, **(orders.summary(conn, order, holder) or {}),
+                          "movedAt": od.get("moved"), "repeatAt": od.get("repeat"), "escalatedAt": od.get("escalated")}
+    return {"enabled": True, "latest": order, "receiptMinutes": orders.receipt_minutes(),
+            "graceMinutes": orders.grace_minutes(), "swiftDecks": decks_out}
 
 
 # --- the loop -------------------------------------------------------------------------
@@ -859,6 +991,9 @@ def tick(now: datetime | None = None) -> dict:
                     if res2 == "woke" or res2 == "failed":
                         result = res2
         report(agent, tasks, result, detail, now)
+        if entry.get("hold") and result in ("woke", "failed") and not dry_run():
+            with store.tx() as conn:
+                _put_json(conn, HOLD_WAKES_KEY, [*_hold_wakes(conn, now_dt), _ts(now_dt)], _ts(now_dt))
         done.append({"agent": agent, "result": result, "tasks": len(tasks)})
     auto = None
     try:  # silent agents are paused after this tick's wakes were recorded, before any dead-letter

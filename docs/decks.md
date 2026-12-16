@@ -158,3 +158,21 @@ Rozpracováno: <úkoly a vlákna, id>
 Nepřebírat: <co zůstává u původního držitele>
 Další hlídka: <co a kdy zkontrolovat>
 ```
+
+### Orders and the agent in charge (`HUB_ORDER_RECEIPT=on`)
+
+In a swift deck (`HUB_DECK_HANDOVER_SWIFT`) the agent in charge must receive each speed order (receipt: see
+[fleet-pace.md](fleet-pace.md)). If it gives no receipt within `HUB_ORDER_RECEIPT_MINUTES` (default 5), the charge moves
+as an **automatic** handover to the first agent in its `HUB_STANDINS` chain that has a receipt and is not paused
+(`reason: "did not confirm the order"`). Nobody is paused for it; auto-pause stays separate. The charge returns when the
+original agent gives a receipt later (not merely when it is unpaused), and within one order it moves at most once.
+If nobody in the chain has a receipt the holder keeps the charge, the holder and the chain get one repeat task through
+the normal wake path (existing budgets and sender rules), and after another deadline one escalation per order goes out.
+Someone already in charge when the order is rung counts from the order alone. A holder who takes charge after the order (return after a resume, planned handover, move) gets a full receipt period from that
+moment, extended up to the dispatcher's coalescing window until his first wake, never longer. **STOP and STAND BY** (the
+officer in charge never goes to a full stop unless Marek orders it): the charge moves and the handover task is created
+for the one agent in charge or taking over; with nobody confirmed the hub tries one agent at a time (the holder, then each
+stand-in, one receipt period each) and then sends the single escalation. Claude roles whose spawner levers are off at
+that level are skipped in the chain. See [dispatch.md](dispatch.md) for who may be woken. A paused holder, planned offers,
+vacant decks and a damaged record follow the existing rules. Each deck's `handover` gains `order`
+(`level`, `version`, `at`, `by`, `inChargeConfirmed`, `inChargeConfirmedAt`) and, after such a move, `reason`.
