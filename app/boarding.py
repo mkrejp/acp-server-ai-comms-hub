@@ -12,13 +12,14 @@ import json
 import re
 import sqlite3
 
-from . import agent_profile, card_wake, decks, dispatch, store
+from . import agent_profile, card_wake, chat_link, decks, dispatch, store
 
 DONE, PENDING, NA, MANUAL, ATTENTION = "done", "pending", "na", "manual", "attention"
 CORE = ("registered", "deck", "brief", "inbox", "wake")  # wake: required since Marek, 10 Dec 2026
 GATEWAY_ID = re.compile(r"[a-z][a-z0-9]{1,47}\Z")
 CHECK_IDS = frozenset({"registered", "key", "deck", "welcome", "brief", "inbox", "pace", "pause", "gateway", "webhook",
-                       "wake"})
+                       "wake",
+                       "chatlink"})
 MANUAL_ITEMS = ("gateway", "webhook")  # what a human can confirm; the Hub cannot see either
 # Verification wording: pass / fail / unobservable.
 VERDICT = {DONE: "pass", NA: "pass", PENDING: "fail", ATTENTION: "fail", MANUAL: "unobservable"}
@@ -31,6 +32,7 @@ NEXT_ACTION = {
     "pace": "Ask the agent to read the fleet pace (MCP fleet_speed_get, then fleet_speed_ack).",
     "pause": "Ask the agent to acknowledge its pause order (MCP a2a_pause_ack).",
     "gateway": "Mint the gateway token and set its variables (manual steps), then confirm it here.",
+    "chatlink": "Wait for the agent's answer to its chat-link task, or ask again: POST /admin/boarding/{id}/chat-link.",
     "wake": ("Give the agent a wake path: a Claude role route, a gateway webhook (MCP_WEBHOOK_URL_<ID>), "
              "a waker agent (boarding field wakeVia), or mark it not wakeable with <id>=none in "
              "HUB_DISPATCH_WAKE_TARGETS."),
@@ -176,6 +178,10 @@ def _checkpoints(conn: sqlite3.Connection, agent: sqlite3.Row, default_deck: str
     else:
         out.append(_step("webhook", "Wake-up webhook (optional)", MANUAL, "Only the gateway environment can confirm it"))
     out.append(_wake_step(agent_id, hooked))
+    if chat_link.enabled():  # additive and never blocking: not part of CORE
+        st, detail, at = chat_link.step_info(agent_id, conn)
+        out.append(_step("chatlink", "Chat link", {"done": DONE, "noChat": NA, "skipped": NA}.get(st, PENDING),
+                         detail, at))
     return out
 
 
@@ -229,10 +235,13 @@ def report(agent_id: str | None = None) -> dict:
         result = []
         hooked = card_wake.gateway_hooked()
         profiles = agent_profile.all_profiles()
+        chat_states = chat_link.status_map(conn)
         for agent in rows:
             steps = _checkpoints(conn, agent, default, hooked)
             entry = _summary(agent, steps)
             entry.update(profiles.get(agent["id"], {"chatUrl": None, "wakeVia": None}))
+            if chat_states:
+                entry["chatLinkStatus"] = chat_states.get(agent["id"], "notAsked")
             if agent_id is not None:
                 entry["checkpoints"] = steps
                 entry["manualSteps"] = manual_steps(agent["id"], agent["display_name"])

@@ -185,6 +185,14 @@ def _handover(fn: str, conn, *args) -> None:
         pass
 
 
+def _chat_link(conn=None) -> None:
+    """Chat-link tasks (HUB_CHAT_LINK_TASKS): ask agents that were never asked. Never breaks its caller."""
+    if os.environ.get("HUB_CHAT_LINK_TASKS", "").strip().lower() != "on":
+        return
+    from . import chat_link
+    chat_link.guard_sweep(conn)
+
+
 def now() -> str:
     # Fixed width so string comparison == time comparison.
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -324,6 +332,8 @@ def update_pace(update: Callable[[dict], dict], updated_by: str | None = None,
         except Exception:  # pragma: no cover - never break a pace write
             pass
         _handover("sync", conn)  # a pause or resume may move the charge of a deck
+        if before - after:
+            _chat_link(conn)  # a resumed agent that was never asked gets its chat-link task now
         if within:
             within(conn, doc)
     return doc
@@ -547,6 +557,7 @@ def upsert_agent(
                 "INSERT INTO agent_keys(key_hash, agent_id, scopes, created_at) VALUES (?,?,?,?)",
                 (hash_key(key), agent_id, ",".join(scopes), ts),
             )
+    _chat_link()
     return {"agent": get_agent(agent_id), "key": key}
 
 
@@ -557,7 +568,10 @@ def ensure_agent(agent_id: str, kind: str = "agent") -> None:
             "INSERT OR IGNORE INTO agents(id, display_name, kind, created_at) VALUES (?,?,?,?)",
             (agent_id, agent_id, kind, now()),
         )
+        created = conn.execute("SELECT changes()").fetchone()[0]
         conn.execute("UPDATE agents SET last_seen_at=? WHERE id=?", (now(), agent_id))
+    if created:
+        _chat_link()
 
 
 def register_secretario_worker(agent_id: str, display_name: str) -> None:
@@ -1349,6 +1363,13 @@ def post_event(
         if (not admin and caller == t["to_agent"] and (state or artifact)
                 and _agent_dispatch_blocked(_read_pace(conn), caller) and not _live_lease(t, caller, ts)):
             raise HubError("AGENT_PAUSED", "Agent is paused for new work", 409)
+        chat = None
+        if t["skill"] == "chat-link" and not secret_found:
+            from . import chat_link
+            chat = chat_link.judge(conn, t, caller, admin, state, message, artifact)
+            if chat:
+                artifact = chat["artifact"]
+                state = chat["state"] or state
         new_state = t["state"]
         new_gate = t["gate"]
         clear_lease = False
@@ -1375,6 +1396,10 @@ def post_event(
             if is_requester and not state and t["state"] == INPUT_REQUIRED:
                 new_state = SUBMITTED  # answer goes back to the worker's inbox
                 clear_lease = True
+
+        if chat and chat["note"]:
+            _insert_message(conn, task_id, "hub", ROLE_USER,
+                            {"messageId": str(uuid.uuid4()), "role": ROLE_USER, "parts": [{"text": chat["note"]}]})
 
         if secret_found:
             # The API layer redacted a secret from this post: hold the task for a human.

@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from . import fleet_acl, routing, store
 
 NEVER_ADDRESSED = frozenset({"grokragloader", "admin"})  # tasks for these are never moved (single RAG writer)
-NEVER_SKILLS = frozenset({"rag-write"})
+NEVER_SKILLS = frozenset({"rag-write", "chat-link"})  # chat-link: a stand-in would answer with his own link
 DEFAULT_ESCALATE_TO = "grokkapitan"
 EVENT = "standin"
 SWEEP_LIMIT = 200  # tasks moved per pass; the next tick takes the rest

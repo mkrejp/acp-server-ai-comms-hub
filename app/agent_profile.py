@@ -44,6 +44,23 @@ def get(agent_id: str) -> dict:
     return {"chatUrl": row["chat_url"] if row else None, "wakeVia": row["wake_via"] if row else None}
 
 
+def get_in(conn, agent_id: str) -> dict:
+    """``get`` on an open connection (inside a transaction)."""
+    row = conn.execute("SELECT chat_url, wake_via FROM agent_profile WHERE agent_id=?", (agent_id,)).fetchone() \
+        if _table(conn) else None
+    return {"chatUrl": row["chat_url"] if row else None, "wakeVia": row["wake_via"] if row else None}
+
+
+def set_chat_url_in(conn, agent_id: str, url: str, actor: str) -> None:
+    """Store a link already checked by the caller; wakeVia is left as it is."""
+    conn.execute(SCHEMA)
+    conn.execute(
+        """INSERT INTO agent_profile(agent_id, chat_url, wake_via, updated_by, updated_at) VALUES (?,?,NULL,?,?)
+           ON CONFLICT(agent_id) DO UPDATE SET chat_url=excluded.chat_url, updated_by=excluded.updated_by,
+             updated_at=excluded.updated_at""",
+        (agent_id, url, actor, store.now()))
+
+
 def all_profiles() -> dict[str, dict]:
     with store.connect() as conn:
         if not _table(conn):
