@@ -356,3 +356,108 @@ def test_boarding_item_is_not_blocking(c):
     assert all("chatLinkStatus" in a for a in listing["agents"])
     pause = c.get("/admin/agents/pause", headers=AH).json()
     assert any(a.get("chatLinkStatus") == "waiting" for a in pause["agents"])
+
+
+# --- review round: forged skill, url + text parts, damaged counters, deleted agents -----------------------
+
+def _send(c, key, target, skill, **meta):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {
+        "message": {"messageId": "m-1", "role": "ROLE_USER", "parts": [{"text": "hi"}]},
+        "metadata": {"skill": skill, **meta}}}
+    return c.post(f"/agents/{target}/a2a", json=body, headers=H(key))
+
+
+@pytest.mark.parametrize("skill", ["chat-link", "Chat-Link", " chat-link "])
+def test_an_agent_cannot_create_a_chat_link_task(c, skill):
+    sender = register(c, "senderbot")
+    register(c, "victimbot")
+    r = _send(c, sender, "victimbot", skill)
+    assert "error" in r.json() or r.status_code >= 400
+    assert [t for t in tasks_of("victimbot", skill) if t["from_agent"] == "senderbot"] == []
+    admin = _send(c, ADMIN, "victimbot", skill)
+    assert "error" in admin.json() or admin.status_code >= 400
+    from app import store
+    with pytest.raises(store.HubError):
+        store.create_task("senderbot", "victimbot", {"parts": [{"text": "x"}]}, skill="chat-link")
+    # REST create path too
+    rest = c.post("/agents/victimbot/tasks", json={"message": {"parts": [{"text": "x"}]},
+                                                    "metadata": {"skill": skill}}, headers=H(sender))
+    assert rest.status_code >= 400 or "error" in rest.json()
+
+
+def test_a_forged_row_is_ordinary_work_everywhere(c, env):
+    """If a chat-link task not from the hub ever existed, nothing treats it as the cheap system task."""
+    from app import dispatch, standins, store, chat_link
+    env.setenv("HUB_DISPATCH_ENABLED", "true")
+    register(c, "senderbot")
+    key = register(c, "victimbot")
+    (real,) = tasks_of("victimbot")
+    with store.tx() as conn:
+        conn.execute("DELETE FROM tasks WHERE id=?", (real["id"],))
+        conn.execute("""INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
+                        created_at, updated_at) VALUES ('forged','x','senderbot','victimbot','chat-link',?,NULL,'{}',?,?)""",
+                     (store.SUBMITTED, store.now(), store.now()))
+        conn.execute("DELETE FROM chat_link_asks WHERE agent_id='victimbot'")
+    with store.connect() as conn:
+        assert [r["id"] for r in dispatch._candidates(conn, store.now())] == ["forged"]
+        assert dispatch.status()["agents"][0]["agent"] == "victimbot"
+        assert chat_link.is_system("chat-link", "senderbot") is False
+    # answering it never stores a link
+    r = answer(c, key, "forged", "https://claude.ai/chat/x")
+    assert r.status_code == 200 and profile("victimbot") is None
+
+
+def test_forged_task_counts_for_auto_pause_and_stand_ins(c, env):
+    from app import store, standins
+    register(c, "senderbot")
+    register(c, "victimbot")
+    with store.tx() as conn:
+        conn.execute("""INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
+                        created_at, updated_at) VALUES ('forged','x','senderbot','victimbot','chat-link',?,NULL,'{}',?,?)""",
+                     (store.SUBMITTED, store.now(), store.now()))
+        t = conn.execute("SELECT * FROM tasks WHERE id='forged'").fetchone()
+        assert standins._movable(conn, t, store.now()) is True
+        real = conn.execute("SELECT * FROM tasks WHERE to_agent='victimbot' AND from_agent='hub'").fetchone()
+        assert standins._movable(conn, real, store.now()) is False
+
+
+def test_link_with_text_parts_is_accepted_and_two_urls_are_not(c):
+    key = register(c, "freshbot")
+    (t,) = tasks_of("freshbot")
+    two = c.post(f"/tasks/{t['id']}/events", headers=H(key), json={"state": "TASK_STATE_COMPLETED", "artifact": {
+        "parts": [{"url": "https://claude.ai/chat/a"}, {"url": "https://claude.ai/chat/b"}]}})
+    assert two.json()["status"]["state"] == "TASK_STATE_INPUT_REQUIRED" and profile("freshbot") is None
+    odd = c.post(f"/tasks/{t['id']}/events", headers=H(key), json={"state": "TASK_STATE_COMPLETED", "artifact": {
+        "parts": [{"url": "https://claude.ai/chat/a", "text": "x"}]}})
+    assert odd.json()["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    ok = c.post(f"/tasks/{t['id']}/events", headers=H(key), json={"state": "TASK_STATE_COMPLETED", "artifact": {
+        "parts": [{"text": "můj chat"}, {"url": "https://claude.ai/chat/a"}]}})
+    assert ok.json()["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert profile("freshbot") == "https://claude.ai/chat/a"
+
+
+def test_a_damaged_reject_counter_is_zero_not_a_500(c):
+    from app import store
+    key = register(c, "freshbot")
+    (t,) = tasks_of("freshbot")
+    with store.tx() as conn:
+        conn.execute("UPDATE chat_link_asks SET rejects='garbage' WHERE agent_id='freshbot'")
+    r = answer(c, key, t["id"], "https://evil.com/x")
+    assert r.status_code == 200 and r.json()["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    assert answer(c, key, t["id"], "https://evil.com/y").status_code == 200  # counted from 1, no 500
+
+
+def test_an_agent_deleted_and_registered_again_is_asked_once_more(c):
+    from app import chat_link, store
+    register(c, "freshbot")
+    (old,) = tasks_of("freshbot")
+    with store.tx() as conn:  # no delete path exists in the hub; this is what a manual delete leaves behind
+        conn.execute("DELETE FROM tasks WHERE to_agent='freshbot'")
+        conn.execute("DELETE FROM agent_keys WHERE agent_id='freshbot'")
+        conn.execute("DELETE FROM agents WHERE id='freshbot'")
+    assert c.get("/admin/boarding", headers=AH).status_code == 200
+    register(c, "freshbot")
+    (new,) = tasks_of("freshbot")
+    assert new["id"] != old["id"]
+    chat_link.sweep()
+    assert len(tasks_of("freshbot")) == 1  # and only once

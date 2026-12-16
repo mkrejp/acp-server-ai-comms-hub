@@ -1113,6 +1113,8 @@ def create_task(
 ) -> dict:
     if gate and gate not in GATES:
         raise HubError("INVALID_PARAMS", f"unknown gate {gate}")
+    if isinstance(skill, str) and skill.strip().lower() == "chat-link" and caller != "hub":
+        raise HubError("FORBIDDEN", "Chat-link tasks are created by the hub itself", 403)
     ts = now()
     task_id = str(uuid.uuid4())
     context_id = context_id or str(uuid.uuid4())
@@ -1364,7 +1366,7 @@ def post_event(
                 and _agent_dispatch_blocked(_read_pace(conn), caller) and not _live_lease(t, caller, ts)):
             raise HubError("AGENT_PAUSED", "Agent is paused for new work", 409)
         chat = None
-        if t["skill"] == "chat-link" and not secret_found:
+        if t["skill"] == "chat-link" and t["from_agent"] == "hub" and not secret_found:
             from . import chat_link
             chat = chat_link.judge(conn, t, caller, admin, state, message, artifact)
             if chat:

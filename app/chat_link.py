@@ -44,6 +44,15 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS chat_link_asks (
 )"""
 
 
+def is_system(skill, sender) -> bool:
+    """The skill counts only on a task the hub itself created (the recorded sender, not text an agent can set)."""
+    return skill == SKILL and sender == "hub"
+
+
+def reserved(skill) -> bool:
+    return isinstance(skill, str) and skill.strip().lower() == SKILL
+
+
 def enabled() -> bool:
     return os.environ.get("HUB_CHAT_LINK_TASKS", "").strip().lower() == "on"
 
@@ -162,7 +171,9 @@ def sweep(conn=None) -> list[str]:
     paused = _paused(conn)
     made = []
     rows = conn.execute(
-        "SELECT a.* FROM agents a WHERE a.id NOT IN (SELECT agent_id FROM chat_link_asks) ORDER BY a.id").fetchall()
+        """SELECT a.* FROM agents a WHERE NOT EXISTS
+             (SELECT 1 FROM chat_link_asks k WHERE k.agent_id=a.id AND k.asked_at >= a.created_at)
+           ORDER BY a.id""").fetchall()  # a row older than the agent is from a deleted one: asked once more
     for agent in rows:
         if ineligible(conn, agent) or agent["id"] in paused or agent_profile.get_in(conn, agent["id"])["chatUrl"]:
             continue
@@ -206,8 +217,8 @@ def _link_part(artifact) -> tuple[list[str], bool]:
     for part in (artifact or {}).get("parts") or []:
         if isinstance(part, dict) and set(part) == {"url"} and isinstance(part["url"], str):
             urls.append(part["url"])
-        else:
-            other = True
+        elif not (isinstance(part, dict) and set(part) == {"text"} and isinstance(part["text"], str)):
+            other = True  # text parts (the gateway adds artifact_text) are fine; anything else is not
     return urls, other
 
 
@@ -222,7 +233,7 @@ def judge(conn, t, caller: str, admin: bool, state, message, artifact) -> dict |
     Only the real recipient (not the admin) completing or rejecting the task counts. Returns None to let the call go
     on unchanged, or ``{"state", "artifact", "note"}``: the link was refused, the task asks for a corrected one
     (no wake, no loop: after MAX_REJECTS the task fails)."""
-    if admin or caller != t["to_agent"] or state not in (store.COMPLETED, store.REJECTED):
+    if not is_system(t["skill"], t["from_agent"]) or admin or caller != t["to_agent"] or state not in (store.COMPLETED, store.REJECTED):
         return None
     _ensure(conn)
     ts, agent = store.now(), t["to_agent"]
@@ -238,10 +249,13 @@ def judge(conn, t, caller: str, admin: bool, state, message, artifact) -> dict |
             raise ValueError("nejednoznačná odpověď: buď odkaz, nebo NO CHAT")
         if len(urls) != 1 or other:
             raise ValueError("chybí odkaz: pošli právě jeden artifact_url" if not urls else
-                             "pošli právě jeden artifact_url a nic jiného v artefaktu")
+                             "pošli právě jeden artifact_url (text je povolen, jiné části ne)")
         link = check_link(urls[0])
     except ValueError as e:
-        n = row["rejects"] + 1
+        try:
+            n = max(0, int(row["rejects"])) + 1
+        except (TypeError, ValueError):  # a damaged value counts as 0
+            n = 1
         conn.execute("UPDATE chat_link_asks SET rejects=? WHERE agent_id=?", (n, agent))
         if n >= MAX_REJECTS:
             return {"state": store.FAILED, "artifact": None,
@@ -273,7 +287,8 @@ def status_map(conn=None) -> dict[str, str]:
     links = {r["agent_id"] for r in conn.execute("SELECT agent_id FROM agent_profile WHERE chat_url!=''")} \
         if agent_profile._table(conn) else set()
     asks = {r["agent_id"]: r for r in conn.execute(
-        "SELECT a.agent_id, a.answer, t.state FROM chat_link_asks a LEFT JOIN tasks t ON t.id=a.task_id")}
+        """SELECT k.agent_id, k.answer, t.state FROM chat_link_asks k LEFT JOIN tasks t ON t.id=k.task_id
+             JOIN agents g ON g.id=k.agent_id WHERE k.asked_at >= g.created_at""")}
     out = {}
     for r in conn.execute("SELECT id FROM agents WHERE id != 'admin'"):
         a = r["id"]
@@ -311,6 +326,6 @@ def step_info(agent_id: str, conn) -> tuple[str, str, str | None]:
 
 
 def exclude_sql(alias: str = "") -> str:
-    """SQL fragment keeping chat-link tasks out of any count of waiting work."""
+    """SQL fragment keeping the hub's chat-link tasks out of any count of waiting work (same text as inlined)."""
     col = f"{alias}." if alias else ""
-    return f"COALESCE({col}skill,'')!='{SKILL}'"
+    return f"NOT (COALESCE({col}skill,'')='{SKILL}' AND {col}from_agent='hub')"

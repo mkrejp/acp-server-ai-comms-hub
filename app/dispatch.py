@@ -229,7 +229,7 @@ def _candidates(conn, ts: str) -> list:
             WHERE t.gate IS NULL
               AND (t.state=? OR (t.state=? AND t.lease_until IS NOT NULL AND t.lease_until<?))
               AND t.to_agent NOT IN ('admin')
-              AND COALESCE(t.skill,'')!='chat-link'""",
+              AND NOT (COALESCE(t.skill,'')='chat-link' AND t.from_agent='hub')""",
         (store.SUBMITTED, store.WORKING, ts),
     ).fetchall()
 
@@ -625,7 +625,8 @@ def wake_claude(agent: str, task_ids: list[str]) -> dict:
                 task = store._task_dict(conn, store._load(conn, task_id))
         except store.HubError:
             continue
-        if (task.get("metadata") or {}).get("hub", {}).get("skill") == "chat-link":
+        h = (task.get("metadata") or {}).get("hub", {})
+        if h.get("skill") == "chat-link" and h.get("from") == "hub":
             continue  # asking for a chat link never starts a run
         task = routing.apply_retarget(task)
         dest = (task.get("metadata") or {}).get("hub", {}).get("to")
@@ -656,7 +657,7 @@ def status() -> dict:
                       d.last_attempt_at,
                       (SELECT role FROM messages m WHERE m.task_id=t.id ORDER BY seq DESC LIMIT 1) AS last_role
                  FROM tasks t LEFT JOIN dispatch_deliveries d ON d.task_id=t.id
-                WHERE t.state IN (?,?) AND t.gate IS NULL AND COALESCE(t.skill,'')!='chat-link'""",
+                WHERE t.state IN (?,?) AND t.gate IS NULL AND NOT (COALESCE(t.skill,'')='chat-link' AND t.from_agent='hub')""",
             (store.SUBMITTED, store.WORKING),
         ).fetchall()
         wakes_day = conn.execute(

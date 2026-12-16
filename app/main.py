@@ -385,7 +385,8 @@ def _wake_task(task: dict) -> tuple[dict, str]:
 
 async def _with_spawn(task: dict) -> dict:
     """Start a cloud run for the task's developer when policy allows; report the outcome."""
-    if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL, "chat-link"):
+    if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL) or (
+            task["metadata"]["hub"]["skill"] == "chat-link" and task["metadata"]["hub"]["from"] == "hub"):
         return task  # Helm messages never use ordinary auto-spawn, including later updates.
     task = await run_in_threadpool(routing.apply_retarget, task)
     previous = (task.get("metadata") or {}).get("hub", {}).get("spawn")

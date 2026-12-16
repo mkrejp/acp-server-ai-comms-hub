@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from . import fleet_acl, routing, store
 
 NEVER_ADDRESSED = frozenset({"grokragloader", "admin"})  # tasks for these are never moved (single RAG writer)
-NEVER_SKILLS = frozenset({"rag-write", "chat-link"})  # chat-link: a stand-in would answer with his own link
+NEVER_SKILLS = frozenset({"rag-write"})
 DEFAULT_ESCALATE_TO = "grokkapitan"
 EVENT = "standin"
 SWEEP_LIMIT = 200  # tasks moved per pass; the next tick takes the rest
@@ -135,6 +135,8 @@ def _movable(conn: sqlite3.Connection, t: sqlite3.Row, ts: str) -> bool:
         return False
     if t["lease_owner"] is not None and t["lease_until"] is None:
         return False
+    if t["skill"] == "chat-link" and t["from_agent"] == "hub":
+        return False  # a stand-in would answer with his own link
     if t["to_agent"] in NEVER_ADDRESSED or (t["skill"] or "").strip().lower() in NEVER_SKILLS:
         return False
     try:
