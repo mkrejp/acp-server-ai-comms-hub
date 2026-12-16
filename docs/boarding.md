@@ -176,3 +176,32 @@ The task is cheap: it is never woken, retried, dead-lettered or escalated, is no
 to a stand-in, never starts a Claude/Cursor run and does not wake Helm. It is created also at STOP and STAND BY.
 Boarding gets a non-blocking item `chatlink` (not part of `ready`), and `chatLinkStatus` (`done`, `noChat`, `waiting`,
 `unanswered`, `notAsked`) appears next to `chatUrl` in boarding and in `/admin/agents/pause`.
+
+### Five ways to open the chat (version 2 of the ask)
+
+The profile now has `chatUrl` (web, as before) and `chatDesktop`, `chatAndroid`, `chatIphone` (an https link or an
+approved app link) and `chatOther` (plain text, up to 200 characters, one line, never a link or a secret). They come
+back flat beside `chatUrl` in `/admin/boarding` (null when empty) and in `/admin/agents/pause` (only when set, like
+`chatUrl`), and `POST /admin/boarding/{id}/profile` takes them (null or "" clears, unsent fields stay, errors name the
+field). The only approved app link is `grokbot://app/v1/agent?id=<uuid>` (scheme, host and uuid are normalised; nothing
+may follow); patterns are added in `agent_profile.APP_LINK`. `javascript:`, `data:`, `intent:`, `file:` and unknown
+schemes are refused for the admin too.
+
+An agent answers the chat-link task through `a2a_update`: web in `artifact_url`, the rest as one JSON object in a text
+part, also in a ```json fence: `{"web","desktop","android","iphone","other"}` (unknown keys refused, a missing key = not
+supported; web in both places must be equal). Free text that is not JSON is a note. `NO CHAT` still means nothing works.
+All or nothing: one bad field stores nothing and the task names every bad field (3 refusals fail the task).
+
+Per field the admin's value is never overwritten or cleared by an agent. An agent's own earlier values are replaced by
+its next answer (a field left out is cleared) and an admin edit of a field makes it his. `chatLinkStatus` is `done`
+when at least one field is set.
+
+The ask row has a `version` (2 now). On the first start with this version every eligible agent asked with the older
+text (also those with NO CHAT, a web link or an admin-set link) gets exactly one new task and the old open one is closed
+by the hub as replaced (cancelled, nobody woken), all in one transaction, never again by itself. An answer to the old
+task that wins the race is kept, one that loses gets "task is already CANCELED" and the agent answers the new task.
+`POST /admin/boarding/{id}/chat-link` is no longer refused when a link is set.
+
+Migration: the two tables only gain nullable/defaulted columns (`agent_profile.chat_desktop/android/iphone/other`,
+`chat_link_asks.fields/version`) on start; no data changes. The previous version starts and runs on the migrated
+database (it ignores the new columns); a row it creates has version 1 and is asked once more after the upgrade.
