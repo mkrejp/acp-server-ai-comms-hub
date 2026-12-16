@@ -230,19 +230,13 @@ def test_nobody_with_a_receipt_repeats_once_then_escalates_once(c):
     assert order_state["swiftDecks"]["commsbridge"]["escalatedAt"]
 
 
-def test_stop_and_standby_move_the_record_but_create_no_task_and_no_repeat(c):
+def test_stop_and_standby_move_the_record_and_create_the_one_handover_task(c):
     order(c, "standby")
     seen("cursorofficer", 1)
     sync(6)
     h = ho()
     assert h["inCharge"] == "cursorofficer" and h["reason"] == "did not confirm the order"
-    assert tasks("handover") == [] and tasks("speed-order") == []
-    seen("cursorofficer", -30)
-    order(c, "stop")                                                            # a new order: nobody has a receipt
-    sync(20)
-    assert tasks("speed-order") == []                                            # the repeat is left out on purpose
-    from app import dispatch
-    assert dispatch.status()["order"]["swiftDecks"]["commsbridge"]["repeatAt"]
+    assert [t["to_agent"] for t in tasks("handover")] == ["cursorofficer"] and tasks("speed-order") == []
 
 
 def test_economical_decks_and_the_other_swift_rules_are_untouched(c):
@@ -358,3 +352,177 @@ def test_replay_of_16_december(c, env):
         t = store.get_task(i, "admin", True)
         assert t["status"]["state"] == store.SUBMITTED
     assert dispatch.status()["order"]["latest"]["version"] == v
+
+
+# --- a full receipt period from the moment of taking charge ---------------------------------------------------
+
+def wake_row(agent, minutes):
+    from app import store
+    with store.tx() as conn:
+        conn.execute("INSERT INTO dispatch_wakes(agent_id, result, created_at) VALUES (?,'woke',?)", (agent, ts(T(minutes))))
+
+
+def test_resumed_holder_who_confirms_within_the_period_keeps_the_charge(c):
+    order(c)
+    pause("grokkapitan")                                       # gptagent takes over (pause rules), then confirms
+    seen("gptagent", 1)
+    resume("grokkapitan")                                      # the charge returns to Kapitan, who has no receipt yet
+    assert ho()["inCharge"] == "grokkapitan" and len(tasks("handover")) == 2
+    sync(6)                                                    # the order is old, but his own period has just begun
+    assert ho()["inCharge"] == "grokkapitan" and len(tasks("handover")) == 2
+    seen("grokkapitan", 7)
+    sync(60)
+    assert ho()["inCharge"] == "grokkapitan" and len(tasks("handover")) == 2 and ho()["order"]["inChargeConfirmed"]
+
+
+def test_resumed_holder_who_stays_silent_loses_the_charge_once_after_a_full_period(c):
+    order(c)
+    pause("grokkapitan")
+    seen("gptagent", 1)
+    resume("grokkapitan")
+    sync(6)
+    assert ho()["inCharge"] == "grokkapitan"
+    sync(40)                                                   # window (30 at SLOW) plus the receipt period have passed
+    assert (ho()["inCharge"], ho()["reason"]) == ("gptagent", "did not confirm the order")
+    sync(50), sync(90)
+    assert len(tasks("handover")) == 3 and ho()["inCharge"] == "gptagent"      # pause, return, one order move
+
+
+def test_the_period_may_not_run_out_before_the_holder_was_woken_but_is_bounded(c):
+    order(c)
+    pause("grokkapitan")
+    seen("gptagent", 1)
+    resume("grokkapitan")
+    wake_row("grokkapitan", 10)                                # the handover task was woken at +10 min
+    sync(12)
+    assert ho()["inCharge"] == "grokkapitan"
+    sync(16)
+    assert ho()["inCharge"] == "gptagent"
+    # and without any wake the wait is capped by the coalescing window, not infinite: see the +40 case above
+
+
+def test_planned_handover_to_an_agent_not_active_since_the_order_gets_a_period(c):
+    from app import store
+    order(c)
+    t = store.create_task("grokkapitan", "grokdocs", msg("Stav: ok"), context_id="deck-commsbridge", skill="handover")
+    store.claim(t["id"], "grokdocs", 60)
+    assert ho()["inCharge"] == "grokdocs"
+    sync(6)
+    assert ho()["inCharge"] == "grokdocs" and tasks("speed-order") == []
+
+
+def test_a_paused_holder_move_and_the_order_check_never_make_two_moves_in_one_sync(c):
+    order(c)
+    seen("cursorofficer", 1)
+    pause("grokkapitan")                                       # step 3: gptagent takes over
+    assert ho()["inCharge"] == "gptagent"
+    sync(6)
+    assert ho()["inCharge"] == "gptagent" and len(tasks("handover")) == 1
+    sync(40)
+    assert ho()["inCharge"] == "cursorofficer" and len(tasks("handover")) == 2     # exactly one more, later
+    sync(41)
+    assert len(tasks("handover")) == 2
+
+
+# --- the officer in charge keeps a minimal watch at STOP and STAND BY ---------------------------------------------
+
+def hub_task(to, skill, text="please confirm"):
+    from app import dispatch, store
+    with store.tx() as conn:
+        return dispatch.post_escalation(conn, text, {}, store.now(), to=to, skill=skill, context="deck-commsbridge")
+
+
+@pytest.mark.parametrize("level", ["stop", "standby"])
+def test_only_hub_handover_and_speed_order_tasks_wake_the_officer_on_hold(c, env, level):
+    from app import dispatch, store
+    order(c, level)
+    handover_task = hub_task("grokkapitan", "handover")
+    hub_task("grokkapitan", "speed-order")
+    hub_task("grokkapitan", "status")                                              # another hub task: stays held
+    store.create_task("grokdocs", "grokkapitan", msg("x"), skill="handover")        # forged purpose by an agent: held
+    store.create_task("fleetclaude", "grokkapitan", msg("x"), skill="speed-order")
+    store.create_task("grokdocs", "grokkapitan", msg("x"), skill="code")
+    store.create_task("grokdocs", "gptagent", msg("x"), skill="code")
+    hub_task("gptagent", "handover")                                               # not in charge: held
+    out = dispatch.tick(T(7))                                                      # after the grace period
+    assert env.wake_calls == ["grokkapitan"]
+    woken = {t for e in out["agents"] for t in e["tasks"]}
+    from app import store
+    with store.connect() as conn:
+        rows = [conn.execute("SELECT from_agent, to_agent, skill FROM tasks WHERE id=?", (t,)).fetchone() for t in woken]
+    assert handover_task in woken and len(woken) == 3         # the third is the repeat the hub created itself
+    assert all((r["from_agent"], r["to_agent"]) == ("hub", "grokkapitan") and r["skill"] in ("handover", "speed-order")
+               for r in rows)
+    store.create_task("admin", "gptagent", msg("x"), skill="code")                   # Marek's own tasks still wake
+    dispatch.tick(T(47))
+    assert "gptagent" in env.wake_calls
+
+
+def test_hold_wakes_are_capped_per_day_for_the_fleet(c, env):
+    from app import dispatch
+    env.setenv("HUB_HOLD_WAKES_PER_DAY", "2")
+    order(c, "stop")
+    for m in (7, 47, 87, 127):
+        hub_task("grokkapitan", "speed-order")
+        dispatch.tick(T(m))
+    assert len(env.wake_calls) == 2
+
+
+def test_a_paused_officer_is_never_woken_and_the_charge_goes_on(c, env):
+    from app import dispatch
+    order(c, "standby")
+    pause("grokkapitan")                                                           # Marek's explicit full stop
+    assert ho()["inCharge"] == "gptagent"
+    dispatch.tick(T(7))
+    assert env.wake_calls == ["gptagent"] and "grokkapitan" not in env.wake_calls
+
+
+def test_without_the_switch_nothing_changes_at_stop(c, env):
+    from app import dispatch
+    env.delenv("HUB_ORDER_RECEIPT")
+    order(c, "stop")
+    hub_task("grokkapitan", "handover")
+    dispatch.tick(T(7))
+    assert env.wake_calls == []
+
+
+def test_nobody_confirmed_at_stop_tries_one_agent_at_a_time_then_escalates_once(c, env):
+    from app import dispatch
+    order(c, "stop")
+    sync(6)
+    assert [t["to_agent"] for t in tasks("speed-order")] == ["grokkapitan"] and ho()["inCharge"] == "grokkapitan"
+    sync(8)
+    assert len(tasks("speed-order")) == 1 and tasks("handover") == []
+    sync(12)
+    assert ho()["inCharge"] == "gptagent" and [t["to_agent"] for t in tasks("handover")] == ["gptagent"]
+    sync(18)
+    assert ho()["inCharge"] == "cursorofficer" and len(tasks("handover")) == 2
+    before = len(tasks("dispatch-escalation"))
+    sync(24), sync(40), sync(60)
+    assert ho()["inCharge"] == "cursorofficer" and len(tasks("dispatch-escalation")) == before + 1
+    assert len(tasks("speed-order")) == 1 and len(tasks("handover")) == 2
+    env.wake_calls.clear()
+    dispatch.tick(T(300))                                                          # the escalation itself wakes nobody
+    from app import store
+    with store.connect() as conn:
+        esc = conn.execute("SELECT id FROM tasks WHERE skill='dispatch-escalation'").fetchall()
+        woken = {r[0] for r in conn.execute("SELECT task_id FROM dispatch_deliveries WHERE attempts>0")}
+    assert not ({r["id"] for r in esc} & woken)
+
+
+def test_a_claude_role_whose_spawner_is_blocked_at_stop_is_skipped_in_the_chain(c, env):
+    env.setenv("HUB_STANDINS", "grokkapitan=fleetclaude,cursorofficer")
+    order(c, "stop")
+    seen("fleetclaude", 1), seen("cursorofficer", 1)
+    sync(6)
+    assert ho()["inCharge"] == "cursorofficer"                                     # fleetclaude: spawn lever is off at STOP
+    order(c, "standby")                                                            # at STAND BY the levers allow runs
+    seen("fleetclaude", 20), seen("cursorofficer", 20)
+    from app import store
+    with store.tx() as conn:
+        from app import handover
+        st = handover._load(conn)
+        st["decks"].pop("commsbridge", None)
+        handover._save(conn, st)
+    sync(30)
+    assert ho()["inCharge"] == "fleetclaude"

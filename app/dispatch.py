@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import orders, autopause, pace, spawner, standins, store
+from . import autopause, orders, pace, spawner, standins, store
 
 log = logging.getLogger("acp-hub")
 
@@ -83,6 +83,8 @@ HOLD_LEVELS = ("stop", "standby")
 HOLD_KEY = "dispatch_hold"
 CLAIM_DEADLINE = {"full": 30, "half": 30, "slow": 90, "dev_slow": 90, "standby": 90, "stop": 90}
 OWNER_SENDERS = {"admin", "helm"}
+HOLD_SKILLS = ("handover", "speed-order")   # the only hub tasks that may wake the officer in charge at STOP / STAND BY
+HOLD_WAKES_KEY = "hold_wakes"
 KICK_TIMEOUT = 3
 
 
@@ -221,7 +223,7 @@ def remember_idempotent(from_agent: str, key: str, task_id: str) -> None:
 
 def _candidates(conn, ts: str) -> list:
     return conn.execute(
-        """SELECT t.id, t.to_agent, t.from_agent, t.state, t.lease_until, t.created_at,
+        """SELECT t.id, t.to_agent, t.from_agent, t.skill, t.state, t.lease_until, t.created_at,
                   (SELECT role FROM messages m WHERE m.task_id=t.id ORDER BY seq DESC LIMIT 1) AS last_role
              FROM tasks t
             WHERE t.gate IS NULL
@@ -276,6 +278,29 @@ def card_wake_key(agent: str) -> str:
     return card_wake.env_key(agent)
 
 
+def hold_wakeable(policy: dict, agent: str) -> bool:
+    """May the officer be woken at STOP / STAND BY? A Claude role (spawner, Cursor) only when the pace levers allow
+    runs; a gateway agent always (the gateway's wake endpoint is not blocked by the pace)."""
+    kind = kind_of(agent)
+    if kind in ("spawner", "cursor"):
+        lv = policy["levers"]
+        return lv.get("spawn") is not False and lv.get("maxHour", 1) > 0 and lv.get("maxDay", 1) > 0
+    return kind == "gateway"
+
+
+def hold_wakes_cap() -> int:
+    try:
+        return max(0, int(os.environ.get("HUB_HOLD_WAKES_PER_DAY", "6")))
+    except ValueError:
+        return 6
+
+
+def _hold_wakes(conn, now: datetime) -> list[str]:
+    raw = _get_json(conn, HOLD_WAKES_KEY, [])
+    cutoff = _ts(now - timedelta(days=1))
+    return [t for t in raw if isinstance(t, str) and t > cutoff] if isinstance(raw, list) else []
+
+
 def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
     """Agents to wake now, each with its due task ids, plus when to ask again (nextDue)."""
     now = now or datetime.now(timezone.utc)
@@ -296,6 +321,11 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
         deadline = timedelta(minutes=CLAIM_DEADLINE.get(pace_name, 30))
         owner_only = pace_name in HOLD_LEVELS
         released = _track_hold(conn, owner_only, policy, ts)
+        officers: set[str] = set()
+        if owner_only and orders.enabled():  # the officer in charge of a swift deck keeps a minimal watch
+            from . import handover
+            officers = handover.officers_in_charge(conn)
+        officer_only: dict[str, bool] = {}
         wakes_day = conn.execute(
             "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
             (_ts(now - timedelta(days=1)),),
@@ -324,7 +354,14 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
             if store._agent_dispatch_blocked(policy, agent):
                 continue
             if owner_only and row["from_agent"] not in OWNER_SENDERS:
-                continue
+                # Only a task the hub itself created (the recorded sender, not text an agent can set) with the handover
+                # or speed-order purpose, for the officer in charge or taking over, and only if he may be woken.
+                if not (row["from_agent"] == "hub" and row["skill"] in HOLD_SKILLS and agent in officers
+                        and hold_wakeable(policy, agent)):
+                    continue
+                officer_only.setdefault(agent, True)
+            elif owner_only:
+                officer_only[agent] = False
             d = conn.execute("SELECT * FROM dispatch_deliveries WHERE task_id=?", (row["id"],)).fetchone()
             d = _reset_if_claimed_since(conn, row, d)
             if d is not None and d["phase"] == "dead_letter":
@@ -383,7 +420,18 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
                 later(_parse(last) + window)
                 continue
             agents.append({"agent": agent, "kind": kind_of(agent), "fallback": fallback_of(agent), "tasks": task_ids,
-                           "attempt": attempt_of[agent]})
+                           "attempt": attempt_of[agent], **({"hold": True} if officer_only.get(agent) else {})})
+        held_hold = []
+        if officer_only:  # hard cap for the wakes allowed while on hold, whole fleet, rolling 24 h
+            left = max(0, hold_wakes_cap() - len(_hold_wakes(conn, now)))
+            for e in [a for a in agents if a.get("hold")]:
+                if left <= 0:
+                    held_hold.append(e["agent"])
+                    agents.remove(e)
+                else:
+                    left -= 1
+            if held_hold:
+                later(now + timedelta(hours=1))
 
         held_by_budget = []
         webhook = [a for a in agents if a["kind"] == "gateway"]
@@ -407,7 +455,7 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
         "pace": pace_name,
         "agents": agents,
         "deadLettered": dead,
-        "heldByBudget": held_by_budget,
+        "heldByBudget": held_by_budget + held_hold,
         "nextDue": _ts(next_due) if next_due else None,
     }
 
@@ -914,6 +962,9 @@ def tick(now: datetime | None = None) -> dict:
                     if res2 == "woke" or res2 == "failed":
                         result = res2
         report(agent, tasks, result, detail, now)
+        if entry.get("hold") and result in ("woke", "failed") and not dry_run():
+            with store.tx() as conn:
+                _put_json(conn, HOLD_WAKES_KEY, [*_hold_wakes(conn, now_dt), _ts(now_dt)], _ts(now_dt))
         done.append({"agent": agent, "result": result, "tasks": len(tasks)})
     auto = None
     try:  # silent agents are paused after this tick's wakes were recorded, before any dead-letter

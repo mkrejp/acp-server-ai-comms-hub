@@ -168,7 +168,11 @@ as an **automatic** handover to the first agent in its `HUB_STANDINS` chain that
 original agent gives a receipt later (not merely when it is unpaused), and within one order it moves at most once.
 If nobody in the chain has a receipt the holder keeps the charge, the holder and the chain get one repeat task through
 the normal wake path (existing budgets and sender rules), and after another deadline one escalation per order goes out.
-At STOP and STAND BY the record moves but no handover or repeat task is created and nobody is woken (the normal path
-cannot carry a bare repeat there without a gateway change, so the repeat is left out). A paused holder, planned offers,
+A holder who has just taken charge (return after a resume, planned handover, move) gets a full receipt period from that
+moment, extended up to the dispatcher's coalescing window until his first wake, never longer. **STOP and STAND BY** (the
+officer in charge never goes to a full stop unless Marek orders it): the charge moves and the handover task is created
+for the one agent in charge or taking over; with nobody confirmed the hub tries one agent at a time (the holder, then each
+stand-in, one receipt period each) and then sends the single escalation. Claude roles whose spawner levers are off at
+that level are skipped in the chain. See [dispatch.md](dispatch.md) for who may be woken. A paused holder, planned offers,
 vacant decks and a damaged record follow the existing rules. Each deck's `handover` gains `order`
 (`level`, `version`, `at`, `by`, `inChargeConfirmed`, `inChargeConfirmedAt`) and, after such a move, `reason`.

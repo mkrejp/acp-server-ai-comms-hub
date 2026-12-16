@@ -227,3 +227,13 @@ are hooked (`card_wake.gateway_hooked()`; unknown means today's timing) the disp
 grace ends. Claude spawner, Cursor adapter and agents without a webhook keep today's timing, and no task is lost or
 dead-lettered by the hold. `GET /admin/dispatch/status` gains `order` (latest order, receipt minutes, and per swift deck
 who is in charge, whether it confirmed, and when the charge moved, the repeat and the escalation happened).
+
+### The officer's minimal watch at STOP and STAND BY (`HUB_ORDER_RECEIPT=on`)
+
+At those levels the dispatcher still wakes only Marek's own tasks, plus exactly one more kind: a task whose recorded sender
+is `hub` (not text or metadata an agent can set) with skill `handover` or `speed-order`, addressed to the agent in charge of
+a swift deck or being offered the charge, and never to a paused agent (a pause is the explicit full stop). Every other task
+stays held for him too. The wake goes through the normal path (the gateway's `/internal/v1/wake` is not blocked by the
+pace; Claude spawner/Cursor only if the pace levers allow runs). `HUB_HOLD_WAKES_PER_DAY` (default 6) caps these wakes for the
+whole fleet in a rolling 24 h. The escalation task has another skill, so it wakes nobody at those levels. Without the switch
+nothing changes at STOP and STAND BY.

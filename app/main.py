@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import orders, agent_profile, autopause, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, standins, store
+from . import agent_profile, autopause, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, orders, pace, routing, spawner, standins, store
 from .store import HubError
 
 VERSION = "0.2.0"
