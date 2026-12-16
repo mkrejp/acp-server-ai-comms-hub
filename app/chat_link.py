@@ -152,11 +152,13 @@ def _create(conn, agent: str, by: str) -> str:
                                        context=CONTEXT, sender="hub")
     if not task_id:  # pragma: no cover - agent checked by the caller
         raise store.HubError("AGENT_NOT_FOUND", "Agent is not registered", 404)
+    # Never earlier than the registration: with a clock that stepped back, the sweep would ask again on every tick.
+    created = conn.execute("SELECT created_at FROM agents WHERE id=?", (agent,)).fetchone()["created_at"]
     conn.execute(
         """INSERT INTO chat_link_asks(agent_id, task_id, asked_at, asked_by) VALUES (?,?,?,?)
            ON CONFLICT(agent_id) DO UPDATE SET task_id=excluded.task_id, asked_at=excluded.asked_at,
              asked_by=excluded.asked_by, answer=NULL, answered_at=NULL, link=NULL, rejects=0""",
-        (agent, task_id, ts, by))
+        (agent, task_id, max(ts, created), by))
     return task_id
 
 

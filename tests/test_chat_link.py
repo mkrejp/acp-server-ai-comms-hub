@@ -461,3 +461,15 @@ def test_an_agent_deleted_and_registered_again_is_asked_once_more(c):
     assert new["id"] != old["id"]
     chat_link.sweep()
     assert len(tasks_of("freshbot")) == 1  # and only once
+
+
+def test_a_registration_time_ahead_of_the_clock_is_not_asked_on_every_tick(c, env):
+    from app import chat_link, store
+    env.setenv("HUB_CHAT_LINK_TASKS", "off")
+    register(c, "freshbot")
+    with store.tx() as conn:
+        conn.execute("UPDATE agents SET created_at='2099-01-01T00:00:00.000000Z' WHERE id='freshbot'")
+    env.setenv("HUB_CHAT_LINK_TASKS", "on")
+    for _ in range(5):
+        chat_link.sweep()
+    assert len(tasks_of("freshbot")) == 1
