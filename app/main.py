@@ -911,7 +911,7 @@ async def admin_boarding_manual(request: Request):
 
 @endpoint
 async def admin_boarding_profile(request: Request):
-    """Optional boarding fields: chatUrl (link to the agent's chat) and wakeVia (the agent that wakes it)."""
+    """Optional boarding fields: chatUrl, chatDesktop, chatAndroid, chatIphone, chatOther and wakeVia."""
     decks.require_enabled()
     _helm_admin(request)
     data = await _json(request)
@@ -1240,7 +1240,7 @@ async def admin_agent_pause_status(request: Request):
         agent_id = agent["agent"]
         for field, value in profiles.get(agent_id, {}).items():
             if value:
-                agent[field] = value  # chatUrl, wakeVia: only when set in boarding
+                agent[field] = value  # chatUrl, the other chat fields and wakeVia: only when set in boarding
         if chat_states:
             agent["chatLinkStatus"] = chat_states.get(agent_id, "notAsked")
         if agent_id in configured:

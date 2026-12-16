@@ -239,7 +239,7 @@ def report(agent_id: str | None = None) -> dict:
         for agent in rows:
             steps = _checkpoints(conn, agent, default, hooked)
             entry = _summary(agent, steps)
-            entry.update(profiles.get(agent["id"], {"chatUrl": None, "wakeVia": None}))
+            entry.update(profiles.get(agent["id"]) or {**dict.fromkeys(agent_profile.CHAT_FIELDS), "wakeVia": None})
             if chat_states:
                 entry["chatLinkStatus"] = chat_states.get(agent["id"], "notAsked")
             if agent_id is not None:

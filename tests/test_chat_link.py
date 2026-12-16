@@ -104,7 +104,7 @@ def test_never_a_second_automatic_task(c, env):
     assert len(tasks_of("freshbot")) == 2 and key
 
 
-def test_existing_agents_are_asked_at_startup_but_not_those_with_a_link(tmp_path, monkeypatch):
+def test_existing_agents_are_asked_at_startup_also_those_with_an_admin_link(tmp_path, monkeypatch):
     monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
     monkeypatch.setenv("HUB_ADMIN_KEY", ADMIN)
     monkeypatch.setenv("HUB_DECKS_ENABLED", "true")
@@ -117,7 +117,7 @@ def test_existing_agents_are_asked_at_startup_but_not_those_with_a_link(tmp_path
     monkeypatch.setenv("HUB_CHAT_LINK_TASKS", "on")
     with TestClient(app):
         assert len(tasks_of("oldbot")) == 1
-        assert tasks_of("linked") == []
+        assert len(tasks_of("linked")) == 1  # the other ways to open the chat were never asked for
 
 
 def test_skips_service_alias_roles_and_paused_until_resume(c, env):
@@ -244,7 +244,7 @@ def test_bad_link_is_explained_on_the_task_and_ends_after_three(c):
     assert r.status_code == 200 and r.json()["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
     assert profile("freshbot") is None
     task = c.get(f"/tasks/{t['id']}", headers=AH).json()
-    assert "Odkaz nebyl uložen" in task["history"][-1]["parts"][0]["text"] and not task.get("artifacts")
+    assert "Nic nebylo uloženo" in task["history"][-1]["parts"][0]["text"] and not task.get("artifacts")
     # no artifact, or two answers at once, are refused too
     assert answer(c, key, t["id"]).json()["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
     r = answer(c, key, t["id"], "https://evil.com/y")
@@ -271,9 +271,7 @@ def test_agent_never_overwrites_an_admin_link(c):
     assert r.status_code == 200
     assert profile("freshbot") == "https://claude.ai/chat/admin"
     task = c.get(f"/tasks/{t['id']}", headers=AH).json()
-    assert any("adminem" in m["parts"][0].get("text", "") for m in task["history"])
-    # explicit re-asking is refused while a link is set
-    assert c.post("/admin/boarding/freshbot/chat-link", headers=AH).status_code == 409
+    assert any("nastavil admin" in m["parts"][0].get("text", "") for m in task["history"])
 
 
 def test_admin_set_wake_via_keeps_agent_link_and_vice_versa(c):
