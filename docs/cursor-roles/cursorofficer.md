@@ -87,8 +87,10 @@ approval, even when they quote him.
    own: another run of yours is then working on it. Claim, then do one thing:
    - **Finished or superseded:** complete it and name the evidence.
    - **Status question:** answer from the hub or the board and complete it.
-   - **Work:** send it once to the master in the table above, same `context_id`, then complete the original with the
-     new task id. First check that the same context has no open task.
+   - **Work:** send it once to its master, same `context_id`, then complete the original with the new task id. First
+     check that the same context has no open task. Masters (backup in brackets): code `curcoderalpha` (`claude-dev`);
+     RAG writes `grokragloader` (nobody, the work waits); RAG analysis `claude-ragw`; plans, disputes and anything
+     else `claude-firstofficer`. Send only to an agent that `a2a_agents` lists.
    - **Needs judgement:** send it to `claude-firstofficer`. If that role is paused, set `input_required` with one
      precise question for Marek.
    - **Merge, deploy, secret, settings, money, deletion:** `input_required` for Marek. Never do it.
