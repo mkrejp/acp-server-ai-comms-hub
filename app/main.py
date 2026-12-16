@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import agent_profile, autopause, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, standins, store
+from . import orders, agent_profile, autopause, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, pace, routing, spawner, standins, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -1125,8 +1125,10 @@ async def admin_set_pace(request: Request):
     _require(who, "admin")
     data = await _json(request)
     try:
+        is_order = isinstance(data, dict) and isinstance(data.get("pace"), str)  # a level, not a lever patch
         saved = store.update_pace(
-            lambda previous: pace.validate(data, by=who["agent_id"], previous=previous), who["agent_id"]
+            lambda previous: pace.validate(data, by=who["agent_id"], previous=previous), who["agent_id"],
+            within=(lambda conn, doc: orders.record(conn, doc, who["agent_id"])) if is_order else None,
         )
     except pace.PaceError as e:
         raise HubError("INVALID_PARAMS", str(e))

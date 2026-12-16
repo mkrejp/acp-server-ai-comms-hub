@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import autopause, pace, spawner, standins, store
+from . import orders, autopause, pace, spawner, standins, store
 
 log = logging.getLogger("acp-hub")
 
@@ -268,13 +268,30 @@ def _track_hold(conn, on_hold: bool, policy: dict, ts: str) -> str | None:
     return released
 
 
+ORDER_WAKE_DETAIL = "woken by the fleet_speed order"
+
+
+def card_wake_key(agent: str) -> str:
+    from . import card_wake
+    return card_wake.env_key(agent)
+
+
 def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
     """Agents to wake now, each with its due task ids, plus when to ask again (nextDue)."""
     now = now or datetime.now(timezone.utc)
     ts = _ts(now)
+    hooked = None
+    if orders.enabled():  # who has a webhook on the gateway (cached, read before the transaction)
+        from . import card_wake
+        try:
+            hooked = card_wake.gateway_hooked()
+        except Exception:
+            hooked = None
     with store.tx() as conn:
         policy = store._read_pace(conn)
         pace_name = pace.base_name(policy)
+        order = orders.latest(conn) if orders.enabled() else None
+        grace_end = _parse(order["at"]) + timedelta(minutes=orders.grace_minutes()) if order else None
         window = timedelta(minutes=WINDOW.get(pace_name, 15))
         deadline = timedelta(minutes=CLAIM_DEADLINE.get(pace_name, 30))
         owner_only = pace_name in HOLD_LEVELS
@@ -338,6 +355,20 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
                 continue
             if d is not None and d["next_attempt_at"] and _parse(d["next_attempt_at"]) > now:
                 later(_parse(d["next_attempt_at"]))
+                continue
+            if (grace_end and now < grace_end and hooked is not None and kind_of(agent) == "gateway"
+                    and card_wake_key(agent) in hooked and now >= _parse(order["at"])
+                    and (d is None or d["last_detail"] == ORDER_WAKE_DETAIL)):
+                # The gateway already woke this agent with the fleet_speed order: no second wake in the grace period.
+                if d is not None or not orders.receipt(conn, agent, order):
+                    later(grace_end)
+                else:
+                    if not dry_run():  # active since the order: counts as woken, the claim deadline runs
+                        step = BACKOFF_MINUTES[0]
+                        conn.execute(
+                            """INSERT INTO dispatch_deliveries(task_id, agent_id, attempts, phase, last_attempt_at,
+                                   next_attempt_at, last_result, last_detail, updated_at) VALUES (?,?,1,'pending',?,?,?,?,?)""",
+                            (row["id"], agent, ts, _ts(now + timedelta(minutes=step)), "woke", ORDER_WAKE_DETAIL, ts))
                 continue
             per_agent.setdefault(agent, []).append(row["id"])
             attempt_of[agent] = max(attempt_of.get(agent, 0), attempts + 1)
@@ -557,6 +588,7 @@ def status() -> dict:
         pace_name = pace.base_name(store._read_pace(conn))
         escalated = _get_json(conn, ESCALATION_KEY, {})
         cover = standins.status(conn, now)
+        order_status = _order_status(conn)
         autopause_status = autopause.status(conn, now)
     agents: dict[str, dict] = {}
     for r in rows:
@@ -589,8 +621,31 @@ def status() -> dict:
         "alerts": [{"agent": k, **v} for k, v in sorted(health.items()) if v.get("state") == "failing"],
         "lastEscalation": escalated or None,
         **cover,
+        **({"order": order_status} if order_status else {}),
         "autopause": autopause_status,
     }
+
+
+def _order_status(conn) -> dict | None:
+    """The latest speed order and who is in charge of each swift deck (additive; only with HUB_ORDER_RECEIPT=on)."""
+    if not orders.enabled():
+        return None
+    order = orders.latest(conn)
+    if not order:
+        return {"enabled": True, "latest": None}
+    from . import handover
+    st = handover._load(conn)
+    decks_out = {}
+    for did in sorted(handover.swift_decks()):
+        deck = conn.execute("SELECT * FROM decks WHERE id=?", (did,)).fetchone()
+        if not deck:
+            continue
+        holder = handover._holder(st["decks"].get(did), deck)
+        od = (st.get("order") or {}).get("decks", {}).get(did, {}) if isinstance(st.get("order"), dict) else {}
+        decks_out[did] = {"inCharge": holder, **(orders.summary(conn, order, holder) or {}),
+                          "movedAt": od.get("moved"), "repeatAt": od.get("repeat"), "escalatedAt": od.get("escalated")}
+    return {"enabled": True, "latest": order, "receiptMinutes": orders.receipt_minutes(),
+            "graceMinutes": orders.grace_minutes(), "swiftDecks": decks_out}
 
 
 # --- the loop -------------------------------------------------------------------------

@@ -217,3 +217,13 @@ The loop needs a process that stays up, so the hub moves from Railway (app sleep
 Triage of unaddressed board messages (D5) is a later PR: on as soon as it works, and only at FULL.
 
 Rollback: `HUB_DISPATCH_ENABLED=false`. Attempts stay in `dispatch_deliveries` and are ignored.
+
+### One wake after an order (`HUB_ORDER_RECEIPT=on`)
+
+The gateway sends a `fleet_speed` webhook to every hooked agent as soon as Helm posts. For `gateway`-target agents that
+are hooked (`card_wake.gateway_hooked()`; unknown means today's timing) the dispatcher holds its own first wake for
+`HUB_ORDER_WAKE_GRACE_MINUTES` (default 5) after an order. An agent that was active since the order counts as woken
+(one attempt, `woken by the fleet_speed order`) and the normal claim deadline runs; otherwise it is woken as today once the
+grace ends. Claude spawner, Cursor adapter and agents without a webhook keep today's timing, and no task is lost or
+dead-lettered by the hold. `GET /admin/dispatch/status` gains `order` (latest order, receipt minutes, and per swift deck
+who is in charge, whether it confirmed, and when the charge moved, the repeat and the escalation happened).

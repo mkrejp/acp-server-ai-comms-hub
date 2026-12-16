@@ -183,3 +183,13 @@ Agent ids are **self-reported** (the read key is shared), so this is a delivery 
 capped at 200 distinct ids. It never gates anything: pace behaviour is unchanged.
 
 DEV SLOW publishes the `devOnly` lever and allows one ingest at a time, for development tasks only. The lever is a signal to agents: services do not check who asked for an ingest.
+
+## Order receipts (`HUB_ORDER_RECEIPT`)
+
+With `HUB_ORDER_RECEIPT=on` (default **off**: it changes who is in charge and when agents are woken, so it is switched on
+deliberately, together with `HUB_DECK_HANDOVER` and `HUB_STANDINS`) the hub remembers the latest **order**: a pace write
+a person made through `POST /admin/pace` with a `pace` level (ringing the same level again counts; pause and resume
+writes, automatic ones included, and lever patches do not). The order keeps its own version, because later pause writes
+raise the pace version. An agent has **received** it when its applied version (`pace_acks`) is at least the order's
+version, or `agents.last_seen_at` is later than the order. An ack posted by a relay on the agent's behalf counts: the hub
+cannot tell it from the agent's own. See [decks.md](decks.md) and [dispatch.md](dispatch.md).

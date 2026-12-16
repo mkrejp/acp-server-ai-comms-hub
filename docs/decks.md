@@ -158,3 +158,17 @@ Rozpracováno: <úkoly a vlákna, id>
 Nepřebírat: <co zůstává u původního držitele>
 Další hlídka: <co a kdy zkontrolovat>
 ```
+
+### Orders and the agent in charge (`HUB_ORDER_RECEIPT=on`)
+
+In a swift deck (`HUB_DECK_HANDOVER_SWIFT`) the agent in charge must receive each speed order (receipt: see
+[fleet-pace.md](fleet-pace.md)). If it gives no receipt within `HUB_ORDER_RECEIPT_MINUTES` (default 5), the charge moves
+as an **automatic** handover to the first agent in its `HUB_STANDINS` chain that has a receipt and is not paused
+(`reason: "did not confirm the order"`). Nobody is paused for it; auto-pause stays separate. The charge returns when the
+original agent gives a receipt later (not merely when it is unpaused), and within one order it moves at most once.
+If nobody in the chain has a receipt the holder keeps the charge, the holder and the chain get one repeat task through
+the normal wake path (existing budgets and sender rules), and after another deadline one escalation per order goes out.
+At STOP and STAND BY the record moves but no handover or repeat task is created and nobody is woken (the normal path
+cannot carry a bare repeat there without a gateway change, so the repeat is left out). A paused holder, planned offers,
+vacant decks and a damaged record follow the existing rules. Each deck's `handover` gains `order`
+(`level`, `version`, `at`, `by`, `inChargeConfirmed`, `inChargeConfirmedAt`) and, after such a move, `reason`.
