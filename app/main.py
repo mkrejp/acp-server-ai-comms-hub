@@ -1256,6 +1256,7 @@ async def admin_agent_pause_status(request: Request):
         for agent in snapshot["agents"]:
             if agent["agent"] == documentator.ROLE:
                 agent["onDemand"] = True
+    snapshot["chatOptions"] = True  # this hub takes chatDesktop, chatAndroid, chatIphone and chatOther
     return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
 

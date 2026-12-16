@@ -531,3 +531,7 @@ def test_migration_is_idempotent_and_keeps_new_data(c):
     assert prof(c, "freshbot")["chatDesktop"] == APP
     with store.connect() as conn:
         assert [r[1] for r in conn.execute("PRAGMA table_info(chat_link_asks)")].count("version") == 1
+
+
+def test_the_roster_says_that_this_hub_takes_the_new_fields(c):
+    assert c.get("/admin/agents/pause", headers=AH).json()["chatOptions"] is True
