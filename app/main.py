@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import agent_profile, autopause, boarding, boarding_coord, card_wake, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, orders, pace, routing, spawner, standins, store
+from . import agent_profile, autopause, boarding, boarding_coord, card_wake, chat_link, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, orders, pace, routing, spawner, standins, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -385,7 +385,8 @@ def _wake_task(task: dict) -> tuple[dict, str]:
 
 async def _with_spawn(task: dict) -> dict:
     """Start a cloud run for the task's developer when policy allows; report the outcome."""
-    if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL):
+    if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL) or (
+            task["metadata"]["hub"]["skill"] == "chat-link" and task["metadata"]["hub"]["from"] == "hub"):
         return task  # Helm messages never use ordinary auto-spawn, including later updates.
     task = await run_in_threadpool(routing.apply_retarget, task)
     previous = (task.get("metadata") or {}).get("hub", {}).get("spawn")
@@ -920,6 +921,16 @@ async def admin_boarding_profile(request: Request):
 
 
 @endpoint
+async def admin_boarding_chat_link(request: Request):
+    """Ask an agent for its chat link again (explicit admin call; the automatic task is created only once)."""
+    decks.require_enabled()
+    _helm_admin(request)
+    out = await run_in_threadpool(chat_link.ask, request.path_params["agent_id"], "admin")
+    _log("boarding.chat_link", agent=out["agent"], created=out["created"])
+    return JSONResponse(out)
+
+
+@endpoint
 async def admin_boarding_welcome(request: Request):
     decks.require_enabled()
     _helm_admin(request)
@@ -1224,11 +1235,14 @@ async def admin_agent_pause_status(request: Request):
     configured = await run_in_threadpool(wake_routes)
     wake_cooldowns = await run_in_threadpool(card_wake.cooldown_status, {a: r.path for a, r in configured.items()})
     profiles = await run_in_threadpool(agent_profile.all_profiles)
+    chat_states = await run_in_threadpool(chat_link.status_map)  # {} unless HUB_CHAT_LINK_TASKS=on
     for agent in snapshot["agents"]:
         agent_id = agent["agent"]
         for field, value in profiles.get(agent_id, {}).items():
             if value:
                 agent[field] = value  # chatUrl, wakeVia: only when set in boarding
+        if chat_states:
+            agent["chatLinkStatus"] = chat_states.get(agent_id, "notAsked")
         if agent_id in configured:
             route = configured[agent_id]
             agent["cardWakeAvailable"] = True
@@ -1301,6 +1315,7 @@ async def lifespan(app):
     inbox_cadence.init()
     card_wake.init()
     agent_profile.init()
+    chat_link.init()
     fleet_acl.init()
     decks.init()
     boarding.init()
@@ -1334,6 +1349,7 @@ async def lifespan(app):
         autopause.catch_up()
     except Exception:
         _log("autopause.catchup_failed")
+    store._chat_link()  # agents not asked yet (no-op unless HUB_CHAT_LINK_TASKS=on)
     _log("startup", version=VERSION, db=os.environ.get("HUB_DB_PATH", "/data/hub.sqlite3"))
     loop_task = None
     if dispatch.enabled() and os.environ.get("HUB_DISPATCH_LOOP", "true").lower() != "false":
@@ -1387,6 +1403,7 @@ routes = [
     Route("/admin/boarding/{agent_id}", admin_boarding),
     Route("/admin/boarding/{agent_id}/manual", admin_boarding_manual, methods=["POST"]),
     Route("/admin/boarding/{agent_id}/profile", admin_boarding_profile, methods=["POST"]),
+    Route("/admin/boarding/{agent_id}/chat-link", admin_boarding_chat_link, methods=["POST"]),
     Route("/admin/boarding/{agent_id}/welcome", admin_boarding_welcome, methods=["POST"]),
     Route("/admin/decks", admin_decks, methods=["GET", "POST"]),
     Route("/admin/decks/officers", admin_deck_officers, methods=["PUT"]),

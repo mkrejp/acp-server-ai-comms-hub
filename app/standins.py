@@ -135,6 +135,8 @@ def _movable(conn: sqlite3.Connection, t: sqlite3.Row, ts: str) -> bool:
         return False
     if t["lease_owner"] is not None and t["lease_until"] is None:
         return False
+    if t["skill"] == "chat-link" and t["from_agent"] == "hub":
+        return False  # a stand-in would answer with his own link
     if t["to_agent"] in NEVER_ADDRESSED or (t["skill"] or "").strip().lower() in NEVER_SKILLS:
         return False
     try:

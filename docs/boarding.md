@@ -153,3 +153,26 @@ Approved by Marek on 2026-12-10. Checkpoint `wake` is part of `ready`:
 
 `webhook` is now `done` on its own when the gateway reports the agent's webhook. The boarding report also carries
 `chatUrl` and `wakeVia`.
+
+## Chat-link tasks (`HUB_CHAT_LINK_TASKS=on`)
+
+Off by default (unset = nothing changes: no table use, no field, no checklist item). When on, the hub asks each
+registered agent once, with a task from `hub`, skill `chat-link` and a short Czech text, for the https link that opens
+the agent's own chat for Marek. Agents are asked at registration, at startup, on resume of a paused agent and on the
+dispatcher tick. Never asked automatically: agents that already have `chatUrl`, kind `service`, ids with capitals,
+`admin`/`hub`, aliases (`HUB_SPAWN_ALIASES`), agents that were asked before (a cancelled task or a restart does not
+ask again), and paused agents until they are resumed. `POST /admin/boarding/{id}/chat-link` (admin key) asks again.
+
+The agent answers by completing the task with `artifact_url` = the link; for no chat, complete with a text starting
+`NO CHAT`, or reject the task. The hub stores the link in `agent_profile.chat_url` (`updated_by` = the agent) only when
+the caller is the task's real recipient, not the admin. The link must pass the profile check plus a host allow-list
+(exact host or subdomain of claude.ai, chatgpt.com, grok.com, x.ai, cursor.com, gemini.google.com,
+aistudio.google.com; `HUB_CHAT_LINK_HOSTS`, comma separated, replaces it) and have no port other than 443, trailing dot,
+non-ASCII or encoded host, userinfo, redirect parameter, nested link or token-like parameter. A refused link is not
+stored: the task goes to `INPUT_REQUIRED` with the reason as a hub message; after 3 refusals it fails. A link the admin
+set is never overwritten.
+
+The task is cheap: it is never woken, retried, dead-lettered or escalated, is not counted by auto-pause, is never moved
+to a stand-in, never starts a Claude/Cursor run and does not wake Helm. It is created also at STOP and STAND BY.
+Boarding gets a non-blocking item `chatlink` (not part of `ready`), and `chatLinkStatus` (`done`, `noChat`, `waiting`,
+`unanswered`, `notAsked`) appears next to `chatUrl` in boarding and in `/admin/agents/pause`.

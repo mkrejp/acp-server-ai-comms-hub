@@ -175,7 +175,7 @@ def views(conn, names: dict[str, str], *, notes: bool = True) -> dict[str, dict]
 
 def _open_tasks_text(conn, agent: str) -> str:
     marks = ",".join("?" * len(OPEN_STATES))
-    rows = conn.execute(f"SELECT id, from_agent FROM tasks WHERE to_agent=? AND state IN ({marks}) "
+    rows = conn.execute(f"SELECT id, from_agent FROM tasks WHERE to_agent=? AND state IN ({marks}) AND NOT (COALESCE(skill,'')='chat-link' AND from_agent='hub') "
                         f"ORDER BY created_at LIMIT 20", (agent, *OPEN_STATES)).fetchall()
     return "; ".join(f"{r['id']} (from {r['from_agent']})" for r in rows) or "none"
 

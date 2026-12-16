@@ -304,7 +304,8 @@ def evaluate(conn, now: datetime, cfg: dict, policy: dict, st: dict) -> list[dic
         task_filter = f" AND lower(coalesce(skill,'')) IN ({marks})" if dev_only else ""
         skills = tuple(sorted(routing.WORKER_SKILLS)) if dev_only else ()
         oldest = conn.execute(
-            "SELECT MIN(created_at), COUNT(*) FROM tasks WHERE to_agent=? AND state=? AND gate IS NULL" + task_filter,
+            "SELECT MIN(created_at), COUNT(*) FROM tasks WHERE to_agent=? AND state=? AND gate IS NULL "
+            "AND NOT (COALESCE(skill,'')='chat-link' AND from_agent='hub')" + task_filter,
             (agent, store.SUBMITTED, *skills)).fetchone()
         waiting = oldest[1]
         if dev_only and oldest[0]:
