@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import autopause, spawner, standins, store
+from . import autopause, pace, spawner, standins, store
 
 log = logging.getLogger("acp-hub")
 
@@ -79,6 +79,8 @@ ESCALATION_EVERY = {"full": 60, "half": 60}  # minutes; every other pace: 180
 RESULTS = {"woke", "failed", "no_route", "dry_run"}
 # Coalescing window and claim deadline per pace, in minutes. STOP/STAND BY: only Marek's own tasks.
 WINDOW = {"full": 5, "half": 15, "slow": 30, "dev_slow": 30, "standby": 30, "stop": 30}
+HOLD_LEVELS = ("stop", "standby")
+HOLD_KEY = "dispatch_hold"
 CLAIM_DEADLINE = {"full": 30, "half": 30, "slow": 90, "dev_slow": 90, "standby": 90, "stop": 90}
 OWNER_SENDERS = {"admin", "helm"}
 KICK_TIMEOUT = 3
@@ -243,16 +245,40 @@ def _reset_if_claimed_since(conn, row, d) -> object:
     return d
 
 
+def _track_hold(conn, on_hold: bool, policy: dict, ts: str) -> str | None:
+    """Remember STOP and STAND BY, and give waiting tasks a fresh start when the fleet moves again.
+
+    A task that waited because the captain said so must not be given up for it: its attempts start over, also when it
+    was dead-lettered while the fleet was on hold. Tasks dead-lettered before the hold stay dead-lettered.
+    Returns when the last hold ended."""
+    st = _get_json(conn, HOLD_KEY, {})
+    st = st if isinstance(st, dict) else {}
+    since, released = (st.get(k) if isinstance(st.get(k), str) else None for k in ("since", "released"))
+    if on_hold and not since:
+        set_at = policy.get("setAt")
+        _put_json(conn, HOLD_KEY, {"since": min(set_at, ts) if isinstance(set_at, str) else ts, "released": released}, ts)
+    elif not on_hold and since:
+        marks = ",".join("?" * len(OWNER_SENDERS))
+        conn.execute(
+            f"""DELETE FROM dispatch_deliveries WHERE (phase!='dead_letter' OR updated_at>=?) AND task_id IN
+                (SELECT id FROM tasks WHERE state IN (?,?) AND from_agent NOT IN ({marks}))""",
+            (since, store.SUBMITTED, store.WORKING, *OWNER_SENDERS))
+        released = ts
+        _put_json(conn, HOLD_KEY, {"since": None, "released": released}, ts)
+    return released
+
+
 def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
     """Agents to wake now, each with its due task ids, plus when to ask again (nextDue)."""
     now = now or datetime.now(timezone.utc)
     ts = _ts(now)
     with store.tx() as conn:
         policy = store._read_pace(conn)
-        pace_name = policy.get("pace") or "half"
+        pace_name = pace.base_name(policy)
         window = timedelta(minutes=WINDOW.get(pace_name, 15))
         deadline = timedelta(minutes=CLAIM_DEADLINE.get(pace_name, 30))
-        owner_only = pace_name in ("stop", "standby")
+        owner_only = pace_name in HOLD_LEVELS
+        released = _track_hold(conn, owner_only, policy, ts)
         wakes_day = conn.execute(
             "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
             (_ts(now - timedelta(days=1)),),
@@ -289,7 +315,7 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
             if kind_of(agent) == "none":
                 # Nobody is woken for this identity. It must not rot silently: past the claim deadline the task is
                 # dead-lettered, which marks the agent failing and reaches Kapitán's escalation. Not in dry run.
-                created = _parse(row["created_at"])
+                created = _parse(max(row["created_at"], released or ""))  # time spent on hold does not count
                 if not dry_run() and now - created > deadline:
                     conn.execute(
                         """INSERT INTO dispatch_deliveries(task_id, agent_id, attempts, phase, last_result, last_detail,
@@ -526,9 +552,9 @@ def status() -> dict:
             "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
             (_ts(now - timedelta(days=1)),),
         ).fetchone()[0]
-        pace_name = store._read_pace(conn).get("pace") or "half"
+        pace_name = pace.base_name(store._read_pace(conn))
         health = _get_json(conn, HEALTH_KEY, {})
-        pace_name = store._read_pace(conn).get("pace") or "half"
+        pace_name = pace.base_name(store._read_pace(conn))
         escalated = _get_json(conn, ESCALATION_KEY, {})
         cover = standins.status(conn, now)
         autopause_status = autopause.status(conn, now)

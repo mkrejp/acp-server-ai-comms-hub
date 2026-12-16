@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from . import agent_profile, dispatch, spawner, store
+from . import agent_profile, dispatch, pace, spawner, store
 
 log = logging.getLogger("acp-hub")
 SKILL = "helm-inbox-check"
@@ -301,7 +301,7 @@ def _budget_ok(conn, transport: str, policy: dict) -> bool:
             used += conn.execute(
                 "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>=?",
                 (since,)).fetchone()[0]
-        return used < dispatch._fleet_day_cap(policy.get("pace") or "half")
+        return used < dispatch._fleet_day_cap(pace.base_name(policy))
     for seconds, ceiling in (
         (3600, min(levers["maxHour"], spawner._int_env("HUB_SPAWN_MAX_PER_HOUR", 6))),
         (86400, min(levers["maxDay"], spawner._int_env("HUB_SPAWN_MAX_PER_DAY", 30))),

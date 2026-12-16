@@ -104,6 +104,15 @@ def name_for(levers: dict[str, Any]) -> str:
     return "custom"
 
 
+def base_name(policy: dict[str, Any]) -> str:
+    """The speed the captain ordered. ``policy["pace"]`` reads "custom" while any agent is paused, so a rule that
+    depends on the speed (who may be woken at STOP or STAND BY, windows, caps) must use this name instead."""
+    levers = policy.get("levers")
+    if not isinstance(levers, dict):
+        return policy.get("pace") or DEFAULT_PACE
+    return name_for({**levers, "pausedAgents": []})
+
+
 def base_given(levers_in: Any) -> set[str]:
     """Lever names the caller explicitly sent."""
     return set(levers_in) if isinstance(levers_in, dict) else set()

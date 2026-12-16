@@ -231,7 +231,7 @@ def note_manual_pause(conn, agent: str) -> None:
 
 def level_of(policy: dict) -> str:
     """The fleet pace by its levers. policy['pace'] says 'custom' while anyone is paused, so look past that."""
-    return pace.name_for({**policy["levers"], "pausedAgents": []})
+    return pace.base_name(policy)
 
 
 def held_agents(policy: dict, agents: list[str]) -> list[str]:
