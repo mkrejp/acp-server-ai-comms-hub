@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from datetime import datetime
 
 from . import pace, store
 
@@ -55,9 +56,16 @@ def latest(conn: sqlite3.Connection) -> dict | None:
         order = json.loads(row["value_json"]) if row else None
     except ValueError:
         return None
-    ok = (isinstance(order, dict) and isinstance(order.get("version"), int) and isinstance(order.get("at"), str)
-          and isinstance(order.get("level"), str))
-    return order if ok else None
+    if not isinstance(order, dict):
+        return None
+    version, level, at = order.get("version"), order.get("level"), order.get("at")
+    if type(version) is not int or version < 0 or level not in pace.PRESETS or not isinstance(at, str):
+        return None
+    try:  # the hub's own format only (fractional seconds, Z)
+        datetime.strptime(at, "%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        return None
+    return order
 
 
 def receipt(conn: sqlite3.Connection, agent: str, order: dict) -> str | None:

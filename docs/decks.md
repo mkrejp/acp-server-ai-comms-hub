@@ -168,7 +168,7 @@ as an **automatic** handover to the first agent in its `HUB_STANDINS` chain that
 original agent gives a receipt later (not merely when it is unpaused), and within one order it moves at most once.
 If nobody in the chain has a receipt the holder keeps the charge, the holder and the chain get one repeat task through
 the normal wake path (existing budgets and sender rules), and after another deadline one escalation per order goes out.
-A holder who has just taken charge (return after a resume, planned handover, move) gets a full receipt period from that
+Someone already in charge when the order is rung counts from the order alone. A holder who takes charge after the order (return after a resume, planned handover, move) gets a full receipt period from that
 moment, extended up to the dispatcher's coalescing window until his first wake, never longer. **STOP and STAND BY** (the
 officer in charge never goes to a full stop unless Marek orders it): the charge moves and the handover task is created
 for the one agent in charge or taking over; with nobody confirmed the hub tries one agent at a time (the holder, then each

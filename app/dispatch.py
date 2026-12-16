@@ -278,6 +278,34 @@ def card_wake_key(agent: str) -> str:
     return card_wake.env_key(agent)
 
 
+_order_error_logged = False
+
+
+def _order_error(e: Exception) -> None:
+    global _order_error_logged
+    if not _order_error_logged:
+        _order_error_logged = True
+        log.error(json.dumps({"message": f"orders.failed {type(e).__name__}: the order logic is skipped",
+                              "event": "orders.failed"}))
+
+
+def _order_grace(conn, order, grace_end, hooked, row, agent, d, now, ts, later) -> bool:
+    """After an order the gateway's fleet_speed webhook already woke hooked agents: hold the dispatcher's first wake
+    for tasks that existed when the order was rung (later ones were not announced by it). True = skip this task."""
+    if not (now < grace_end and hooked is not None and kind_of(agent) == "gateway"
+            and card_wake_key(agent) in hooked and _parse(order["at"]) <= now
+            and row["created_at"] < order["at"] and (d is None or d["last_detail"] == ORDER_WAKE_DETAIL)):
+        return False
+    if d is not None or not orders.receipt(conn, agent, order):
+        later(grace_end)
+    elif not dry_run():  # active since the order: counts as woken, the claim deadline runs
+        conn.execute(
+            """INSERT INTO dispatch_deliveries(task_id, agent_id, attempts, phase, last_attempt_at,
+                   next_attempt_at, last_result, last_detail, updated_at) VALUES (?,?,1,'pending',?,?,?,?,?)""",
+            (row["id"], agent, ts, _ts(now + timedelta(minutes=BACKOFF_MINUTES[0])), "woke", ORDER_WAKE_DETAIL, ts))
+    return True
+
+
 def hold_wakeable(policy: dict, agent: str) -> bool:
     """May the officer be woken at STOP / STAND BY? A Claude role (spawner, Cursor) only when the pace levers allow
     runs; a gateway agent always (the gateway's wake endpoint is not blocked by the pace)."""
@@ -315,8 +343,13 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
     with store.tx() as conn:
         policy = store._read_pace(conn)
         pace_name = pace.base_name(policy)
-        order = orders.latest(conn) if orders.enabled() else None
-        grace_end = _parse(order["at"]) + timedelta(minutes=orders.grace_minutes()) if order else None
+        order, grace_end = None, None
+        try:
+            order = orders.latest(conn) if orders.enabled() else None
+            grace_end = _parse(order["at"]) + timedelta(minutes=orders.grace_minutes()) if order else None
+        except Exception as e:  # the order logic must never cost a dispatch
+            order = None
+            _order_error(e)
         window = timedelta(minutes=WINDOW.get(pace_name, 15))
         deadline = timedelta(minutes=CLAIM_DEADLINE.get(pace_name, 30))
         owner_only = pace_name in HOLD_LEVELS
@@ -324,7 +357,10 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
         officers: set[str] = set()
         if owner_only and orders.enabled():  # the officer in charge of a swift deck keeps a minimal watch
             from . import handover
-            officers = handover.officers_in_charge(conn)
+            try:
+                officers = handover.officers_in_charge(conn)
+            except Exception as e:
+                _order_error(e)
         officer_only: dict[str, bool] = {}
         wakes_day = conn.execute(
             "SELECT COUNT(*) FROM dispatch_wakes WHERE result IN ('woke','failed') AND created_at>?",
@@ -393,19 +429,12 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
             if d is not None and d["next_attempt_at"] and _parse(d["next_attempt_at"]) > now:
                 later(_parse(d["next_attempt_at"]))
                 continue
-            if (grace_end and now < grace_end and hooked is not None and kind_of(agent) == "gateway"
-                    and card_wake_key(agent) in hooked and now >= _parse(order["at"])
-                    and (d is None or d["last_detail"] == ORDER_WAKE_DETAIL)):
-                # The gateway already woke this agent with the fleet_speed order: no second wake in the grace period.
-                if d is not None or not orders.receipt(conn, agent, order):
-                    later(grace_end)
-                else:
-                    if not dry_run():  # active since the order: counts as woken, the claim deadline runs
-                        step = BACKOFF_MINUTES[0]
-                        conn.execute(
-                            """INSERT INTO dispatch_deliveries(task_id, agent_id, attempts, phase, last_attempt_at,
-                                   next_attempt_at, last_result, last_detail, updated_at) VALUES (?,?,1,'pending',?,?,?,?,?)""",
-                            (row["id"], agent, ts, _ts(now + timedelta(minutes=step)), "woke", ORDER_WAKE_DETAIL, ts))
+            try:
+                held = bool(grace_end) and _order_grace(conn, order, grace_end, hooked, row, agent, d, now, ts, later)
+            except Exception as e:
+                held = False
+                _order_error(e)
+            if held:
                 continue
             per_agent.setdefault(agent, []).append(row["id"])
             attempt_of[agent] = max(attempt_of.get(agent, 0), attempts + 1)

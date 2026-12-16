@@ -335,12 +335,12 @@ def _order_check(conn, st, did, deck, rec, order, members, paused, mapping, now,
     # A full receipt period counts from the latest of: the order, the start of this charge, and the first wake sent to
     # the holder since then (its task may wait in the dispatcher's coalescing window). That wait is capped by the window.
     start = _parse(order["at"])
-    if isinstance(rec.get("since"), str):
-        try:
-            start = max(start, _parse(rec["since"]))
-        except ValueError:
-            pass
-    if rec.get("kind") != "leader" or rec.get("since"):
+    try:
+        took = _parse(rec["since"]) if isinstance(rec.get("since"), str) else None
+    except ValueError:
+        took = None
+    if took and took > start:       # the charge started after the order: the order itself did not reach him as his own
+        start = took
         from . import dispatch
         window = timedelta(minutes=dispatch.WINDOW.get(pace.base_name(store._read_pace(conn)), 30))
         woke = conn.execute("SELECT MIN(created_at) FROM dispatch_wakes WHERE agent_id=? AND created_at>=?",

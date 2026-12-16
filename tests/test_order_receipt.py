@@ -84,7 +84,7 @@ def tasks(skill):
 
 def pause(agent, by="marek"):
     from app import store
-    return store.set_agent_pause(agent, True, store.get_pace()["version"], by)
+    return store.set_agent_pause(agent, True, (store.get_pace() or {"version": 0})["version"], by)
 
 
 def resume(agent):
@@ -526,3 +526,67 @@ def test_a_claude_role_whose_spawner_is_blocked_at_stop_is_skipped_in_the_chain(
         handover._save(conn, st)
     sync(30)
     assert ho()["inCharge"] == "fleetclaude"
+
+
+# --- damaged order record, deadline for someone already in charge, grace only for older tasks ---------------------
+
+@pytest.mark.parametrize("bad", [
+    {"version": 3, "level": "slow", "at": "garbage", "by": "admin"},
+    {"version": 3, "level": "slow", "at": "2026-12-16", "by": "admin"},
+    {"version": 3, "level": "slow", "at": "2026-12-16T10:00:00Z", "by": "admin"},
+    {"version": True, "level": "slow", "at": "2026-12-16T10:00:00.000000Z", "by": "admin"},
+    {"version": 3, "level": "warp", "at": "2026-12-16T10:00:00.000000Z", "by": "admin"},
+    {"version": 3, "level": 5, "at": "2026-12-16T10:00:00.000000Z", "by": "admin"},
+])
+def test_a_damaged_order_row_is_ignored_and_dispatch_still_works(c, env, bad):
+    import json
+    from app import dispatch, orders, store
+    make_tasks("grokdocs")
+    with store.tx() as conn:
+        conn.execute("INSERT INTO settings(key, value_json, updated_at) VALUES ('pace_order', ?, ?)",
+                     (json.dumps(bad), store.now()))
+        assert orders.latest(conn) is None
+    dispatch.tick(T(1))
+    assert env.wake_calls == ["grokdocs"]
+    sync(10)
+    assert dispatch.status()["order"] == {"enabled": True, "latest": None}
+
+
+def test_an_error_in_the_order_logic_costs_only_the_order_logic_and_is_logged_once(c, env, monkeypatch, caplog):
+    import logging
+    from app import dispatch, orders
+    dispatch._order_error_logged = False
+    make_tasks("grokdocs")
+    order(c)
+    monkeypatch.setattr(orders, "receipt", lambda *a, **k: 1 / 0)
+    with caplog.at_level(logging.ERROR, logger="acp-hub"):
+        dispatch.tick(T(1))
+        dispatch.tick(T(30))
+    assert "grokdocs" in env.wake_calls
+    assert sum("orders.failed" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_someone_already_in_charge_when_the_order_is_rung_counts_from_the_order_alone(c):
+    pause("grokkapitan")                                       # gptagent takes the charge before the order
+    assert ho()["inCharge"] == "gptagent"
+    order(c, "slow")
+    seen("cursorofficer", 2)
+    sync(4)
+    assert ho()["inCharge"] == "gptagent"
+    sync(6)                                                    # about five minutes after the order, not 30 more
+    h = ho()
+    assert h["inCharge"] == "cursorofficer" and h["reason"] == "did not confirm the order"
+
+
+def test_grace_covers_only_tasks_that_existed_when_the_order_was_rung(c, env):
+    from app import dispatch, store
+    old = make_tasks("cursorofficer", 1)[0]
+    order(c)
+    seen("cursorofficer", 0.5)
+    new = hub_task("cursorofficer", "handover")                # created after the order: the webhook did not announce it
+    dispatch.tick(T(2))
+    assert env.wake_calls == ["cursorofficer"]
+    with store.connect() as conn:
+        rows = {r["task_id"]: r["last_detail"] for r in conn.execute("SELECT task_id, last_detail FROM dispatch_deliveries")}
+    assert rows[old] == "woken by the fleet_speed order"       # announced by the webhook: no second wake
+    assert rows[new] != "woken by the fleet_speed order"       # not announced: dispatched as on main
