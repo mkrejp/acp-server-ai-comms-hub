@@ -4,3 +4,4 @@ __pycache__/
 *.sqlite3*
 .env
 .venv/
+ship-layout-before-*.json
