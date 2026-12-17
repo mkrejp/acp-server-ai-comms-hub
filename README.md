@@ -65,6 +65,7 @@ flowchart LR
 | `POST /internal/v1/authz/check`, `crew/list`, `crew/commands` | fleet service | Fleet Directory / ACL (opt-in). See [docs/fleet-acl.md](docs/fleet-acl.md) |
 | `PUT`/`DELETE /internal/v1/secretario/openrouterworker` | Secretario registrar | Fixed OpenRouter worker registration (see Configuration) |
 | `GET /agents/me/deck`, `GET /decks`, deck member and `/admin/decks` routes | agent / officer / admin | Decks, leaders, commsmates and agent briefings, behind `HUB_DECKS_ENABLED`. See [docs/decks.md](docs/decks.md) |
+| `GET /ranks`, `POST /ranks/{id}`, `PUT /admin/agents/{id}/service`, `POST /admin/ranks/{id}/decide` | agent / personalist / admin | Ranks and traits, behind `HUB_RANKS_ENABLED`. A rank gives no permission. See [docs/ranks.md](docs/ranks.md) |
 | `/admin/boarding/...` | admin | Onboarding checkpoints and the verification report (with decks), and the BoardingCoordinator's plans behind `HUB_BOARDING_ENABLED`. See [docs/boarding.md](docs/boarding.md) |
 
 `GET /.well-known/agent.json` and `GET /agents/{id}/.well-known/agent.json` are the A2A 0.3 aliases of the agent-card paths.
@@ -166,6 +167,8 @@ disabled by default.
 | `HUB_AGENT_NAMES` | — | Display names per agent id, as `id=Name` separated by `;` or newlines (names may contain spaces and accents), e.g. `grokkapitan=KapitánVšíInteligence; grokbuildreports=Build Reporty`. Applied at startup; ids not yet known are created with kind `agent`. Shown in `/agents`, Agent Cards and each task's `metadata.hub.fromName` / `toName`. |
 | `HUB_DB_PATH` | `/data/hub.sqlite3` | Must be on the mounted volume |
 | `PUBLIC_BASE_URL` | request host | Used in Agent Cards |
+| `HUB_RANKS_ENABLED` / `HUB_PERSONALIST` | unset | Ranks, traits and deck mates, and who may rate others. See [docs/ranks.md](docs/ranks.md) |
+| `HUB_DECK_MATE_COVER` / `HUB_CHARGE_RETURN_MINUTES` | unset / `0` | The mate may take charge; delayed return of the charge. See [docs/decks.md](docs/decks.md#handover-who-is-in-charge-of-a-deck) |
 | `LEASE_SECONDS` | `1800` | Claim lease |
 | `MAX_BODY_BYTES` | `524288` | Request size cap |
 

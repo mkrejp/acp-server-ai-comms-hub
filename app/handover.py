@@ -14,6 +14,13 @@ pauses, claims and the RAGloader sole-writer rule are exactly as before. It is i
   lasted ``HUB_DECK_HANDOVER_SLOW_MINUTES`` (default 180), silently: no task, no wake, no escalation.
   After a resume the charge returns to the original agent, but only if it moved automatically and no planned
   handover happened meanwhile.
+* ``HUB_DECK_MATE_COVER=true`` (needs ``HUB_RANKS_ENABLED``, which shows and sets mates): the deck's mate comes after
+  the HUB_STANDINS list, for a pause and for a missing order receipt alike.
+* ``HUB_CHARGE_RETURN_MINUTES`` (default 0: return at once; invalid is 0; at most 1440): while a stand-in holds the
+  charge, it goes back only when the original agent has been un-paused for that long without a break. The clock
+  (``originFreeSince`` in the record) starts at the move or the resume, whichever is later, and a new pause resets it.
+  After a move for a missing receipt the receipt is still needed as well. A deck without an available holder does not
+  wait: nobody in charge is worse than one more change.
 
 Everything runs inside the transaction of its cause (task create, claim, update, cancel, pause change) or the dispatch
 tick, through ``sync``, which is idempotent. A failure here never breaks the cause (a savepoint is rolled back).
@@ -50,6 +57,38 @@ def slow_minutes() -> int:
         return max(0, int(os.environ.get("HUB_DECK_HANDOVER_SLOW_MINUTES", "180")))
     except ValueError:
         return 180
+
+
+def mate_cover() -> bool:
+    from . import ranks
+    return ranks.enabled() and os.environ.get("HUB_DECK_MATE_COVER", "").strip().lower() == "true"
+
+
+def return_minutes() -> int:
+    try:
+        return min(1440, max(0, int(os.environ.get("HUB_CHARGE_RETURN_MINUTES", "0"))))
+    except ValueError:
+        return 0
+
+
+def _chain(mapping: dict[str, list[str]], deck, *agents: str | None) -> list[str]:
+    """Who may take over from ``agents``: their HUB_STANDINS lists in order, then the deck's mate if that is on."""
+    out = [c for a in agents for c in mapping.get(a, [])]
+    return out + [deck["mate"]] if deck["mate"] and mate_cover() else out
+
+
+def _track_free(rec: dict, paused: set[str], ts: str) -> None:
+    """Keep the return clock: running while the original agent is un-paused and someone else holds the charge."""
+    origin = rec.get("origin") if rec.get("kind") == "automatic" else None
+    if not return_minutes() or not origin or origin == rec.get("holder") or origin in paused:
+        rec.pop("originFreeSince", None)
+    elif not _is_ts(rec.get("originFreeSince")):
+        rec["originFreeSince"] = ts
+
+
+def _clock(rec: dict) -> dict:
+    """The running return clock, carried over when the charge passes from one stand-in to the next."""
+    return {"originFreeSince": rec["originFreeSince"]} if rec.get("originFreeSince") else {}
 
 
 def _note(text: str) -> str:
@@ -252,17 +291,30 @@ def sync(conn, now: datetime | None = None) -> bool:
                    "history": rec["history"], **({"offer": rec["offer"]} if rec.get("offer") else {})}
             audits.append(("handover.reset", did, deck["leader"], f"{holder} left the deck"))
             holder = deck["leader"]
-        # 3. the holder is paused: move (swift at once with a task, economical after a delay and silently)
         origin_now = rec.get("origin") if rec.get("kind") == "automatic" else None
+        _track_free(rec, paused, ts)
+
+        def stand_in() -> str | None:
+            return next((c for c in _chain(mapping, deck, holder, origin_now)
+                         if c != holder and standins._registered(conn, c)
+                         and not store._agent_dispatch_blocked(policy, c)), None)
+
+        via = rec.get("viaOrder") if isinstance(rec.get("viaOrder"), dict) else None
+        may_return = bool(origin_now and origin_now != holder and origin_now not in paused and origin_now in members
+                          and (not via or orders.receipt(conn, origin_now, via))   # moved for silence: wait for it
+                          and standins._registered(conn, origin_now))
+        if return_minutes():
+            may_return = may_return and (
+                now - _parse(rec["originFreeSince"]) >= timedelta(minutes=return_minutes())
+                or holder is None or (holder in paused and stand_in() is None))
+        home = bool(return_minutes()) and may_return    # with a delay, a return that is due goes before another stand-in
+        # 3. the holder is paused: move (swift at once with a task, economical after a delay and silently)
         vacant = holder is None and origin_now in paused          # nobody was available: keep looking
-        if (holder and holder in paused) or vacant:
+        if not home and ((holder and holder in paused) or vacant):
             waited = now - _parse(st["paused"][holder or origin_now])
             is_swift = did in swift
             if is_swift or waited >= timedelta(minutes=slow_minutes()):
-                policy_now = policy
-                candidates = mapping.get(holder, []) + mapping.get(origin_now, [])
-                target = next((c for c in candidates if c != holder and standins._registered(conn, c)
-                               and not store._agent_dispatch_blocked(policy_now, c)), None)
+                target = stand_in()
                 if vacant and not target:
                     st["decks"][did] = rec                        # still nobody: already shown and reported once
                     continue
@@ -271,7 +323,7 @@ def sync(conn, now: datetime | None = None) -> bool:
                 note = rec.get("note", "")
                 rec = {"kind": "automatic", "holder": target, "since": ts, "from": left, "note": note,
                        "taskId": rec.get("taskId"), "origin": origin, "history": rec.get("history", []),
-                       **({"offer": rec["offer"]} if rec.get("offer") else {})}
+                       **_clock(rec), **({"offer": rec["offer"]} if rec.get("offer") else {})}
                 _hist(rec, "automatic", holder, target, ts)
                 audits.append(("handover.auto", did, target, f"from {left}, paused" if target
                                else f"from {left}: nobody available"))
@@ -289,29 +341,27 @@ def sync(conn, now: datetime | None = None) -> bool:
                                   f"(see HUB_STANDINS). The deck shows nobody in charge.",
                             {"handover": {"deck": did, "kind": "nobody"}}, ts)
         # 4. the original agent is back: the charge returns, only after an automatic change
-        elif rec.get("kind") == "automatic" and rec.get("origin") and rec["origin"] != holder:
-            origin = rec["origin"]
-            via = rec.get("viaOrder") if isinstance(rec.get("viaOrder"), dict) else None
-            back = origin not in paused and (not via or orders.receipt(conn, origin, via))  # moved for silence: wait for it
-            if origin in members and back and standins._registered(conn, origin):
-                frm = holder
-                note = rec.get("note", "")
-                back_to_leader = origin == deck["leader"]
-                rec = {"kind": "leader" if back_to_leader else "automatic", "since": ts, "from": frm, "note": note,
-                       "taskId": rec.get("taskId"), "history": rec.get("history", []),
-                       **({} if back_to_leader else {"holder": origin, "origin": None}),
-                       **({"offer": rec["offer"]} if rec.get("offer") else {})}
-                _hist(rec, "automatic", frm, origin, ts)
-                audits.append(("handover.return", did, origin, f"from {frm}"))
-                if did in swift and not (via and quiet):
-                    _system_task(conn, origin, did, (
-                        f"Handover (automatic) for deck {did}: you are back in charge. "
-                        f"Last note: {note or 'none'}"), "return", ts)
+        elif may_return:
+            origin = origin_now
+            frm = holder
+            note = rec.get("note", "")
+            back_to_leader = origin == deck["leader"]
+            rec = {"kind": "leader" if back_to_leader else "automatic", "since": ts, "from": frm, "note": note,
+                   "taskId": rec.get("taskId"), "history": rec.get("history", []),
+                   **({} if back_to_leader else {"holder": origin, "origin": None}),
+                   **({"offer": rec["offer"]} if rec.get("offer") else {})}
+            _hist(rec, "automatic", frm, origin, ts)
+            audits.append(("handover.return", did, origin, f"from {frm}"))
+            if did in swift and not (via and quiet):
+                _system_task(conn, origin, did, (
+                    f"Handover (automatic) for deck {did}: you are back in charge. "
+                    f"Last note: {note or 'none'}"), "return", ts)
         if order_on and did in swift:
             try:
                 rec = _order_check(conn, st, did, deck, rec, order, members, paused, mapping, now, ts, quiet, audits)
             except Exception:  # a damaged order record must not stop the rest
                 pass
+        _track_free(rec, paused, ts)
         st["decks"][did] = rec
     for did in [d for d, r in st["decks"].items() if r == {"kind": "leader", "history": []}]:
         del st["decks"][did]
@@ -359,7 +409,7 @@ def _order_check(conn, st, did, deck, rec, order, members, paused, mapping, now,
         note = rec.get("note", "")
         new = {"kind": "automatic", "holder": target, "since": ts, "from": holder, "note": note,
                "taskId": rec.get("taskId"), "origin": origin, "reason": "did not confirm the order",
-               "viaOrder": via, "history": rec.get("history", []), **({"offer": rec["offer"]} if rec.get("offer") else {})}
+               "viaOrder": via, "history": rec.get("history", []), **_clock(rec), **({"offer": rec["offer"]} if rec.get("offer") else {})}
         _hist(new, "automatic", holder, target, ts)
         audits.append(("handover.order_move", did, target, f"from {holder}: {why} v{order['version']}"))
         _system_task(conn, target, did, (   # also at STOP / STAND BY: the one agent taking charge may be woken for it
@@ -387,7 +437,7 @@ def _order_check(conn, st, did, deck, rec, order, members, paused, mapping, now,
     if quiet and od.get("seq"):   # STOP / STAND BY: one agent at a time, one receipt period each, then one escalation
         if now < _parse(od["tryAt"]) + deadline or od.get("escalated"):
             return rec
-        nxt = next((c for c in mapping.get(origin, []) if c not in od["tried"] and c != holder and ok(c)), None)
+        nxt = next((c for c in _chain(mapping, deck, origin) if c not in od["tried"] and c != holder and ok(c)), None)
         if nxt:
             od["tried"] = [*od["tried"], nxt]
             od["tryAt"] = ts
@@ -398,7 +448,7 @@ def _order_check(conn, st, did, deck, rec, order, members, paused, mapping, now,
         return rec
     if now < start + deadline:
         return rec
-    target = next((c for c in mapping.get(origin, []) if c != holder and ok(c) and orders.receipt(conn, c, order)), None)
+    target = next((c for c in _chain(mapping, deck, origin) if c != holder and ok(c) and orders.receipt(conn, c, order)), None)
     if target:
         od["moved"] = ts
         return give(target, "did not confirm the order")
@@ -409,7 +459,7 @@ def _order_check(conn, st, did, deck, rec, order, members, paused, mapping, now,
             if dispatch.hold_wakeable(policy, holder):
                 repeat_to(holder)
         else:
-            for who in dict.fromkeys([holder, *mapping.get(origin, [])]):
+            for who in dict.fromkeys([holder, *_chain(mapping, deck, origin)]):
                 if ok(who):
                     repeat_to(who)
         audits.append(("handover.order_repeat", did, holder, f"v{order['version']}"))

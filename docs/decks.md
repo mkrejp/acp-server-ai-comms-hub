@@ -19,6 +19,9 @@ else in the Hub changes. Tables are created either way (additive, `CREATE TABLE 
   the default deck with `placed: false`. It cannot be deleted; deleting another deck moves its members here.
 - **Commsmate** is the agent that receives the deck's inbound traffic; the leader is the fallback
   (`decks.resolve_commsmate`). Routing a virtual `deck:<id>` recipient to it is a later phase.
+- **Mate** (only with `HUB_RANKS_ENABLED=true`, see [ranks.md](ranks.md)) is the leader's deputy: a member of the deck,
+  never the leader. Making the mate the leader frees the place. The mate receives **no** mail for the deck and gets no
+  permission. Decks gain `mate`, members `isMate` and `service`.
 - **Officers** are listed in the `deck_officers` setting (managed with `PUT /admin/decks/officers`; the
   `HUB_DECK_OFFICERS` env var is only a fallback while the setting is unset). An officer cannot change their own
   placement.
@@ -37,13 +40,14 @@ when no deck exists.
 | `DELETE /decks/{id}/members/{agent}` | officer or admin | Return the agent to intake (awaiting placement). Not allowed on the default deck. |
 | `GET /admin/decks` | admin | Everything including briefings, officers and the audit tail. |
 | `POST /admin/decks` | admin | `{name, charter?}` create. |
-| `PATCH /admin/decks/{id}` | admin | Any of `name`, `charter`, `leader`, `commsmate` (`null` clears). |
+| `PATCH /admin/decks/{id}` | admin | Any of `name`, `charter`, `leader`, `commsmate`, and `mate` with ranks on (`null` clears). |
 | `DELETE /admin/decks/{id}` | admin | Members move to the default deck. |
 | `PUT /admin/decks/officers` | admin | `{agents: [...]}` registered agents only. |
 | `POST /admin/agents` | admin | Now also accepts `deck`, `role`, `context` to register and place in one call. An unknown deck fails before anything is created. |
 
 Moving an agent to a different deck queues one A2A task (`skill: deck-assignment`) to it with the deck, leader,
-commsmate, teammates, role and briefing. It is queue-only: no wake-up and no model call. Re-briefing inside the same
+commsmate, teammates, role and briefing. The placement itself wakes nobody, but the dispatcher, when on, may wake the
+agent for the waiting task. The admin can send `"welcome": false` with the placement to queue no task. Re-briefing inside the same
 deck does not queue another task.
 
 ## Onboarding checkpoints
@@ -71,7 +75,7 @@ variable **names** to set (`MCP_TOKEN_<ID>_HASH`, ...); it never contains a valu
 
 ## Fleet ACL
 
-New actions: `deck.read` (crew), `deck.assign` (officer, admin, MCP service), `deck.manage` (Helm). While
+New actions: `deck.read` (crew), `deck.assign` and `rank.assign` (officer, admin, MCP service), `deck.manage` (Helm). While
 `FLEET_ACL_MODE` is `off`, as in production today, only the checks above apply. Mapping decks onto ACL deck scopes is
 a follow-up.
 
@@ -133,6 +137,22 @@ agent in its `HUB_STANDINS` list.
   escalation. The new agent reads the note in `deck_get` the next time it runs. Nobody available: the deck shows nobody.
 - When the original agent is resumed the charge returns to it (silently in economical decks, with one short task in
   swift decks), but only if it moved automatically and no planned handover happened meanwhile.
+
+**Two more switches**, both off by default:
+
+- `HUB_DECK_MATE_COVER=true` (needs `HUB_RANKS_ENABLED=true`): the deck's mate may take the charge too, always **after**
+  everybody in `HUB_STANDINS`, which is explicit configuration. It holds for a pause and for a missing order receipt. Only
+  the charge moves: tasks are still handed over by `HUB_STANDINS` alone, and nobody stands in for RAGloader as RAG writer.
+- `HUB_CHARGE_RETURN_MINUTES` (default 0 = return at once; an invalid value is 0; at most 1440) stops the charge from
+  flapping when an agent is paused and resumed again and again. While a stand-in holds the charge, it returns only when
+  the original agent has been un-paused for that many minutes without a break. The clock is stored in the handover record
+  (`originFreeSince`), so it survives a restart; a new pause resets it. The dispatch tick evaluates it, so it needs
+  `HUB_DISPATCH_ENABLED`.
+  - If the stand-in is paused meanwhile, the next one takes over and the clock runs on.
+  - If there is no available holder, the original agent takes the charge back at once: an empty post is worse than one
+    more change.
+  - After a move for a **missing order receipt** the charge returns when *both* are true: the original agent has given
+    the receipt, and the period has passed. The period then counts from the move, or from a later resume.
 
 **Where it shows.** `GET /agents/me/deck` (`deck.handover`), `GET /decks` and `GET /admin/decks` (`handover` per deck):
 
