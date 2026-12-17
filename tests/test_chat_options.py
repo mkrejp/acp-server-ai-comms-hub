@@ -475,6 +475,7 @@ def test_existing_tables_are_migrated_without_loss_and_the_old_code_still_runs(t
         register(c, "oldbot")
     # the database as the previous version left it
     con = sqlite3.connect(db)
+    con.execute("UPDATE agents SET created_at='2026-12-01T00:00:00.000000Z'")  # registered before it was asked below
     con.executescript("DROP TABLE agent_profile; DROP TABLE chat_link_asks;")
     con.execute(OLD_PROFILE)
     con.execute(OLD_ASKS)

@@ -1,5 +1,6 @@
 """Auto-pause of unresponsive agents and the resume on the credit reset day (HUB_AUTOPAUSE)."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -824,3 +825,53 @@ def test_roster_marks_only_automatic_pauses(c, env):
     with store.tx() as conn:
         conn.execute("UPDATE settings SET value_json='[1]' WHERE key=?", (ap.KEY,))
     assert flags() == {"grokdocs": False, "grokspare": False}  # damaged bookkeeping does not break the roster
+
+
+# --- signs of life (17 Dec 2026: the captain was paused three minutes after confirming the order) ------------
+
+def order(minutes_ago, level="half"):
+    from app import orders, store
+    with store.tx() as conn:
+        conn.execute("INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,'admin') "
+                     "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                     (orders.KEY, json.dumps({"level": level, "version": 1, "at": ago(minutes_ago), "by": "admin"}), ts(NOW)))
+
+
+def seen(agent, minutes_ago):
+    from app import store
+    with store.tx() as conn:
+        conn.execute("UPDATE agents SET last_seen_at=? WHERE id=?", (ago(minutes_ago), agent))
+
+
+def test_wakes_from_before_the_latest_order_do_not_count(c, env):
+    from app import autopause
+    silent(c, "grokdocs", wakes=(700, 660))               # unanswered last evening, at DEV SLOW
+    order(4)
+    wake("grokdocs", 1)
+    assert autopause.run_tick(NOW) is None and paused() == set()
+
+
+def test_silence_after_the_order_still_pauses(c, env):
+    from app import autopause
+    order(60)
+    silent(c, "grokdocs")                                 # wakes 50 and 20 minutes ago
+    autopause.run_tick(NOW)
+    assert paused() == {"grokdocs"}
+
+
+@pytest.mark.parametrize("minutes,expected", [(5, set()), (45, {"grokdocs"})])
+def test_an_agent_in_touch_with_the_hub_is_not_silent(c, env, minutes, expected):
+    from app import autopause
+    silent(c, "grokdocs")
+    seen("grokdocs", minutes)
+    autopause.run_tick(NOW)
+    assert paused() == expected
+
+
+def test_the_group_rule_spares_an_agent_in_touch(c, env):
+    from app import autopause
+    silent(c, "grokdocs")
+    silent(c, "grokcontent")
+    seen("grokfacts", 5)
+    autopause.run_tick(NOW)
+    assert {"grokdocs", "grokcontent"} <= paused() and "grokfacts" not in paused()

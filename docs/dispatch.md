@@ -110,6 +110,10 @@ It runs in the dispatch tick, after that tick's wakes were recorded.
   pause, also one placed over an automatic one, is never touched, and a human can resume earlier by hand.
   Listed agents then get a clean start: silence from before the reset never counts. If one is silent again it is
   paused again until the next reset, at most twice per reset period; after that it is left alone and shown under `capped`.
+- **Signs of life.** An agent that called the hub in the last `HUB_AUTOPAUSE_MINUTES` (any authenticated call, also reading
+  its inbox or confirming the speed) is not paused: without credit it could not call at all. After a speed order only wakes
+  sent since the order count (needs `HUB_ORDER_RECEIPT=on`), so wakes left unanswered at DEV SLOW do not pause anyone
+  minutes after the speed goes up.
 - **Escalation.** One task per event (not per agent) goes to the first available escalation target: who was paused, the
   evidence, who covers, when they resume. The resume gets the same. Set `HUB_ESCALATE_TO` to something other than an agent
   that is itself auto-paused.

@@ -26,7 +26,7 @@ import re
 from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from . import pace, routing, spawner, standins, store
+from . import orders, pace, routing, spawner, standins, store
 
 log = logging.getLogger("acp-hub")
 
@@ -286,19 +286,25 @@ def evaluate(conn, now: datetime, cfg: dict, policy: dict, st: dict) -> list[dic
 
     Agents told to wait (STOP, STAND BY, own limit) are skipped. At DEV SLOW only development tasks (the work
     skills) count as waiting, and only wakes after the oldest of them count: content and accounting work is
-    meant to wait there, so an agent that ignores it is obedient, not out of credit."""
+    meant to wait there, so an agent that ignores it is obedient, not out of credit.
+
+    Only wakes after the latest speed order count: what went unanswered at the previous speed proves nothing about
+    this one. An agent without credit cannot call the hub at all, so one that called it lately is not silent."""
     ts = _ts(now)
     paused = set(policy["levers"]["pausedAgents"]) | set(st["agents"]) if cfg["effective"] == "dry" \
         else set(policy["levers"]["pausedAgents"])
     held = set(held_agents(policy, cfg["agents"]))
     limits = policy.get("agentPaceLimits", {})
     dev_only_all = level_of(policy) == "dev_slow"
+    ordered_at = (orders.latest(conn) or {}).get("at", "")
+    if ordered_at > ts:
+        ordered_at = ""
     rows = []
     for agent in cfg["agents"]:
         if agent in paused or agent in held or not conn.execute("SELECT 1 FROM agents WHERE id=?", (agent,)).fetchone():
             continue
         work = _last_work(conn, agent)
-        since = max((x for x in (work, st["clean"].get(agent)) if x), default="")
+        since = max((x for x in (work, st["clean"].get(agent), ordered_at) if x), default="")
         marks = ",".join("?" * len(routing.WORKER_SKILLS))
         dev_only = dev_only_all or limits.get(agent) == "dev_slow"
         task_filter = f" AND lower(coalesce(skill,'')) IN ({marks})" if dev_only else ""
@@ -317,14 +323,17 @@ def evaluate(conn, now: datetime, cfg: dict, policy: dict, st: dict) -> list[dic
             "SELECT 1 FROM tasks WHERE lease_owner=? AND state=? AND lease_until>=? LIMIT 1",
             (agent, store.WORKING, ts)).fetchone() is not None
         recent = bool(work) and _parse(work) > now - RECENT_WORK
+        seen = conn.execute("SELECT last_seen_at FROM agents WHERE id=?", (agent,)).fetchone()[0]
+        in_touch = bool(seen) and seen > _ts(now - timedelta(minutes=cfg["minutes"]))
         first = _parse(wakes[0]) if wakes else None
         silent = bool(first) and len(wakes) >= cfg["wakes"] and now - first >= timedelta(minutes=cfg["minutes"])
         idle_since = max((x for x in (work, st["clean"].get(agent)) if x), default="")
         rows.append({
             "agent": agent, "clean": st["clean"].get(agent), "wakes": len(wakes), "firstWakeAt": wakes[0] if wakes else None, "lastWorkAt": work,
             "waitingTasks": waiting, "liveLease": lease, "workedLastHour": recent,
-            "silent": silent and waiting > 0 and not lease and not recent,
-            "noWork3h": not idle_since or _parse(idle_since) < now - GROUP_WINDOW,
+            "lastSeenAt": seen,
+            "silent": silent and waiting > 0 and not lease and not recent and not in_touch,
+            "noWork3h": not in_touch and (not idle_since or _parse(idle_since) < now - GROUP_WINDOW),
         })
     return [r for r in rows if r["wakes"] or r["noWork3h"]]
 
