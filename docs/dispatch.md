@@ -133,7 +133,7 @@ identity through the gateway (`claude-*=spawner; fleetclaude=spawner; *=gateway`
 setting the variable, never by deploying code:
 
 ```
-claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none
+claude-*=spawner; fleetclaude=spawner; grokklicnik=gateway; grok*=digest:grokkapitan; grokkapitan=gateway; fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none
 ```
 
 | Target | Meaning |
@@ -144,7 +144,7 @@ claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gat
 | `none` | Never woken (see below: it does not stay silent) |
 | `a>b` | Try `a`; when it answers `no_route` or `failed`, try `b` (`spawner>gateway` or `gateway>spawner`). Marek, 10 Dec 2026: fleetgrok and boardingcoord are `spawner>gateway`. The fallback only takes over when the first target has no route or really failed, never when it was skipped on purpose (spawner switched off, paused, no token, run budget, sender not allowed). It counts against the fleet cap, and one tick can never go past the cap |
 
-Giving one Grok bot its own webhook is one entry, for example `grokdocs=gateway`.
+Giving one Grok bot its own webhook is one exact-id entry, for example `grokdocs=gateway` or `grokklicnik=gateway`. Exact id beats `grok*=digest:grokkapitan`; without that entry the bot is only listed in Kapitán's digest and is never woken itself. A gateway webhook on the lodge (`MCP_WEBHOOK_URL_<ID>`) is also required: `INPUT_REQUIRED` is not a dispatcher candidate, so the other party is woken by the lodge `a2a_update` webhook, not by a `dispatch_wake` tick.
 
 **A `none` identity does not rot silently.** A task to an identity with target `none` (or one the map does not
 mention, when `*=none`) is dead-lettered once it is older than the claim deadline (30 min at HALF/FULL, 90 min

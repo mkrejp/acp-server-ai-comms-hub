@@ -301,8 +301,8 @@ def test_admin_bulk_cancel_and_purge(c):
 
 KNOWN = ("fleetclaude:claude, claude-hook:claude, grokkapitan:grok, grokdocs:grok, fleetgrok:grok, "
          "boardingcoord:service, dobbiedot:chatgpt, codex:agent")
-REC_MAP = ("claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; grokkapitan=gateway; "
-           "fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none")
+REC_MAP = ("claude-*=spawner; fleetclaude=spawner; grokklicnik=gateway; grok*=digest:grokkapitan; "
+           "grokkapitan=gateway; fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none")
 
 
 def test_wake_target_map_defaults(env):
@@ -314,10 +314,25 @@ def test_wake_target_map_defaults(env):
     assert t("grokdocs") == "gateway" and t("fleetgrok") == "gateway" and t("boardingcoord") == "gateway"
     # The decided map is opt-in through the env variable; fleetgrok and boardingcoord are never none.
     env.setenv("HUB_DISPATCH_WAKE_TARGETS", REC_MAP + "; grokdocs=gateway; bad; x=nope; y=spawner>spawner")
-    assert t("grokdocs") == "gateway" and t("grokucetni") == "digest:grokkapitan" and t("dobbiedot") == "none"
+    assert t("grokdocs") == "gateway" and t("grokklicnik") == "gateway"
+    assert t("grokucetni") == "digest:grokkapitan" and t("dobbiedot") == "none"
     assert t("fleetgrok") == "spawner" and dispatch.fallback_of("fleetgrok") == "gateway"
     assert t("boardingcoord") == "spawner" and dispatch.fallback_of("boardingcoord") == "gateway"
     assert dispatch.fallback_of("grokdocs") is None and t("y") == "none"
+
+
+def test_grok_digest_swallows_klicnik_without_exact_gateway(env):
+    """Without grokklicnik=gateway, grok* digest wins: INPUT_REQUIRED still needs the lodge webhook."""
+    env.setenv(
+        "HUB_DISPATCH_WAKE_TARGETS",
+        "claude-*=spawner; fleetclaude=spawner; grok*=digest:grokkapitan; "
+        "grokkapitan=gateway; fleetgrok=spawner>gateway; boardingcoord=spawner>gateway; *=none",
+    )
+    from app import dispatch
+    assert dispatch.target_of("grokklicnik") == "digest:grokkapitan"
+    env.setenv("HUB_DISPATCH_WAKE_TARGETS", REC_MAP)
+    assert dispatch.target_of("grokklicnik") == "gateway"
+    assert dispatch.target_of("grokucetni") == "digest:grokkapitan"
 
 
 @pytest.fixture()
