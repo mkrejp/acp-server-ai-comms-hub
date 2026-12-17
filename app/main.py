@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import agent_profile, autopause, boarding, boarding_coord, card_wake, chat_link, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, orders, pace, routing, spawner, standins, store
+from . import agent_profile, autopause, boarding, boarding_coord, card_wake, chat_link, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, orders, pace, ranks, routing, spawner, standins, store
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -871,6 +871,55 @@ async def admin_deck_officers(request: Request):
     return JSONResponse({"officers": out})
 
 
+# --- ranks ------------------------------------------------------------------------
+
+@endpoint
+async def ranks_overview(request: Request):
+    ranks.require_enabled()
+    who = _caller(request)
+    _require(who, "agents:read")
+    admin = who["agent_id"] == "admin"
+    if not admin:
+        fleet_acl.guard(who, "deck.read")
+    return JSONResponse(await run_in_threadpool(lambda: ranks.overview(admin=admin)),
+                        headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def rank_rate(request: Request):
+    """A personalist's rating: applied for the lower ranks, a proposal for the senior ones."""
+    ranks.require_enabled()
+    who = _caller(request)
+    _require(who, "agents:read")
+    if who["agent_id"] not in ranks.personalists():
+        raise HubError("FORBIDDEN", "Only the personalist may rate agents", 403)
+    fleet_acl.guard(who, "rank.assign")
+    data = await _json(request)
+    out = await run_in_threadpool(
+        lambda: ranks.rate(request.path_params["agent_id"], data, who["agent_id"], _deck_actor(who),
+                           selves={who["agent_id"], who.get("actor") or who["agent_id"]}))
+    _log("rank.rated", agent=out["agent"], status=out["status"], by=_deck_actor(who))
+    return JSONResponse(out)
+
+
+@endpoint
+async def admin_rank_set(request: Request):
+    ranks.require_enabled()
+    _helm_admin(request)
+    out = await run_in_threadpool(ranks.set_service, request.path_params["agent_id"], await _json(request), "admin")
+    _log("rank.set", agent=out["agent"])
+    return JSONResponse(out)
+
+
+@endpoint
+async def admin_rank_decide(request: Request):
+    ranks.require_enabled()
+    _helm_admin(request)
+    out = await run_in_threadpool(ranks.decide, request.path_params["agent_id"], await _json(request), "admin")
+    _log("rank.decided", agent=out["agent"], approved=out["approved"])
+    return JSONResponse(out)
+
+
 # --- boarding ---------------------------------------------------------------------
 
 @endpoint
@@ -1319,6 +1368,7 @@ async def lifespan(app):
     chat_link.init()
     fleet_acl.init()
     decks.init()
+    ranks.init()
     boarding.init()
     dispatch.init()
     boarding_coord.init()
@@ -1389,6 +1439,10 @@ routes = [
     Route("/decks", deck_roster),
     Route("/decks/{deck_id}/members", deck_member_set, methods=["POST"]),
     Route("/decks/{deck_id}/members/{agent_id}", deck_member_remove, methods=["DELETE"]),
+    Route("/ranks", ranks_overview),
+    Route("/ranks/{agent_id}", rank_rate, methods=["POST"]),
+    Route("/admin/agents/{agent_id}/service", admin_rank_set, methods=["PUT"]),
+    Route("/admin/ranks/{agent_id}/decide", admin_rank_decide, methods=["POST"]),
     # Fixed paths first: they would otherwise match /admin/boarding/{agent_id}.
     Route("/admin/boarding", admin_boarding),
     Route("/admin/boarding/verify", admin_boarding_verify),

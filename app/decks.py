@@ -24,6 +24,7 @@ DEFAULT_DECK = "allpurposehands"
 SYSTEM_SENDER = "hub"
 WELCOME_SKILL = "deck-assignment"
 OFFICERS_KEY = "deck_officers"
+SLOTS = ("leader", "commsmate", "mate")
 MAX_NAME, MAX_CHARTER, MAX_ROLE, MAX_CONTEXT = 60, 2000, 240, 4000
 
 SCHEMA = """
@@ -95,8 +96,15 @@ def slug(name: str) -> str:
 def init() -> None:
     with store.connect() as conn:
         conn.executescript(SCHEMA)
+        migrate(conn)
     if enabled():
         seed()
+
+
+def migrate(conn) -> None:
+    """Add the nullable ``mate`` column to an existing table (no data is touched; older code still runs on it)."""
+    if "mate" not in {r[1] for r in conn.execute("PRAGMA table_info(decks)")}:
+        conn.execute("ALTER TABLE decks ADD COLUMN mate TEXT")
 
 
 def seed() -> bool:
@@ -183,12 +191,25 @@ def _names(conn) -> dict[str, str]:
     return {r["id"]: r["display_name"] for r in conn.execute("SELECT id, display_name FROM agents")}
 
 
+def _vacate(conn, deck_id: str, agent: str) -> None:
+    """Leaving a deck vacates every slot the agent held there."""
+    for slot in SLOTS:
+        conn.execute(f"UPDATE decks SET {slot}=NULL WHERE id=? AND {slot}=?", (deck_id, agent))
+
+
+def _service(conn, *, admin: bool = False) -> dict | None:
+    """Service views by agent when ranks are on, else None: the extra keys are then absent everywhere."""
+    from . import ranks
+    return ranks.views(conn, admin=admin) if ranks.enabled() else None
+
+
 def _default_id(conn) -> str | None:
     row = conn.execute("SELECT id FROM decks WHERE id=?", (DEFAULT_DECK,)).fetchone()
     return row["id"] if row else None
 
 
-def _member(row: sqlite3.Row, names: dict[str, str], deck: sqlite3.Row | None, *, context: bool) -> dict:
+def _member(row: sqlite3.Row, names: dict[str, str], deck: sqlite3.Row | None, *, context: bool,
+            service: dict | None = None) -> dict:
     out = {
         "agent": row["agent_id"],
         "displayName": names.get(row["agent_id"], row["agent_id"]),
@@ -197,6 +218,9 @@ def _member(row: sqlite3.Row, names: dict[str, str], deck: sqlite3.Row | None, *
         "isLeader": bool(deck and deck["leader"] == row["agent_id"]),
         "isCommsmate": bool(deck and deck["commsmate"] == row["agent_id"]),
     }
+    if service is not None:
+        out["isMate"] = bool(deck and deck["mate"] == row["agent_id"])
+        out["service"] = service.get(row["agent_id"])
     if context:
         out["context"] = row["context"]
         out["briefSeenAt"] = row["brief_seen_at"]
@@ -233,16 +257,19 @@ def _snapshot(conn, *, context: bool) -> dict:
     default = _default_id(conn)
     from . import handover
     ho = handover.views(conn, names, notes=context) if handover.enabled() else {}
+    service = _service(conn, admin=context)
     decks = []
     for deck in conn.execute("SELECT * FROM decks ORDER BY position, name"):
-        rows = [_member(r, names, deck, context=context) for r in members.get(deck["id"], [])]
+        rows = [_member(r, names, deck, context=context, service=service) for r in members.get(deck["id"], [])]
         if deck["id"] == default:
             for agent in sorted(set(names) - placed):
                 rows.append({"agent": agent, "displayName": names[agent], "role": "", "placed": False,
-                             "isLeader": False, "isCommsmate": False})
+                             "isLeader": False, "isCommsmate": False,
+                             **({"isMate": False, "service": service.get(agent)} if service is not None else {})})
         decks.append({
             "id": deck["id"], "name": deck["name"], "charter": deck["charter"],
             "leader": deck["leader"], "commsmate": deck["commsmate"],
+            **({"mate": deck["mate"]} if service is not None else {}),
             "isDefault": deck["id"] == DEFAULT_DECK, "members": rows,
             **team(deck["id"]), **_open_tasks(conn, deck["id"], listing=context),
             **({"handover": ho[deck["id"]]} if deck["id"] in ho else {}),
@@ -280,13 +307,15 @@ def mine(agent_id: str, *, record: bool = True) -> dict:
         names = _names(conn)
         row = conn.execute("SELECT * FROM deck_members WHERE agent_id=?", (agent_id,)).fetchone()
         deck_id = row["deck_id"] if row else _default_id(conn)
+        service = _service(conn)
+        own = {"service": service.get(agent_id)} if service is not None else {}
         if deck_id is None:
             return {"version": _version(conn), "agent": agent_id, "placed": False, "deck": None,
-                    "role": "", "context": "", "teammates": []}
+                    "role": "", "context": "", "teammates": [], **own}
         deck = _deck_row(conn, deck_id)
         mates = []
         for r in conn.execute("SELECT * FROM deck_members WHERE deck_id=? ORDER BY agent_id", (deck_id,)):
-            mates.append(_member(r, names, deck, context=False))
+            mates.append(_member(r, names, deck, context=False, service=service))
         if record and row and (row["brief_seen_at"] is None or row["brief_seen_at"] < row["updated_at"]):
             conn.execute("UPDATE deck_members SET brief_seen_at=? WHERE agent_id=?", (store.now(), agent_id))
         return {
@@ -295,11 +324,14 @@ def mine(agent_id: str, *, record: bool = True) -> dict:
                 "id": deck["id"], "name": deck["name"], "charter": deck["charter"],
                 "leader": deck["leader"], "leaderName": names.get(deck["leader"] or "", None),
                 "commsmate": deck["commsmate"], "commsmateName": names.get(deck["commsmate"] or "", None),
+                **({"mate": deck["mate"], "mateName": names.get(deck["mate"] or "", None)}
+                   if service is not None else {}),
                 **team(deck["id"]), **_open_tasks(conn, deck["id"], listing=True),
                 **_handover_of(conn, deck["id"], names),
             },
             "role": row["role"] if row else "", "context": row["context"] if row else "",
             "isLeader": deck["leader"] == agent_id, "isCommsmate": deck["commsmate"] == agent_id,
+            **({"isMate": deck["mate"] == agent_id} if service is not None else {}), **own,
             "teammates": [m for m in mates if m["agent"] != agent_id],
         }
 
@@ -389,19 +421,20 @@ def create_deck(name: Any, charter: Any, actor: str) -> dict:
 
 
 def update_deck(deck_id: str, data: dict, actor: str) -> dict:
-    allowed = {"name", "charter", "leader", "commsmate"}
-    unknown = set(data) - allowed
+    from . import ranks
+    allowed = ("name", "charter", "leader", "commsmate", *(("mate",) if ranks.enabled() else ()))
+    unknown = set(data) - set(allowed)
     if unknown or not data:
-        raise HubError("INVALID_PARAMS", "Provide any of: name, charter, leader, commsmate")
+        raise HubError("INVALID_PARAMS", "Provide any of: " + ", ".join(allowed))
     try:
         with store.tx() as conn:
-            _deck_row(conn, deck_id)
+            deck = _deck_row(conn, deck_id)
             fields: dict[str, Any] = {}
             if "name" in data:
                 fields["name"] = _text(data["name"], "name", MAX_NAME, required=True)
             if "charter" in data:
                 fields["charter"] = _no_secret(_text(data["charter"], "charter", MAX_CHARTER, multiline=True), "charter")
-            for slot in ("leader", "commsmate"):
+            for slot in SLOTS:
                 if slot in data:
                     value = data[slot]
                     if value is None or value == "":
@@ -412,6 +445,11 @@ def update_deck(deck_id: str, data: dict, actor: str) -> dict:
                     if not row or row["deck_id"] != deck_id:
                         raise HubError("INVALID_PARAMS", f"{slot} must be a member of the deck")
                     fields[slot] = agent
+            leader, mate = (fields.get(k, deck[k]) for k in ("leader", "mate"))
+            if mate and mate == leader:
+                if fields.get("mate"):
+                    raise HubError("INVALID_PARAMS", "mate must differ from the leader")
+                fields["mate"] = None  # the mate was promoted: the deputy's place is free
             sets = ", ".join(f"{k}=?" for k in fields)
             conn.execute(f"UPDATE decks SET {sets}, updated_at=? WHERE id=?",
                          (*fields.values(), store.now(), deck_id))
@@ -458,9 +496,7 @@ def assign(deck_id: str, agent: Any, role: Any, context: Any, actor: str, *, off
         new_role = role_text if role_text is not None else (old["role"] if old and not moved else "")
         new_ctx = context_text if context_text is not None else (old["context"] if old and not moved else "")
         if moved and old:
-            # Leaving a deck vacates any slot the agent held there.
-            conn.execute("UPDATE decks SET leader=NULL WHERE id=? AND leader=?", (old["deck_id"], agent))
-            conn.execute("UPDATE decks SET commsmate=NULL WHERE id=? AND commsmate=?", (old["deck_id"], agent))
+            _vacate(conn, old["deck_id"], agent)
         conn.execute(
             """INSERT INTO deck_members(agent_id,deck_id,role,context,assigned_by,assigned_at,updated_at)
                VALUES (?,?,?,?,?,?,?)
@@ -494,8 +530,7 @@ def remove(deck_id: str, agent: Any, actor: str, *, officer: bool = False) -> di
         default = _default_id(conn)
         if deck_id == default or default is None:
             raise HubError("CONFLICT", "Agents in the default deck are moved to another deck, not removed", 409)
-        conn.execute("UPDATE decks SET leader=NULL WHERE id=? AND leader=?", (deck_id, agent))
-        conn.execute("UPDATE decks SET commsmate=NULL WHERE id=? AND commsmate=?", (deck_id, agent))
+        _vacate(conn, deck_id, agent)
         conn.execute("DELETE FROM deck_members WHERE agent_id=?", (agent,))
         _audit(conn, actor, "member.remove", deck_id, agent, f"to {default}")
         version = _bump(conn)
@@ -514,8 +549,7 @@ def unplace(agent: Any, actor: str) -> dict:
         row = conn.execute("SELECT deck_id FROM deck_members WHERE agent_id=?", (agent,)).fetchone()
         if not row:
             return {"agent": agent, "removed": False, "version": _version(conn)}
-        conn.execute("UPDATE decks SET leader=NULL WHERE id=? AND leader=?", (row["deck_id"], agent))
-        conn.execute("UPDATE decks SET commsmate=NULL WHERE id=? AND commsmate=?", (row["deck_id"], agent))
+        _vacate(conn, row["deck_id"], agent)
         conn.execute("DELETE FROM deck_members WHERE agent_id=?", (agent,))
         _audit(conn, actor, "member.unplace", row["deck_id"], agent, "")
         version = _bump(conn)
@@ -532,7 +566,9 @@ def _welcome(agent: str, deck_id: str) -> None:
         mates = ", ".join(f"{m['agent']} ({m['displayName']})" for m in view["teammates"]) or "none yet"
         lines = [
             f"You are assigned to deck {deck.get('name')} ({deck.get('id')}).",
-            f"Leader: {deck.get('leader') or 'not set'}. Commsmate: {deck.get('commsmate') or 'not set'}.",
+            f"Leader: {deck.get('leader') or 'not set'}. "
+            + (f"Mate (deputy): {deck['mate'] or 'not set'}. " if "mate" in deck else "")
+            + f"Commsmate: {deck.get('commsmate') or 'not set'}.",
             f"Teammates: {mates}.",
         ]
         if view["role"]:
