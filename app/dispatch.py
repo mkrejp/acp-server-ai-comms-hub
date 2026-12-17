@@ -130,7 +130,8 @@ def _fleet_day_cap(pace_name: str = "half") -> int:
 
 
 # Where each identity's wake goes (Marek, 10 Dec 2026, tasks be27f295 / 6354f037). Config only:
-# giving one Grok bot its own webhook is one entry ("grokdocs=gateway"), no code change.
+# giving one Grok bot its own webhook is one exact-id entry ("grokdocs=gateway", "grokklicnik=gateway"),
+# no code change; otherwise grok* stays digest:grokkapitan.
 # Without HUB_DISPATCH_WAKE_TARGETS nothing changes against before the digest work: Claude roles go through the
 # spawner, everyone else through the gateway. The map Marek decided on is in docs/dispatch.md and is switched on
 # by setting the env variable, not by deploying this code.
