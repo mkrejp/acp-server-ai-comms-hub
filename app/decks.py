@@ -292,6 +292,13 @@ def admin_view() -> dict:
         out["audit"] = [dict(r) for r in conn.execute(
             "SELECT id,at,actor,action,deck_id AS deckId,agent_id AS agent,detail FROM deck_audit "
             "ORDER BY id DESC LIMIT 50")]
+        # When agents were registered and their Hub keys issued or revoked, for Helm's Master Log: never a key or its hash.
+        out["keyEvents"] = [dict(r) for r in conn.execute(
+            "SELECT at, event, agent, COUNT(*) AS count FROM ("
+            "SELECT created_at AS at, 'registered' AS event, id AS agent FROM agents "
+            "UNION ALL SELECT created_at, 'issued', agent_id FROM agent_keys "
+            "UNION ALL SELECT revoked_at, 'revoked', agent_id FROM agent_keys WHERE revoked_at IS NOT NULL) "
+            "GROUP BY at, event, agent ORDER BY at DESC, event, agent LIMIT 50")]
         return out
 
 
