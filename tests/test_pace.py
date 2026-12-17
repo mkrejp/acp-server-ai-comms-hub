@@ -197,7 +197,7 @@ def test_paused_worker_can_drain_but_cannot_start_new_work(c):
     assert row.pop("autoPaused") is False
     assert snapshot["agents"] == [{"agent": worker, "name": worker, "kind": "agent", "paused": True,
                                    "activeLeases": 1, "pendingSpawns": 0, "commandVersion": 1, "ack": None, "controllable": True,
-                                   "manuallyPaused": True, "paceLimit": None}]
+                                   "manuallyPaused": True, "paceLimit": None, "lastSession": None}]
     with pytest.raises(store.HubError, match="paused for new work"):
         store.claim(queued, worker, 60)
     with pytest.raises(store.HubError, match="paused for new work"):
