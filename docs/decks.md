@@ -38,7 +38,7 @@ when no deck exists.
 | `GET /decks` | any key | Decks and members, **without** briefing text. |
 | `POST /decks/{id}/members` | officer or admin | `{agent, role?, context?}` place, move or re-brief. Omitted `role`/`context` keep the current text when the agent stays in the deck. |
 | `DELETE /decks/{id}/members/{agent}` | officer or admin | Return the agent to intake (awaiting placement). Not allowed on the default deck. |
-| `GET /admin/decks` | admin | Everything including briefings, officers and the audit tail. |
+| `GET /admin/decks` | admin | Everything including briefings, officers, the audit tail and `keyEvents`: when agents were registered and their keys issued or revoked (times and ids only). |
 | `POST /admin/decks` | admin | `{name, charter?}` create. |
 | `PATCH /admin/decks/{id}` | admin | Any of `name`, `charter`, `leader`, `commsmate`, and `mate` with ranks on (`null` clears). |
 | `DELETE /admin/decks/{id}` | admin | Members move to the default deck. |

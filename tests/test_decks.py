@@ -262,3 +262,17 @@ def test_my_decks_is_the_list_form(client, fleet):
     many = client.get("/agents/me/decks", headers=H(fleet["grokdocs"])).json()
     assert [d["deck"]["id"] for d in many["decks"]] == [one["deck"]["id"]]
     assert client.get("/agents/me/decks", headers=H(fleet["newbie"])).json()["decks"] == []  # unplaced
+
+
+def test_admin_sees_when_keys_were_issued_and_revoked_but_never_the_key(client, fleet):
+    from app import store
+
+    client.post("/admin/agents/newbie/revoke", headers=H(ADMIN))
+    r = client.get("/admin/decks", headers=H(ADMIN))
+    events = {(e["event"], e["agent"]): e for e in r.json()["keyEvents"]}
+    assert {("registered", "newbie"), ("issued", "newbie"), ("revoked", "newbie")} <= set(events)
+    assert ("revoked", "grokdocs") not in events
+    assert set(events["issued", "newbie"]) == {"at", "event", "agent", "count"}
+    for key in fleet.values():
+        assert key not in r.text and store.hash_key(key) not in r.text
+    assert "keyEvents" not in client.get("/decks", headers=H(fleet["grokkapitan"])).json()
