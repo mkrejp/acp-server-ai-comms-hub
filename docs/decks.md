@@ -46,7 +46,8 @@ when no deck exists.
 | `POST /admin/agents` | admin | Now also accepts `deck`, `role`, `context` to register and place in one call. An unknown deck fails before anything is created. |
 
 Moving an agent to a different deck queues one A2A task (`skill: deck-assignment`) to it with the deck, leader,
-commsmate, teammates, role and briefing. It is queue-only: no wake-up and no model call. Re-briefing inside the same
+commsmate, teammates, role and briefing. The placement itself wakes nobody, but the dispatcher, when on, may wake the
+agent for the waiting task. The admin can send `"welcome": false` with the placement to queue no task. Re-briefing inside the same
 deck does not queue another task.
 
 ## Onboarding checkpoints

@@ -478,8 +478,11 @@ def delete_deck(deck_id: str, actor: str) -> dict:
     return {"deleted": deck_id, "movedTo": default, "moved": moved}
 
 
-def assign(deck_id: str, agent: Any, role: Any, context: Any, actor: str, *, officer: bool = False) -> dict:
-    """Place (or move, or re-brief) an agent. ``role``/``context`` of None keep the current text."""
+def assign(deck_id: str, agent: Any, role: Any, context: Any, actor: str, *, officer: bool = False,
+           welcome: bool = True) -> dict:
+    """Place (or move, or re-brief) an agent. ``role``/``context`` of None keep the current text.
+
+    ``welcome=False`` queues no welcome task, so a reorganisation of many agents wakes nobody."""
     agent = _agent_id(agent)
     if officer and agent == actor:
         raise HubError("FORBIDDEN", "Officers cannot change their own placement", 403)
@@ -511,7 +514,7 @@ def assign(deck_id: str, agent: Any, role: Any, context: Any, actor: str, *, off
         _audit(conn, actor, "member.move" if moved else "member.update", deck_id, agent,
                f"from {old['deck_id']}" if old and moved else "")
         version = _bump(conn)
-    if moved:
+    if moved and welcome:
         _welcome(agent, deck_id)
     return {"agent": agent, "deck": deck_id, "moved": moved, "version": version}
 

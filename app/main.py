@@ -811,9 +811,12 @@ async def deck_member_set(request: Request):
     who = _caller(request)
     officer = _deck_editor(who)
     data = await _json(request)
+    welcome = data.get("welcome", True)
+    if not isinstance(welcome, bool) or (officer and not welcome):
+        raise HubError("INVALID_PARAMS", "welcome must be true or false, and only the admin may turn it off")
     out = await run_in_threadpool(
         decks.assign, request.path_params["deck_id"], data.get("agent"), data.get("role"), data.get("context"),
-        _deck_actor(who), officer=officer)
+        _deck_actor(who), officer=officer, welcome=welcome)
     _log("deck.assigned", agent=out["agent"], deck=out["deck"], by=_deck_actor(who))
     return JSONResponse(out)
 

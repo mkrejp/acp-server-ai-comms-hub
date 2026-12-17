@@ -116,9 +116,14 @@ def test_dry_run_writes_nothing(hub):
 
 def test_apply_then_again_is_a_no_op_and_restore_goes_back(hub):
     from app import decks, ranks, store
-    before = state()
+
+    def welcomes():
+        with store.connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM tasks WHERE skill='deck-assignment'").fetchone()[0]
+    before, waiting = state(), welcomes()
     out = run(hub, "--apply")
     assert "Done." in out
+    assert welcomes() == waiting                                                # nobody gets a task that could wake them
     now = state()
     for d in layout()["decks"]:
         cur = now[d["id"]]
@@ -211,3 +216,19 @@ def test_bad_configuration_stops_without_the_key(hub, tmp_path):
     assert "https address" in run(("http://hub.example", tmp_path), code=1)
     assert "not a layout" in run(hub, "--layout", "nope.json", code=1)
     assert "snapshot file" in run(hub, "--restore", str(LAYOUT), code=1)
+
+
+def test_welcome_tasks_only_on_request_and_only_the_admin_may_skip_them(hub):
+    import httpx
+    from app import decks, store
+    run(hub, "--apply", "--welcome")
+    with store.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE skill='deck-assignment' AND to_agent='grokcontent'").fetchone()[0] == 1
+    url = hub[0] + "/decks/librarycrewdeck/members"
+    head = {"Authorization": f"Bearer {ADMIN}"}
+    assert httpx.post(url, json={"agent": "grokfoto", "welcome": "no"}, headers=head).status_code == 400
+    decks.set_officers(["grokkapitan"], "admin")
+    key = store.upsert_agent("grokkapitan", "K", issue_key=True)["key"]
+    officer = {"Authorization": f"Bearer {key}"}
+    assert httpx.post(url, json={"agent": "grokfoto", "welcome": False}, headers=officer).status_code == 400
+    assert httpx.post(url, json={"agent": "grokfoto"}, headers=officer).status_code == 200

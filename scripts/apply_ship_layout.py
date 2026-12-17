@@ -109,7 +109,7 @@ def snapshot_target(data: dict) -> dict:
     return {"decks": decks, "retire": [], "service": {}, "texts": texts, "unplaced": unplaced, "exact": True}
 
 
-def build_plan(live: dict, target: dict, *, delete_empty: bool = False) -> tuple[list[dict], list[str]]:
+def build_plan(live: dict, target: dict, *, delete_empty: bool = False, welcome: bool = False) -> tuple[list[dict], list[str]]:
     """The writes in order, and the remarks. Pure: the effect of earlier steps on the slots is simulated."""
     ops: list[dict] = []
     notes: list[str] = []
@@ -164,7 +164,7 @@ def build_plan(live: dict, target: dict, *, delete_empty: bool = False) -> tuple
             role, context = ((me.get("role", ""), me.get("context", "")) if old
                              else target["texts"].get(agent, ("", "")))
             op(f"move {agent}: {old or 'intake'} -> {d['id']}" + (" (briefing kept)" if role or context else ""),
-               "POST", f"/decks/{quote(d['id'])}/members", {"agent": agent, "role": role, "context": context})
+               "POST", f"/decks/{quote(d['id'])}/members", {"agent": agent, "role": role, "context": context, "welcome": welcome})
             for slot in ("leader", "mate", "commsmate"):
                 if old and decks[old][slot] == agent:
                     decks[old][slot] = None
@@ -280,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--layout", default=DEFAULT_LAYOUT, help="layout file (default docs/ship-layout.json)")
     ap.add_argument("--apply", action="store_true", help="write the changes")
     ap.add_argument("--delete-empty", action="store_true", help="also delete the old decks that are empty")
+    ap.add_argument("--welcome", action="store_true", help="queue a welcome task per move (this can wake agents)")
     ap.add_argument("--snapshot", help="where to save the before-state (default ship-layout-before-<time>.json)")
     ap.add_argument("--restore", metavar="SNAPSHOT", help="go back to a saved before-state instead")
     args = ap.parse_args(argv)
@@ -289,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         target = snapshot_target(read_json(args.restore)) if args.restore else layout_target(read_json(args.layout))
         hub = Hub(os.environ.get("HUB_BASE_URL", "").strip(), os.environ.get("HUB_ADMIN_KEY", "").strip())
         live = hub.state()
-        ops, notes = build_plan(live, target, delete_empty=args.delete_empty)
+        ops, notes = build_plan(live, target, delete_empty=args.delete_empty, welcome=args.welcome)
         for note in notes:
             print(f"  note    {note}")
         if not ops:

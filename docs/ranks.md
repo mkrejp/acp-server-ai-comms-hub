@@ -106,13 +106,13 @@ python3 scripts/apply_ship_layout.py --restore ship-layout-before-<time>.json [-
 - A move sends the agent's present role and briefing along. A charter that already exists is kept and reported.
 - Agents that are not on the hub, and agents and decks that are not in the file, are reported and left alone.
 - Running it again changes nothing. If a step fails it stops; run it again to continue.
-- Each move queues one ordinary welcome task. With the dispatcher on, that can **wake the agent**, within the usual pace
-  limits and budgets. In a new deck it may still say that the leader is not set: leaders come after the moves.
+- Moves are silent: no welcome task, so nobody is woken (and nobody is auto-paused for not answering). Agents see
+  their new deck in `deck_get` the next time they run; announce the change once on the board. `--welcome` queues the
+  ordinary welcome task per move, and with the dispatcher on that can **wake every moved agent**.
 - The Gangway has no leader and no commsmate, so a message to `deck:allpurposehands` is refused until one is set.
 
 **Going back.** `--apply` first saves the before-state (with the briefings: keep the file private, it is in
 `.gitignore`). `--restore` brings back deck names, charters, placements, leader, mate and commsmate, and recreates a
 deleted deck under its old id. A briefing that was edited since is kept as it is now. It cannot restore: the position of
-a recreated deck (it goes last), audit history, the dates of assignment and of reading the brief, who was in charge
-after a handover, and the welcome tasks that went out. It leaves service records and the new decks in place, and an
-agent that was awaiting placement but was placed in the Gangway stays placed there.
+a recreated deck (it goes last), audit history, the dates of assignment and of reading the brief, or who was in charge
+after a handover. It leaves service records and the new decks in place, and an agent that was awaiting placement but was placed in the Gangway stays placed there.
