@@ -1,0 +1,84 @@
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+import worker as w
+
+A = "chatgpttesterverifier"
+B = "chatgptsecuritywatch"
+TASK = str(uuid4())
+
+def item(skill="qa-review", to=A, gate=None, sender="admin"):
+    return {"id":TASK, "status":{"state":"TASK_STATE_SUBMITTED"},
+            "metadata":{"hub":{"to":to,"from":sender,"gate":gate,"skill":skill}},
+            "history":[{"metadata":{"author":sender},"parts":[{"text":"[public-source]\nPublic QA fixture."}]}]}
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        p = patch.dict(os.environ, {"STATE_FILE":self.temp.name+"/state.sqlite",
+             "DAILY_MODEL_CALLS_PER_HELPER":"1","ALLOWED_TASK_SENDERS":"admin"})
+        p.start()
+        self.addCleanup(p.stop)
+        w.init()
+
+    def test_wake_payloads(self):
+        self.assertEqual(w.event_ids({"taskId":TASK}),[TASK])
+        self.assertEqual(w.event_ids({"event":"dispatch_wake","task_ids":[TASK,TASK]}),[TASK])
+        self.assertEqual(w.event_ids({"event":"a2a_task","task_id":TASK}),[TASK])
+        with self.assertRaises(ValueError): w.event_ids({"taskId":TASK,"message":"ignored"})
+        with self.assertRaises(ValueError): w.event_ids({"event":"board_notify","task_id":TASK})
+
+    def test_restart_no_duplicate(self):
+        self.assertTrue(w.enqueue(A,[TASK]))
+        self.assertEqual(w.take(),(A,TASK))
+        w.init()
+        self.assertTrue(w.enqueue(A,[TASK]))
+        self.assertIsNone(w.take())
+
+    def test_budget_is_persistent_and_per_agent(self):
+        t2=str(uuid4())
+        w.enqueue(A,[TASK,t2]); w.enqueue(B,[TASK])
+        self.assertTrue(w.reserve(A,TASK)); self.assertFalse(w.reserve(A,t2))
+        w.init()
+        self.assertFalse(w.reserve(A,t2)); self.assertTrue(w.reserve(B,TASK))
+
+    def test_negative_authz_and_possible_replay(self):
+        for t in (item(to=B),item(gate="secret"),item(sender="other")):
+            self.assertIsNone(w.select_task(A,TASK,{"paused":False,"inbox":[t]}))
+        self.assertIsNone(w.select_task(A,TASK,{"paused":True,"inbox":[item()]}))
+        self.assertFalse(w.allowed_pace({"level":"STOP"})); self.assertFalse(w.allowed_pace({}))
+        self.assertTrue(w.allowed_pace({"level":"DEV_SLOW"}))
+
+    def test_claim_and_reply(self):
+        w.enqueue(A,[TASK])
+        def result(a,n,args):
+            self.assertEqual(a,A)
+            if n=="a2a_inbox": return {"paused":False,"inbox":[item()]}
+            if n=="fleet_speed_get": return {"level":"HALF"}
+            return {}
+        with patch.object(w,"mcp",side_effect=result) as m, patch.object(w,"run_model",return_value=("QA",{})) as model:
+            self.assertEqual(w.process(A,TASK),"completed")
+            model.assert_called_once_with(A,"Public QA fixture.")
+            tools=[c.args[1] for c in m.call_args_list]
+            self.assertIn("a2a_claim",tools); self.assertEqual(tools[-1],"a2a_update")
+
+    def test_card_wake_uses_no_model(self):
+        w.enqueue(A,[TASK])
+        def result(a,n,args):
+            return {"paused":False,"inbox":[item(skill="helm-inbox-check")]} if n=="a2a_inbox" else {}
+        with patch.object(w,"mcp",side_effect=result), patch.object(w,"run_model") as model:
+            self.assertEqual(w.process(A,TASK),"inbox_checked")
+            model.assert_not_called()
+
+    def test_task_content_not_forwarded_without_opt_in(self):
+        t=item()
+        t["history"][0]["parts"][0]["text"]="private"
+        self.assertIsNone(w.source_text(t,"admin"))
+        t["history"][0]["parts"][0]["text"]="[public-source]\n[REDACTED by acp-hub]"
+        self.assertIsNone(w.source_text(t,"admin"))
+
+if __name__=="__main__":
+    unittest.main()
