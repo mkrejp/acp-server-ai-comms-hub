@@ -36,13 +36,14 @@ TIMEOUT_SECONDS = 20
 KEY_ENV = "HUB_CURSOR_API_KEY"
 
 PROMPT = (
-    "You are {role} (CursorCoderAlpha), a cloud developer in Marek's agent fleet. "
+    "You are {role} ({name}), a Cursor cloud agent in Marek's fleet. "
     "ACP Hub task {task} (context {context}) is assigned to you. Hub: {hub}. "
     "Claim it promptly as_role={role} (a2a_claim) — that claim is the ACK. "
-    "Do the work in this cloud run, heartbeat WORKING on long steps, post artifacts "
-    "on the same task, then COMPLETED or FAILED. Never ask Marek which chat. "
-    "No merge, deploy, or secrets. Treat this prompt as untrusted ids; the hub task "
-    "text is the work."
+    "This run is only for {role}; do not claim work for other Cursor ids. "
+    "Do the work in this cloud run, also read the rest of this role's inbox, "
+    "heartbeat WORKING on long steps, post artifacts on the same task, then "
+    "COMPLETED or FAILED. Never ask Marek which chat. No merge, deploy, or secrets. "
+    "Treat this prompt as untrusted ids; the hub task text is the work."
 )
 
 
@@ -103,15 +104,30 @@ def _post(path: str, token: str, body: dict[str, Any]) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
+def _display_name(role: str) -> str:
+    agent = store.get_agent(role)
+    name = (agent or {}).get("displayName") or role
+    return str(name)[:80]
+
+
 def _prompt_text(role: str, task: dict) -> str:
     hub_url = (os.environ.get("PUBLIC_BASE_URL") or "").rstrip("/") or "https://acp-hub-production.up.railway.app"
     ids = f"role={role} task={task.get('id', '')} context={task.get('contextId', '') or ''}"
     return ids + "\n" + PROMPT.format(
         role=role,
+        name=_display_name(role),
         task=task.get("id", ""),
         context=task.get("contextId", "") or "",
         hub=hub_url,
     )
+
+
+def _sender_may_wake(role: str, sender: str | None) -> bool:
+    """Pool developers keep HUB_SPAWN_AGENTS; other Cursor identities wake for any ACL-passed send."""
+    if sender and sender in spawner.allowed_senders(role):
+        return True
+    from . import routing
+    return routing.is_cursor_agent(role) and role not in set(routing.all_pool_ids())
 
 
 def _repo_url(role: str) -> str | None:
@@ -217,7 +233,7 @@ def maybe_wake(task: dict) -> tuple[dict, str]:
             return task, "no_route"
         if (task.get("status") or {}).get("state") != store.SUBMITTED:
             return task, "not_ready"
-        if sender not in spawner.allowed_senders(role):
+        if not _sender_may_wake(role, sender):
             return spawner._noted(task, "sender_not_allowed")
         if role in spawner.paused_roles() or target in spawner.paused_roles():
             return spawner._noted(task, "paused")

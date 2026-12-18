@@ -16,7 +16,7 @@ pauses, claims and the RAGloader sole-writer rule are exactly as before. It is i
   handover happened meanwhile.
 * ``HUB_DECK_MATE_COVER=true`` (needs ``HUB_RANKS_ENABLED``, which shows and sets mates): the deck's mate comes after
   the HUB_STANDINS list, for a pause and for a missing order receipt alike.
-* ``HUB_CHARGE_RETURN_MINUTES`` (default 0: return at once; invalid is 0; at most 1440): while a stand-in holds the
+* ``HUB_CHARGE_RETURN_MINUTES`` (default 120: two hours; invalid is 0; at most 1440): while a stand-in holds the
   charge, it goes back only when the original agent has been un-paused for that long without a break. The clock
   (``originFreeSince`` in the record) starts at the move or the resume, whichever is later, and a new pause resets it.
   After a move for a missing receipt the receipt is still needed as well. A deck without an available holder does not
@@ -64,9 +64,19 @@ def mate_cover() -> bool:
     return ranks.enabled() and os.environ.get("HUB_DECK_MATE_COVER", "").strip().lower() == "true"
 
 
+DEFAULT_RETURN_MINUTES = 120  # double the 60-minute quiet period used in the charge tests
+
+
 def return_minutes() -> int:
+    """Minutes the original agent must stay un-paused before an automatic charge returns.
+
+    Unset → 120. Empty or non-integer → 0 (return at once, same as an explicit ``0``).
+    """
+    raw = os.environ.get("HUB_CHARGE_RETURN_MINUTES")
+    if raw is None:
+        return DEFAULT_RETURN_MINUTES
     try:
-        return min(1440, max(0, int(os.environ.get("HUB_CHARGE_RETURN_MINUTES", "0"))))
+        return min(1440, max(0, int(raw)))
     except ValueError:
         return 0
 

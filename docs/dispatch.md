@@ -133,7 +133,9 @@ Approved by Marek on 2026-12-10 (tasks be27f295, 6354f037, 8e3f468b, 60fdeccd, c
 wake target, set in `HUB_DISPATCH_WAKE_TARGETS` (exact id first, then the longest matching pattern, then `*`).
 
 **Without the variable nothing changes** against before the digest work: Claude roles go through the spawner, every other
-identity through the gateway (`claude-*=spawner; fleetclaude=spawner; *=gateway`). The decided map is switched on by
+identity through the gateway (`claude-*=spawner; fleetclaude=spawner; curcoderalpha=cursor; *=gateway`). Cursor
+identities (`kind=cursor`, `HUB_CURSOR_AGENTS`, or a `cursor*` id that is not already a Grok/Claude kind) go through
+the Cursor adapter even when the map still says `*=gateway`. The decided map is switched on by
 setting the variable, never by deploying code:
 
 ```
@@ -143,6 +145,7 @@ claude-*=spawner; fleetclaude=spawner; grokklicnik=gateway; grok*=digest:grokkap
 | Target | Meaning |
 | --- | --- |
 | `spawner` | Claude roles and HookClaudius, through the spawner |
+| `cursor` | Cursor Cloud Agents API (`HUB_CURSOR_API_KEY`). Also selected by `kind_of` for onboarded Cursor ids |
 | `gateway` | This agent's own webhook, through the gateway's `/internal/v1/wake` |
 | `digest:<lead>` | The task goes into a digest for `<lead>` (today Kapitán) instead of waking the agent |
 | `none` | Never woken (see below: it does not stay silent) |

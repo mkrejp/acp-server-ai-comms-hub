@@ -196,12 +196,15 @@ def fallback_of(agent_id: str) -> str | None:
 
 
 def kind_of(agent_id: str) -> str:
-    """The agent's wake target: 'spawner', 'cursor', 'gateway', 'digest:<lead>' or 'none'."""
-    try:
-        agent = store.get_agent(agent_id)
-    except Exception:  # pragma: no cover
-        agent = None
-    if agent and (agent.get("kind") or "") == "cursor":
+    """The agent's wake target: 'spawner', 'cursor', 'gateway', 'digest:<lead>' or 'none'.
+
+    Cursor identities (``kind=cursor``, ``HUB_CURSOR_AGENTS``, or a ``cursor*`` id
+    that is not already a Grok/Claude/… kind) go through the Cursor adapter even
+    when the wake-target map still says ``*=gateway``. Tests that seed
+    ``cursorofficer:grok`` stay on the gateway.
+    """
+    from . import routing
+    if routing.is_cursor_agent(agent_id):
         return "cursor"
     return target_of(agent_id)
 

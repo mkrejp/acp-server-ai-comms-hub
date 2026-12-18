@@ -144,6 +144,7 @@ Grok agents ask for Claude by sending a task to a **Claude role** such as `claud
 | `HUB_SPAWN_WORKERS` | `fleetclaude=claude-dev,curcoderalpha; claude-hook=claude-dev,curcoderalpha` | Intake → ordered developer pool (cheapest first). Default when unset; empty string disables. Each id must be a registered, wakeable agent. |
 | `HUB_DEVELOPERS` | `claude-dev=kind=claude,tier=1,skills=code` | Optional per-id overlays (kind, tier, skills, repos). Adding a developer is this + registry + pool list; no code change. |
 | `HUB_CURSOR_API_KEY` | — | Official Cursor Cloud Agents API key. Unset = Cursor kind disabled (default). Set in Railway only. |
+| `HUB_CURSOR_AGENTS` | — | Extra hub ids always treated as Cursor (comma/space), even without `kind=cursor`. |
 | `HUB_CURSOR_REPO` | — | Optional default `https://…` repo URL on Cursor create. |
 | `HUB_CURSOR_MCP_URL` / `HUB_CURSOR_MCP_TOKEN` | — | Optional MCP so a Cursor run can `a2a_claim`. Both required to attach. |
 | `HUB_LEASE_STALE_SECONDS` | `900` | WORKING lease with no heartbeat this long does not block spawn or claim (laptop chats) |
@@ -169,7 +170,7 @@ disabled by default.
 | `HUB_DB_PATH` | `/data/hub.sqlite3` | Must be on the mounted volume |
 | `PUBLIC_BASE_URL` | request host | Used in Agent Cards |
 | `HUB_RANKS_ENABLED` / `HUB_PERSONALIST` | unset | Ranks, traits and deck mates, and who may rate others. See [docs/ranks.md](docs/ranks.md) |
-| `HUB_DECK_MATE_COVER` / `HUB_CHARGE_RETURN_MINUTES` | unset / `0` | The mate may take charge; delayed return of the charge. See [docs/decks.md](docs/decks.md#handover-who-is-in-charge-of-a-deck) |
+| `HUB_DECK_MATE_COVER` / `HUB_CHARGE_RETURN_MINUTES` | unset / `120` | The mate may take charge; delayed return of the charge (unset = 120 min, empty/invalid = 0). See [docs/decks.md](docs/decks.md#handover-who-is-in-charge-of-a-deck) |
 | `LEASE_SECONDS` | `1800` | Claim lease |
 | `MAX_BODY_BYTES` | `524288` | Request size cap |
 

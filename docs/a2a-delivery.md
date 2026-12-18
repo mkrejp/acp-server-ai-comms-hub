@@ -30,6 +30,9 @@ The hub **classifies** each new task (and each reply that returns it to `SUBMITT
 | Worker | `skill` in `code`, `dev`, `docs`, `review`, `runbook`, … or anything else (the default) | retargeted to a **developer in the pool** |
 
 Override: `skill=status` keeps a question on the dispatcher; `skill=code` / `dev` forces a worker.
+Send development work to `fleetclaude` **with `skill=code`** (or `dev` / `docs` / `review`) so the
+classifier does not have to guess; `skill=status` keeps it on HookClaudius. Missing skill is still
+accepted (the hub classifies the text; default is worker) — there is no 400.
 `metadata.assignTo` / `metadata.developer` names an explicit developer (still must be registered and
 wakeable). Direct send to a pool id (`claude-dev`, `curcoderalpha`) stays there. `hub.routedFrom` is
 the intake identity; `hub.to` / `hub.developer` is who owns it; `developerTried` is the fallback trail.
@@ -66,7 +69,15 @@ ask "existing chat vs new run" or "which agent".
 Marek 2026-12-14: "budeme spoustet rovnou z hubu". `app/cursor_wake.py` calls the official API
 (`POST https://api.cursor.com/v1/agents`, follow-up `POST /v1/agents/{id}/runs`). Disabled by default.
 Env var Marek sets on Railway: **`HUB_CURSOR_API_KEY`**. Optional `HUB_CURSOR_REPO`, `HUB_CURSOR_MCP_URL`,
-`HUB_CURSOR_MCP_TOKEN`. Setup: [curcoderalpha.md](cursor-roles/curcoderalpha.md).
+`HUB_CURSOR_MCP_TOKEN`, `HUB_CURSOR_AGENTS` (extra ids treated as Cursor regardless of kind).
+Every onboarded Cursor identity is independently wakeable: `kind=cursor`, a pool developer with
+`kind=cursor`, an id in `HUB_CURSOR_AGENTS`, or a `cursor*` hub id whose stored kind is not already
+Grok/Claude/…. Truncated kinds such as `agen` still match (the gateway used to clip `agent`). A test
+seed like `cursorofficer:grok` stays on the gateway. The wake prompt names that role's `as_role` and
+display name — not a hardcoded CursorCoderAlpha. Setup: [curcoderalpha.md](cursor-roles/curcoderalpha.md).
+
+`agents.lastSeenAt` is the role that **acted** (claimed, or posted as the worker, or called in as
+`X-Act-For`). Inbox polls no longer stamp the MCP token id.
 
 Claude kind still uses the scheduled-task fire ([claude-dev.md](claude-roles/claude-dev.md)).
 

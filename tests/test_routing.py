@@ -319,3 +319,41 @@ def test_developers_roster_endpoint(c: TestClient) -> None:
     assert body["cursor"]["keyEnv"] == "HUB_CURSOR_API_KEY"
     assert body["cursor"]["enabled"] is False
     assert "key" not in body["cursor"]
+
+
+def test_is_cursor_agent_covers_onboarded_cursor_ids(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """kind=cursor and cursor* with a dirty/truncated kind wake; grok-kind tests do not."""
+    monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
+    monkeypatch.delenv("HUB_CURSOR_AGENTS", raising=False)
+    from app import dispatch, store
+    store.init()
+    store.ensure_agent("curcoderalpha", "cursor")
+    store.ensure_agent("cursorofficer", "agen")
+    store.ensure_agent("cursorhelper", "agent")
+    store.ensure_agent("cursorofficer-grok", "grok")
+    assert routing.is_cursor_agent("curcoderalpha")
+    assert routing.is_cursor_agent("cursorofficer")
+    assert routing.is_cursor_agent("cursorhelper")
+    assert not routing.is_cursor_agent("cursorofficer-grok")
+    assert not routing.is_cursor_agent("fleetclaude")
+    assert dispatch.kind_of("cursorofficer") == "cursor"
+    assert dispatch.kind_of("cursorofficer-grok") == "gateway"
+    monkeypatch.setenv("HUB_CURSOR_AGENTS", "hookclaudius-cloud")
+    store.ensure_agent("hookclaudius-cloud", "agent")
+    assert routing.is_cursor_agent("hookclaudius-cloud")
+    assert dispatch.kind_of("hookclaudius-cloud") == "cursor"
+
+
+def test_truncated_kind_is_repaired_on_later_gateway_call(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stored ``agen`` kind is replaced when the gateway later sends a real kind."""
+    monkeypatch.setenv("HUB_DB_PATH", str(tmp_path / "hub.sqlite3"))
+    from app import store
+    store.init()
+    store.ensure_agent("cursorofficer", "agen")
+    assert store.get_agent("cursorofficer")["kind"] == "agen"
+    store.ensure_agent("cursorofficer", "cursor")
+    assert store.get_agent("cursorofficer")["kind"] == "cursor"

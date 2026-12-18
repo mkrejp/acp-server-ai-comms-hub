@@ -172,10 +172,13 @@ def _caller(request: Request) -> dict:
                 raise HubError("FORBIDDEN", f"{agent_id} may not act for {role}", 403)
             if not store.get_agent(role):
                 raise HubError("AGENT_NOT_FOUND", f"Unknown role agent '{role}'", 404)
-            return {"agent_id": role, "scopes": set(store.DEFAULT_SCOPES), "via": "gateway", "actor": agent_id}
+            who = {"agent_id": role, "scopes": set(store.DEFAULT_SCOPES), "via": "gateway", "actor": agent_id}
+            store.touch_last_seen(role)
+            return who
         scopes = set(store.DEFAULT_SCOPES)
         if agent_id in _approver_agents():
             scopes.add("approvals:decide")
+        store.touch_last_seen(agent_id)
         return {"agent_id": agent_id, "scopes": scopes, "via": "gateway"}
     who = store.authenticate(key)
     if not who:

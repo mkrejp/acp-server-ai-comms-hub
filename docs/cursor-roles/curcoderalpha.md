@@ -12,8 +12,9 @@ Contract: [a2a-delivery.md](../a2a-delivery.md). Sibling: [`claude-dev`](../clau
 ## How the hub starts a run
 
 1. Routing picks `curcoderalpha` (cheapest matching **wakeable** developer, or `metadata.assignTo`).
-2. Adapter `app/cursor_wake.py` `POST https://api.cursor.com/v1/agents` with a prompt that only names
-   `role`, `task`, `context`, and the hub URL (plus this procedure). Auth: `Authorization: Bearer $HUB_CURSOR_API_KEY`.
+2. Adapter `app/cursor_wake.py` `POST https://api.cursor.com/v1/agents` with a prompt that names
+   that role's hub id, display name, `task`, `context`, and the hub URL (plus this procedure).
+   Each Cursor identity gets its own run (`as_role=<that id>`). Auth: `Authorization: Bearer $HUB_CURSOR_API_KEY`.
 3. A later reply on the **same** hub task follows up with `POST /v1/agents/{id}/runs` when
    `metadata.cursorAgent.id` is already stored.
 4. The adapter does **not** poll Cursor (no credit-burning loop). Webhooks are not used (v1: coming soon).
@@ -52,6 +53,9 @@ that exists, Cursor launches will spawn but stay `unclaimed` and the hub will fa
    Optional MCP: `HUB_CURSOR_MCP_URL` + `HUB_CURSOR_MCP_TOKEN` so the run can claim via the lodge.
 4. Pool membership is already the code default (`HUB_SPAWN_WORKERS=…curcoderalpha`). No code change
    to add a later Cursor-kind developer: register it `kind=cursor`, append its id to `HUB_SPAWN_WORKERS`.
+   Officers and other onboarded Cursor ids (`cursorofficer`, …) wake the same way without being in the
+   pool: register them (kind `cursor`, or leave a truncated `agen`) and they get their own Cursor API
+   launch. Optional `HUB_CURSOR_AGENTS` lists extra ids.
 
 Rollback: unset `HUB_CURSOR_API_KEY` (kind becomes not wakeable; the pool skips it) or drop the id from
 `HUB_SPAWN_WORKERS`.

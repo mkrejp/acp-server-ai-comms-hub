@@ -82,7 +82,7 @@ def test_mate_is_last_in_the_order_receipt_chain(c, mates):  # noqa: F811
 
 # --- the late return --------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("raw,minutes", [(None, 0), ("", 0), ("x", 0), ("-5", 0), ("60", 60), ("9999", 1440)])
+@pytest.mark.parametrize("raw,minutes", [(None, 120), ("", 0), ("x", 0), ("-5", 0), ("60", 60), ("9999", 1440)])
 def test_setting(monkeypatch, raw, minutes):
     from app import handover
     monkeypatch.delenv("HUB_CHARGE_RETURN_MINUTES", raising=False)
@@ -97,11 +97,22 @@ def record(deck="commsbridge"):
         return handover._load(conn)["decks"].get(deck, {})
 
 
-def test_default_returns_at_once_and_keeps_no_clock(c):  # noqa: F811
+def test_explicit_zero_returns_at_once_and_keeps_no_clock(c):  # noqa: F811
     pause("grokkapitan")
     sync()
     assert "originFreeSince" not in record()
     resume("grokkapitan")
+    assert ho()["inCharge"] == "grokkapitan"
+
+
+def test_unset_waits_two_hours_before_return(c, env):  # noqa: F811
+    env.delenv("HUB_CHARGE_RETURN_MINUTES", raising=False)
+    pause("grokkapitan")
+    resume("grokkapitan")
+    assert ho()["inCharge"] == "gptagent"
+    sync(119)
+    assert ho()["inCharge"] == "gptagent"
+    sync(120)
     assert ho()["inCharge"] == "grokkapitan"
 
 
