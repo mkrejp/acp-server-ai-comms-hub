@@ -584,8 +584,8 @@ def test_provider_request_output_limit_and_reasoning_effort(monkeypatch, base_ur
 def test_limits_follow_own_caps_above_dev_slow_and_pace_below_it(monkeypatch):
     monkeypatch.setenv("HUB_BOARDING_DAY_CAP", "30")
     monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "6")
-    assert coord.limits({"maxHour": 2, "maxDay": 10}) == (6, 30)      # Dev Slow / Slow
-    assert coord.limits({"maxHour": 12, "maxDay": 80}) == (6, 30)     # Full: own caps still the ceiling
+    assert coord.limits({"maxHour": 10, "maxDay": 25}) == (6, 30)      # Dev Slow / Slow
+    assert coord.limits({"maxHour": 50, "maxDay": 200}) == (6, 30)     # Full: own caps still the ceiling
     assert coord.limits({"maxHour": 1, "maxDay": 4}) == (1, 4)        # Stand By stays tight
     assert coord.limits({"maxHour": 0, "maxDay": 0}) == (0, 0)        # Stop
     monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "999")

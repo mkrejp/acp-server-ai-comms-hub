@@ -374,3 +374,56 @@ def test_roster_shows_when_an_agent_was_seen_worked_and_was_paused(c):
     with store.tx() as conn:
         autopause._save(conn, {"agents": {"groktester": {"since": store.now(), "period": store.now()}}}, autopause.KEY)
     assert row()["autoPaused"] is False                        # a leftover record does not mark a running agent
+
+
+# --- run caps of 18 Dec 2026 -------------------------------------------------
+
+def test_run_caps_per_speed():
+    from app import pace
+    assert {n: (p["maxHour"], p["maxDay"]) for n, p in pace.PRESETS.items()} == {
+        "stop": (0, 0), "standby": (1, 4), "dev_slow": (10, 25), "slow": (10, 25), "half": (25, 100), "full": (50, 200)}
+
+
+def _store_raw(store, levers):
+    store.set_setting(store.PACE_KEY, {"pace": "x", "levers": levers, "setBy": "m", "setAt": "t", "version": 86,
+                                       "agentPaceLimits": {"grokhf": "slow"}})
+    with store.connect() as conn:
+        conn.execute("DELETE FROM settings WHERE key=?", (store.CAPS_KEY,))
+
+
+@pytest.mark.parametrize("name,old", [("slow", (2, 10)), ("dev_slow", (2, 10)), ("half", (6, 30)), ("full", (12, 80))])
+def test_a_speed_stored_with_the_old_caps_gets_the_new_ones_once(env, name, old):
+    from app import pace, store
+    store.init()
+    levers = {**pace.PRESETS[name], "maxHour": old[0], "maxDay": old[1], "pausedAgents": ["grokdocs"]}
+    _store_raw(store, levers)
+    store.init()
+    doc = store.get_pace()
+    assert doc["levers"] == {**pace.PRESETS[name], "pausedAgents": ["grokdocs"]}
+    assert pace.base_name(doc) == name and doc["version"] == 86 and doc["agentPaceLimits"] == {"grokhf": "slow"}
+    # a later hand-tuned return to the old numbers is respected
+    store.set_setting(store.PACE_KEY, {**doc, "levers": levers})
+    store.init()
+    assert store.get_pace()["levers"] == levers
+
+
+def test_hand_tuned_levers_and_an_empty_store_are_left_alone(env):
+    from app import pace, store
+    store.init()
+    assert store.get_pace() is None
+    levers = {**pace.PRESETS["half"], "maxHour": 3, "maxDay": 30, "pausedAgents": []}
+    _store_raw(store, levers)
+    store.init()
+    assert store.get_pace()["levers"] == levers
+
+
+def test_env_is_still_the_ceiling(env):
+    from app import pace, spawner, store
+    store.init()
+    store.set_pace(pace.validate({"pace": "half"}, by="m"), "m")
+    assert (spawner.max_per_hour(), spawner.max_per_day()) == (6, 30)
+    env.setenv("HUB_SPAWN_MAX_PER_HOUR", "50")
+    env.setenv("HUB_SPAWN_MAX_PER_DAY", "200")
+    assert (spawner.max_per_hour(), spawner.max_per_day()) == (25, 100)
+    store.set_pace(pace.validate({"pace": "full"}, by="m"), "m")
+    assert (spawner.max_per_hour(), spawner.max_per_day()) == (50, 200)
