@@ -29,6 +29,10 @@ Off by default. With `HUB_DISPATCH_ENABLED` unset nothing runs and `/admin/dispa
 4. **Backoff and dead-letter.** Attempts at 0, +3, +9, +27 min. After 4 attempts, or after the claim deadline
    (30 min at HALF/FULL, 90 min otherwise) with 3 attempts made, the task is dead-lettered and shows red in
    `GET /admin/dispatch/status`. A claim after a wake starts a fresh cycle.
+   **The run cap costs no attempt.** When the spawner answers `budget` (`maxHour` / `maxDay` used up), nobody was
+   tried: the attempt count stays, the hub asks again every 3 min until a slot frees, and the task is not
+   dead-lettered for it. If it is still held past the claim deadline, Kapitán is told once per task through the usual
+   escalation, and `GET /admin/dispatch/status` counts it in the agent's `heldByCap` (part of `pending`).
 5. **Failures (D3).** When a wake fails or a task is dead-lettered, the waking role is marked `failing` in
    `health` (for `fleetclaude` that is HookClaudius, `claude-hook`), Helm gets it in `alerts`, and
    `grokkapitan` gets one summary task (skill `dispatch-escalation`), at most once per hour at HALF/FULL and
