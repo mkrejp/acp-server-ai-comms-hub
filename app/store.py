@@ -426,7 +426,16 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
                          AND (t.lease_owner=a.id OR (a.id='grokdocs' AND t.lease_owner=?))
                          AND t.lease_until>=?) AS leases,
                       (SELECT COUNT(*) FROM spawns s
-                       WHERE s.role=a.id AND s.status='pending') AS pending
+                       WHERE s.role=a.id AND s.status='pending') AS pending,
+                      (SELECT json_extract(t.metadata_json, '$.claudeSession.url') FROM tasks t
+                       WHERE t.to_agent=a.id AND json_extract(t.metadata_json, '$.claudeSession.url') IS NOT NULL
+                       ORDER BY t.created_at DESC LIMIT 1) AS last_session_url,
+                      (SELECT json_extract(t.metadata_json, '$.claudeSession.startedAt') FROM tasks t
+                       WHERE t.to_agent=a.id AND json_extract(t.metadata_json, '$.claudeSession.url') IS NOT NULL
+                       ORDER BY t.created_at DESC LIMIT 1) AS last_session_started,
+                      (SELECT t.id FROM tasks t
+                       WHERE t.to_agent=a.id AND json_extract(t.metadata_json, '$.claudeSession.url') IS NOT NULL
+                       ORDER BY t.created_at DESC LIMIT 1) AS last_session_task
                FROM agents a LEFT JOIN agent_pause_receipts r ON r.agent_id=a.id
                              LEFT JOIN agent_pause_times p ON p.agent_id=a.id
                WHERE a.id != 'admin' AND (? IS NULL OR a.id=?) ORDER BY a.id""",
@@ -455,6 +464,9 @@ def agent_pause_snapshot(agent: str | None = None) -> dict:
             "activeLeases": row["leases"], "pendingSpawns": row["pending"], "lastSeenAt": row["last_seen_at"],
             "commandVersion": row["command_version"],
             "ack": json.loads(row["receipt_json"]) if row["receipt_json"] else None,
+            # The last Claude session that the hub started for this agent (Helm shows a "Last run" link).
+            "lastSession": ({"url": row["last_session_url"], "startedAt": row["last_session_started"],
+                             "taskId": row["last_session_task"]} if row["last_session_url"] else None),
         } for row in rows],
     }
 
