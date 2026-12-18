@@ -10,6 +10,10 @@ from urllib.request import (HTTPRedirectHandler, Request, build_opener)
 from uuid import UUID
 
 AGENTS = {
+    "chatgptpersonalista": ("gpt-6.2-sol", "medium", "fleet-advice",
+        "Advise on the least expensive suitable model for the role, concise handoffs, and duplicate communication. "
+        "Flag evidence gaps and label free credit and eligibility unverified unless supplied sources prove them. "
+        "No context edits, privilege changes, provider account actions, or external messages."),
     "chatgptcoder": ("gpt-6.2-sol", "medium", "code-draft",
         "Draft a small benign code change and regression tests from supplied excerpts. No execution, repository access, security exploit code, merge, or deployment. Surface missing context."),
     "chatgptallpurpose": ("gpt-6-luna", "low", "general-help",
@@ -203,6 +207,16 @@ def process(agent, task):
                           "artifact_name":"helper-review","artifact_text":result})
     print(json.dumps({"event":"helper.completed","agent":agent,"task":task,"model":AGENTS[agent][0],"usage":usage}),flush=True)
     # Optional independent ACP send: fixed authorized recipient and fixed non-sensitive message.
+    if agent == "chatgptpersonalista" and os.environ.get("PERSONALISTA_BOARD_STATUS") == "1":
+        # Separate opt-in: one fixed shared destination, no user/model text and no wake fan-out.
+        try:
+            mcp(agent,"post_message",{"thread_id":"team-ai-resources-mgmt",
+                                     "message":"Fleet review completed. See the original authorized ACP task.",
+                                     "notify":False})
+        except Exception as e:
+            # The ACP result was already saved. Do not retry an uncertain post.
+            print(json.dumps({"event":"helper.board_status_uncertain","agent":agent,
+                              "task":task,"error":type(e).__name__}),flush=True)
     notify = os.environ.get("REPORT_TO_" + agent.upper(), "")
     if notify and notify in approvers() and notify != agent and re.fullmatch(r"[a-z][a-z0-9-]{1,47}",notify):
         mcp(agent,"a2a_send",{"to":notify,"skill":"status","text":"Helper review completed. See the original authorized task."})
