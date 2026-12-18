@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS pace_acks (
 """
 
 PACE_KEY = "fleet_pace"
+CAPS_KEY = "pace_caps_2026_12_18"  # marks the one-time change in _raise_old_caps
 
 
 class HubError(Exception):
@@ -233,11 +234,32 @@ def init() -> None:
     with connect() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
+    _raise_old_caps()
+    with connect() as conn:
         policy = _read_pace(conn)
         conn.executemany(
             'INSERT OR IGNORE INTO agent_pause_receipts(agent_id, command_version) VALUES (?, ?)',
             [(agent, policy["version"]) for agent in policy["levers"]["pausedAgents"] if policy["version"] > 0],
         )
+
+
+def _raise_old_caps() -> None:
+    """Once per database: give the stored speed the run caps of 18 Dec 2026. Same order, so the version stays."""
+    with tx() as conn:
+        if conn.execute("SELECT 1 FROM settings WHERE key=?", (CAPS_KEY,)).fetchone():
+            return
+        row = conn.execute("SELECT value_json FROM settings WHERE key=?", (PACE_KEY,)).fetchone()
+        try:
+            doc = json.loads(row["value_json"]) if row else None
+        except (ValueError, TypeError):
+            doc = None
+        levers = doc.get("levers") if isinstance(doc, dict) else None
+        raised = pace.raise_old_caps(levers) if isinstance(levers, dict) else None
+        if raised:
+            doc = {**doc, "levers": raised, "pace": pace.name_for(raised)}
+            conn.execute("UPDATE settings SET value_json=? WHERE key=?", (json.dumps(doc), PACE_KEY))
+        conn.execute("INSERT INTO settings(key, value_json, updated_at, updated_by) VALUES (?,?,?,?)",
+                     (CAPS_KEY, json.dumps({"raised": bool(raised)}), now(), "hub"))
 
 
 # --- settings (fleet pace and other runtime config) --------------------------
@@ -702,6 +724,24 @@ def lease_stale_seconds() -> int:
     return _env_int("HUB_LEASE_STALE_SECONDS", 900)
 
 
+def _hold_exempt(conn: sqlite3.Connection, policy: dict, t: sqlite3.Row) -> bool:
+    """At STOP / STAND BY: a task from Marek, or a handover / speed order from the hub for the officer in charge.
+
+    Only the recorded sender counts, not text an agent can set. Helm messages and card wakes have their own path."""
+    from . import card_wake, dispatch, handover, helm_wake
+    if pace.base_name(policy) not in dispatch.HOLD_LEVELS:
+        return False
+    if t["from_agent"] in dispatch.OWNER_SENDERS:
+        return t["skill"] not in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL)
+    return (t["from_agent"] == "hub" and t["skill"] in dispatch.HOLD_SKILLS
+            and t["to_agent"] in handover.officers_in_charge(conn))
+
+
+def hold_exempt(task_id: str) -> bool:
+    with connect() as conn:
+        return _hold_exempt(conn, _read_pace(conn), _load(conn, task_id))
+
+
 def reserve_spawn(
     role: str,
     task_id: str,
@@ -749,7 +789,8 @@ def reserve_spawn(
                 return None, "budget"
             max_per_hour = min(max_per_hour, levers.get("maxHour", max_per_hour))
             max_per_day = min(max_per_day, levers.get("maxDay", max_per_day))
-        if levers.get("spawn") is False:
+        if levers.get("spawn") is False and (
+                helm_wake or pace.base_name(policy) != "stop" or not _hold_exempt(conn, policy, _load(conn, task_id))):
             return None, "disabled"
         if _agent_dispatch_blocked(policy, role):
             return None, "paused"

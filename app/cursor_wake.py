@@ -233,7 +233,7 @@ def maybe_wake(task: dict) -> tuple[dict, str]:
             return task, "no_route"
         if (task.get("status") or {}).get("state") != store.SUBMITTED:
             return task, "not_ready"
-        if not _sender_may_wake(role, sender):
+        if not _sender_may_wake(role, sender) and not spawner.hold_exempt(task):
             return spawner._noted(task, "sender_not_allowed")
         if role in spawner.paused_roles() or target in spawner.paused_roles():
             return spawner._noted(task, "paused")

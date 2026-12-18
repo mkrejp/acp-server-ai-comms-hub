@@ -18,8 +18,8 @@ Ringing a position sets this whole column. `custom` is any hand-tuned mix (and a
 | Lever (in `/pace`) | Meaning | Stop | Stand By | Dev Slow | Slow | Half | Full |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `spawn` | Hub may start Claude runs | false | true | true | true | true | true |
-| `maxHour` | Max Claude runs / hour | 0 | 1 | 2 | 2 | 6 | 12 |
-| `maxDay` | Max Claude runs / day | 0 | 4 | 10 | 10 | 30 | 80 |
+| `maxHour` | Max Claude and Cursor runs / hour | 5* | 8 | 20 | 10 | 25 | 50 |
+| `maxDay` | Max Claude and Cursor runs / day | 10* | 20 | 50 | 25 | 100 | 200 |
 | `ingest` | RAG ingest concurrency | 0 | 1 | 1 | 1 | 1 | 2 |
 | `query` | Query embeddings provider | novita | novita | novita | novita | novita | fastembed |
 | `rerank` | Reader rerank on | false | false | false | false | true | true |
@@ -33,7 +33,14 @@ Ringing a position sets this whole column. `custom` is any hand-tuned mix (and a
 `min(pace, HUB_SPAWN_MAX_PER_HOUR / _PER_DAY)` (defaults 6 / 30). Ringing Half or Full can switch spawning *off* or
 tighten the caps, but never switch it on or lift a cap the operator set. To give Full real headroom, raise the env caps.
 
-`Stop` = reads only: no spawns, no ingest, no paid calls. Per-agent pause (`pausedAgents`) is independent of the
+The run caps were raised on 18 Dec 2026 (Marek). The hub gives a speed ordered before that the new numbers once, on its
+next start; hand-tuned levers stay as set. Production needs `HUB_SPAWN_MAX_PER_HOUR=50` and `HUB_SPAWN_MAX_PER_DAY=200`,
+otherwise the lower env value still limits Half and Full.
+
+\* At Stop `spawn` stays off. The caps serve only Marek's own tasks (`admin`, `helm`) and a `handover` or `speed-order`
+task from the hub for the officer in charge. Switching `spawn` off by hand (a `custom` pace) starts nothing at all.
+
+`Stop` = reads only: no other spawns, no ingest, no paid calls. Per-agent pause (`pausedAgents`) is independent of the
 pace step and is enforced for any pace.
 
 ## The contract — `GET /pace`
@@ -46,7 +53,7 @@ curl -s https://<hub-host>/pace -H "Authorization: Bearer $HUB_PACE_READ_KEY"
 {
   "pace": "half",
   "levers": {
-    "spawn": true, "maxHour": 6, "maxDay": 30,
+    "spawn": true, "maxHour": 25, "maxDay": 100,
     "ingest": 1, "query": "novita", "rerank": true, "chat": false, "figure": "off",
     "rateTokenPerMin": 60, "rateGlobalPerMin": 300,
     "pausedAgents": []

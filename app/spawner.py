@@ -79,9 +79,20 @@ def _pace_levers() -> dict:
     return levers if isinstance(levers, dict) else {}
 
 
+def _env_on() -> bool:
+    return os.environ.get("HUB_SPAWN_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+
+
 def enabled() -> bool:
-    env_on = os.environ.get("HUB_SPAWN_ENABLED", "").strip().lower() in {"1", "true", "yes"}
-    return env_on and _pace_levers().get("spawn") is not False
+    return _env_on() and _pace_levers().get("spawn") is not False
+
+
+def hold_exempt(task: dict) -> bool:
+    """Marek's own task or an order for the officer in charge, at STOP / STAND BY (``store.hold_exempt``)."""
+    try:
+        return _env_on() and store.hold_exempt(task["id"])
+    except Exception:  # an unreadable deck or order must not start a run
+        return False
 
 
 def _pace_int(lever: str, env_name: str, default: int) -> int:
@@ -209,7 +220,8 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
     not_ready) are persisted on ``metadata.hub.delivery``.
     """
     try:
-        if not enabled():
+        exempt = hold_exempt(task)
+        if not enabled() and not exempt:
             return task, "disabled"
         hub = (task.get("metadata") or {}).get("hub") or {}
         target, sender = hub.get("to"), hub.get("from")
@@ -219,7 +231,7 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
             return task, "no_route"
         if (task.get("status") or {}).get("state") != store.SUBMITTED:
             return task, "not_ready"
-        if sender not in allowed_senders(role):
+        if sender not in allowed_senders(role) and not exempt:
             return _noted(task, "sender_not_allowed")
         if role in paused_roles() or target in paused_roles():
             return _noted(task, "paused")

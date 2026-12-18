@@ -28,15 +28,19 @@ log = logging.getLogger("acp-hub")
 QUERY_CHOICES = ("novita", "fastembed")
 FIGURE_CHOICES = ("off", "novita")
 
+# STOP keeps ``spawn`` off; its caps only serve Marek's own tasks and the orders for the officer in charge
+# (``store.hold_exempt``). Levers with ``spawn`` switched off by hand are "custom" and start nothing at all.
 PRESETS: dict[str, dict[str, Any]] = {
-    "stop":    {"spawn": False, "maxHour": 0,  "maxDay": 0,  "ingest": 0, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 20,  "rateGlobalPerMin": 60},
-    "standby": {"spawn": True,  "maxHour": 1,  "maxDay": 4,  "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 30,  "rateGlobalPerMin": 120},
-    "dev_slow":{"devOnly": True, "spawn": True,  "maxHour": 2,  "maxDay": 10, "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 45,  "rateGlobalPerMin": 200},
-    "slow":    {"spawn": True,  "maxHour": 2,  "maxDay": 10, "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 45,  "rateGlobalPerMin": 200},
-    "half":    {"spawn": True,  "maxHour": 6,  "maxDay": 30, "ingest": 1, "query": "novita",    "rerank": True,  "chat": False, "figure": "off",    "rateTokenPerMin": 60,  "rateGlobalPerMin": 300},
-    "full":    {"spawn": True,  "maxHour": 12, "maxDay": 80, "ingest": 2, "query": "fastembed", "rerank": True,  "chat": True,  "figure": "novita", "rateTokenPerMin": 120, "rateGlobalPerMin": 600},
+    "stop":    {"spawn": False, "maxHour": 5,  "maxDay": 10,  "ingest": 0, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 20,  "rateGlobalPerMin": 60},
+    "standby": {"spawn": True,  "maxHour": 8,  "maxDay": 20,  "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 30,  "rateGlobalPerMin": 120},
+    "dev_slow":{"devOnly": True, "spawn": True,  "maxHour": 20, "maxDay": 50,  "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 45,  "rateGlobalPerMin": 200},
+    "slow":    {"spawn": True,  "maxHour": 10, "maxDay": 25,  "ingest": 1, "query": "novita",    "rerank": False, "chat": False, "figure": "off",    "rateTokenPerMin": 45,  "rateGlobalPerMin": 200},
+    "half":    {"spawn": True,  "maxHour": 25, "maxDay": 100, "ingest": 1, "query": "novita",    "rerank": True,  "chat": False, "figure": "off",    "rateTokenPerMin": 60,  "rateGlobalPerMin": 300},
+    "full":    {"spawn": True,  "maxHour": 50, "maxDay": 200, "ingest": 2, "query": "fastembed", "rerank": True,  "chat": True,  "figure": "novita", "rateTokenPerMin": 120, "rateGlobalPerMin": 600},
 }
 DEFAULT_PACE = "half"
+# Run caps (maxHour, maxDay) before Marek raised them on 18 Dec 2026; see ``raise_old_caps``.
+_OLD_CAPS = {"stop": (0, 0), "standby": (1, 4), "dev_slow": (2, 10), "slow": (2, 10), "half": (6, 30), "full": (12, 80)}
 
 _INT_LEVERS = {"maxHour": (0, 240), "maxDay": (0, 2000), "ingest": (0, 8),
                "rateTokenPerMin": (0, 100000), "rateGlobalPerMin": (0, 1000000)}
@@ -111,6 +115,18 @@ def base_name(policy: dict[str, Any]) -> str:
     if not isinstance(levers, dict):
         return policy.get("pace") or DEFAULT_PACE
     return name_for({**levers, "pausedAgents": []})
+
+
+def raise_old_caps(levers: dict[str, Any]) -> dict[str, Any] | None:
+    """The same order with today's run caps when ``levers`` is a preset with its caps from before 18 Dec 2026.
+
+    The store keeps the numbers of the last order, so without this the running speed would keep its old caps and
+    read "custom" until someone rings it again. None when nothing has to change (hand-tuned levers stay as set)."""
+    core = {k: v for k, v in levers.items() if k != "pausedAgents"}
+    for name, (hour, day) in _OLD_CAPS.items():
+        if core == {**PRESETS[name], "maxHour": hour, "maxDay": day}:
+            return {**levers, "maxHour": PRESETS[name]["maxHour"], "maxDay": PRESETS[name]["maxDay"]}
+    return None
 
 
 def base_given(levers_in: Any) -> set[str]:
