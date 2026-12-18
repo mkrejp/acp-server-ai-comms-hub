@@ -18,8 +18,8 @@ Ringing a position sets this whole column. `custom` is any hand-tuned mix (and a
 | Lever (in `/pace`) | Meaning | Stop | Stand By | Dev Slow | Slow | Half | Full |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `spawn` | Hub may start Claude runs | false | true | true | true | true | true |
-| `maxHour` | Max Claude and Cursor runs / hour | 0 | 1 | 10 | 10 | 25 | 50 |
-| `maxDay` | Max Claude and Cursor runs / day | 0 | 4 | 25 | 25 | 100 | 200 |
+| `maxHour` | Max Claude and Cursor runs / hour | 0 | 1 | 20 | 10 | 25 | 50 |
+| `maxDay` | Max Claude and Cursor runs / day | 0 | 4 | 50 | 25 | 100 | 200 |
 | `ingest` | RAG ingest concurrency | 0 | 1 | 1 | 1 | 1 | 2 |
 | `query` | Query embeddings provider | novita | novita | novita | novita | novita | fastembed |
 | `rerank` | Reader rerank on | false | false | false | false | true | true |

@@ -381,7 +381,7 @@ def test_roster_shows_when_an_agent_was_seen_worked_and_was_paused(c):
 def test_run_caps_per_speed():
     from app import pace
     assert {n: (p["maxHour"], p["maxDay"]) for n, p in pace.PRESETS.items()} == {
-        "stop": (0, 0), "standby": (1, 4), "dev_slow": (10, 25), "slow": (10, 25), "half": (25, 100), "full": (50, 200)}
+        "stop": (0, 0), "standby": (1, 4), "dev_slow": (20, 50), "slow": (10, 25), "half": (25, 100), "full": (50, 200)}
 
 
 def _store_raw(store, levers):
