@@ -34,6 +34,30 @@ class Tests(unittest.TestCase):
         self.assertFalse(w.allowed_pace({"level":"DEV SLOW"},"chatgptallpurpose"))
         self.assertTrue(w.allowed_pace({"level":"HALF"},"chatgptallpurpose"))
 
+    def test_personalista_status_is_opt_in_and_fixed(self):
+        agent = "chatgptpersonalista"
+        self.assertEqual(w.AGENTS[agent][:3], ("gpt-6.2-sol", "medium", "fleet-advice"))
+        for opt_in in ("0", "1"):
+            with self.subTest(opt_in=opt_in), patch.dict(os.environ, {"PERSONALISTA_BOARD_STATUS":opt_in, "DAILY_MODEL_CALLS_PER_HELPER":"2"}):
+                task = str(uuid4())
+                fixture = item(skill="fleet-advice", to=agent)
+                fixture["id"] = task
+                w.enqueue(agent, [task])
+                def mcp(a,n,args):
+                    self.assertEqual(a, agent)
+                    if n == "a2a_inbox": return {"paused":False,"inbox":[fixture]}
+                    if n == "fleet_speed_get": return {"level":"HALF"}
+                    return {}
+                with patch.object(w,"mcp",side_effect=mcp) as tool, patch.object(w,"run_model",return_value=("Do not post this.",{})):
+                    self.assertEqual(w.process(agent, task),"completed")
+                    posts = [c.args[2] for c in tool.call_args_list if c.args[1] == "post_message"]
+                    if opt_in == "0":
+                        self.assertEqual(posts, [])
+                    else:
+                        self.assertEqual(posts, [{"thread_id":"team-ai-resources-mgmt",
+                                                  "message":"Fleet review completed. See the original authorized ACP task.",
+                                                  "notify":False}])
+
     def test_wake_payloads(self):
         self.assertEqual(w.event_ids({"taskId":TASK}),[TASK])
         self.assertEqual(w.event_ids({"event":"dispatch_wake","task_ids":[TASK,TASK]}),[TASK])
