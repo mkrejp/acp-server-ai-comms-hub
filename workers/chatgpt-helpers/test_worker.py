@@ -24,6 +24,16 @@ class Tests(unittest.TestCase):
         self.addCleanup(p.stop)
         w.init()
 
+    def test_new_roles_individually_enabled_and_pace_limited(self):
+        self.assertEqual(w.AGENTS["chatgptcoder"][:3], ("gpt-6.2-sol", "medium", "code-draft"))
+        self.assertEqual(w.AGENTS["chatgptallpurpose"][:3], ("gpt-6-luna", "low", "general-help"))
+        with patch.dict(os.environ, {"RUNNER_ENABLED":"1","ENABLED_HELPERS":"chatgptcoder"}):
+            self.assertEqual(w.enabled_agents(), {"chatgptcoder"})
+        with patch.dict(os.environ, {"RUNNER_ENABLED":"1","ENABLED_HELPERS":"unknown"}):
+            with self.assertRaises(ValueError): w.enabled_agents()
+        self.assertFalse(w.allowed_pace({"level":"DEV SLOW"},"chatgptallpurpose"))
+        self.assertTrue(w.allowed_pace({"level":"HALF"},"chatgptallpurpose"))
+
     def test_wake_payloads(self):
         self.assertEqual(w.event_ids({"taskId":TASK}),[TASK])
         self.assertEqual(w.event_ids({"event":"dispatch_wake","task_ids":[TASK,TASK]}),[TASK])
