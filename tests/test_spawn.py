@@ -120,6 +120,31 @@ def test_budget(c, fires, env):
     assert len(fires) == 1
 
 
+def test_officers_may_wake_every_role(c, fires, env):
+    from app import spawner
+    assert send(c, "grokhf", "claude-ragw")["metadata"]["hub"]["spawn"] == "sender_not_allowed"
+    env.setenv("HUB_SPAWN_OFFICERS", "GrokHF, cursorofficer")
+    assert send(c, "grokhf", "claude-ragw")["metadata"]["hub"]["spawn"] == "spawned" and len(fires) == 1
+    assert spawner.allowed_senders("claude-ragw") == {"grokkapitan", "grokragloader", "grokhf", "cursorofficer"}
+    assert spawner.allowed_senders("claude-added-later") == {"grokhf", "cursorofficer"}
+    assert spawner.config_summary()["officers"] == ["cursorofficer", "grokhf"]
+
+
+def test_officers_do_not_bypass_the_run_cap(c, fires, env):
+    env.setenv("HUB_SPAWN_OFFICERS", "grokhf")
+    env.setenv("HUB_SPAWN_MAX_PER_HOUR", "0")
+    assert send(c, "grokhf", "claude-ragw")["metadata"]["hub"]["spawn"] == "budget" and fires == []
+
+
+def test_officers_unset_adds_nobody_and_keeps_inheritance(env):
+    from app import spawner
+    env.setenv("HUB_SPAWN_AGENTS", "claude-hook=grokkapitan")
+    env.setenv("HUB_SPAWN_WORKERS", "claude-hook=claude-dev")
+    assert spawner.allowed_senders("claude-dev") == {"grokkapitan"}
+    env.setenv("HUB_SPAWN_OFFICERS", "cursorofficer")  # an officer must not switch the inherited list off
+    assert spawner.allowed_senders("claude-dev") == {"grokkapitan", "cursorofficer"}
+
+
 def test_disabled_missing_token_and_bad_route(c, fires, env):
     env.setenv("HUB_SPAWN_ENABLED", "false")
     t = send(c, "grokkapitan", "claude-ragw")
