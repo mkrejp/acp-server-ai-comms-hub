@@ -90,6 +90,74 @@ def test_backoff_then_dead_letter_without_route(c, env):
     assert row["deadLetter"] == [t["id"]]
 
 
+def _capped_task(c, env):
+    """A task for claude-hook that arrives when the hourly run cap is used up by other roles' runs."""
+    from app import store
+    env.setenv("HUB_SPAWN_MAX_PER_HOUR", "1")
+    with store.tx() as conn:
+        conn.execute("INSERT INTO spawns(role, task_id, requested_by, status, created_at, updated_at) "
+                     "VALUES ('claude-dev','x','grokkapitan','ok',?,?)", (store.now(), store.now()))
+    t = send(c, "grokkapitan", "claude-hook")
+    assert t["metadata"]["hub"]["spawn"] == "budget"
+    return t
+
+
+def _delivery(task_id):
+    from app import store
+    with store.connect() as conn:
+        return dict(conn.execute("SELECT * FROM dispatch_deliveries WHERE task_id=?", (task_id,)).fetchone())
+
+
+def _free_the_cap():
+    from app import store
+    with store.tx() as conn:
+        conn.execute("UPDATE spawns SET created_at='2000-01-01T00:00:00.000000Z'")
+
+
+def test_run_cap_costs_no_attempt_and_wakes_when_a_slot_frees(c, env, fires):
+    from app import dispatch
+    t = _capped_task(c, env)
+    for minutes in (0, 4, 14, 42, 80, 120):              # past 4 tries and past the claim deadline
+        out = dispatch.tick(at(minutes))
+        assert out["deadLettered"] == []
+        assert {"agent": "claude-hook", "result": "no_route", "tasks": 1} in out["results"]
+    d = _delivery(t["id"])
+    assert (d["attempts"], d["phase"]) == (0, "pending") and fires == []
+    assert "claude-hook" not in [a["agent"] for a in dispatch.due(at(121))["agents"]]  # every 3 min, not every tick
+    row = next(a for a in dispatch.status()["agents"] if a["agent"] == "claude-hook")
+    assert (row["pending"], row["heldByCap"], row["deadLetter"]) == (1, 1, [])
+    assert "claude-hook" not in dispatch.status()["health"]  # a used-up cap is not a broken agent
+    _free_the_cap()
+    assert {"agent": "claude-hook", "result": "woke", "tasks": 1} in dispatch.tick(at(124))["results"]
+    assert len(fires) == 1 and _delivery(t["id"])["attempts"] == 1
+
+
+def test_run_cap_past_the_deadline_is_escalated_once_per_task(c, env, fires):
+    from app import dispatch, store
+    t = _capped_task(c, env)
+    assert dispatch.tick(at(0))["escalation"] is None
+    first = dispatch.tick(at(40))["escalation"]          # HALF/FULL claim deadline is 30 min, SLOW 90
+    first = first or dispatch.tick(at(95))["escalation"]
+    assert first
+    with store.connect() as conn:
+        meta = conn.execute("SELECT metadata_json FROM tasks WHERE id=?", (first,)).fetchone()[0]
+    assert t["id"] in meta
+    for minutes in (200, 400):                           # past the escalation rate limit, still held
+        assert dispatch.tick(at(minutes))["escalation"] is None
+    assert _delivery(t["id"])["phase"] == "pending"
+
+
+def test_run_cap_does_not_use_up_the_last_real_attempt(c, env, fires):
+    from app import dispatch, store
+    t = _capped_task(c, env)
+    dispatch.tick(at(0))
+    with store.tx() as conn:                             # three real failures before the cap filled up
+        conn.execute("UPDATE dispatch_deliveries SET attempts=3 WHERE task_id=?", (t["id"],))
+    assert dispatch.tick(at(100))["deadLettered"] == []
+    _free_the_cap()
+    assert {"agent": "claude-hook", "result": "woke", "tasks": 1} in dispatch.tick(at(104))["results"]
+
+
 def test_dry_run_wakes_nobody_and_does_not_spend_attempts(c, env, fires):
     env.setenv("HUB_DISPATCH_DRY_RUN", "true")
     from app import dispatch

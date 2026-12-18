@@ -70,6 +70,11 @@ CREATE TABLE IF NOT EXISTS idempotency (
 
 BACKOFF_MINUTES = (3, 9, 27)
 MAX_ATTEMPTS = 4
+# The spawner's run cap (maxHour/maxDay) refused the wake: nobody was tried, so it costs no attempt and the task
+# waits for a free slot. last_detail keeps the state; the second value means Kapitán was already told once.
+BUDGET = "budget"
+BUDGET_TOLD = "budget (escalated)"
+BUDGET_RETRY_MINUTES = 3
 SEEN_KEY = "dispatch_seen"
 HEALTH_KEY = "dispatch_health"
 ESCALATION_KEY = "dispatch_escalated"
@@ -421,7 +426,9 @@ def due(now: datetime | None = None, mark_seen: bool = True) -> dict:
                     later(created + deadline + timedelta(seconds=1))
                 continue
             attempts = d["attempts"] if d else 0
-            too_old = now - _parse(row["created_at"]) > deadline and attempts >= MAX_ATTEMPTS - 1
+            held_by_cap = d is not None and d["last_detail"] in (BUDGET, BUDGET_TOLD)
+            too_old = (now - _parse(row["created_at"]) > deadline and attempts >= MAX_ATTEMPTS - 1
+                       and not held_by_cap)
             if attempts >= MAX_ATTEMPTS or (too_old and d is not None and d["next_attempt_at"] and _parse(d["next_attempt_at"]) <= now):
                 conn.execute(
                     "UPDATE dispatch_deliveries SET phase='dead_letter', updated_at=? WHERE task_id=?", (ts, row["id"])
@@ -584,9 +591,11 @@ def report(agent: str, task_ids: list[str], result: str, detail: str = "", now: 
                 continue
             d = conn.execute("SELECT * FROM dispatch_deliveries WHERE task_id=?", (task_id,)).fetchone()
             attempts = d["attempts"] if d else 0
-            if result != "dry_run":
+            capped = result == "no_route" and detail == BUDGET
+            if result != "dry_run" and not capped:
                 attempts += 1
-            step = BACKOFF_MINUTES[min(max(attempts, 1), len(BACKOFF_MINUTES)) - 1]
+            step = BUDGET_RETRY_MINUTES if capped else BACKOFF_MINUTES[min(max(attempts, 1), len(BACKOFF_MINUTES)) - 1]
+            noted = BUDGET_TOLD if capped and d is not None and d["last_detail"] == BUDGET_TOLD else detail
             phase = "dead_letter" if attempts >= MAX_ATTEMPTS else "pending"
             conn.execute(
                 """INSERT INTO dispatch_deliveries(task_id, agent_id, attempts, phase, last_attempt_at,
@@ -595,7 +604,7 @@ def report(agent: str, task_ids: list[str], result: str, detail: str = "", now: 
                        last_attempt_at=excluded.last_attempt_at, next_attempt_at=excluded.next_attempt_at,
                        last_result=excluded.last_result, last_detail=excluded.last_detail,
                        updated_at=excluded.updated_at""",
-                (task_id, agent, attempts, phase, ts, _ts(now + timedelta(minutes=step)), result, detail, ts),
+                (task_id, agent, attempts, phase, ts, _ts(now + timedelta(minutes=step)), result, noted, ts),
             )
             out.append({"task": task_id, "attempts": attempts, "phase": phase})
         if result != "dry_run" and record_wake:
@@ -610,6 +619,24 @@ def report(agent: str, task_ids: list[str], result: str, detail: str = "", now: 
     log.info(json.dumps({"message": f"dispatch.report agent={agent} result={result} tasks={len(out)}",
                          "event": "dispatch.report", "agent": agent, "result": result, "tasks": len(out)}))
     return {"agent": agent, "result": result, "tasks": out}
+
+
+def _overdue_at_cap(conn, pace_name: str, now: datetime) -> list[dict]:
+    """Tasks the run cap has held past the claim deadline and nobody was told about yet, one item per agent."""
+    if dry_run() or pace_name in HOLD_LEVELS:
+        return []
+    cutoff = _ts(now - timedelta(minutes=CLAIM_DEADLINE.get(pace_name, 30)))
+    items: dict[str, dict] = {}
+    for r in conn.execute(
+        """SELECT d.task_id, t.to_agent FROM dispatch_deliveries d JOIN tasks t ON t.id=d.task_id
+            WHERE d.phase='pending' AND d.last_detail=? AND t.state=? AND t.gate IS NULL AND t.created_at<?
+            ORDER BY t.created_at""",
+        (BUDGET, store.SUBMITTED, cutoff),
+    ):
+        item = items.setdefault(r["to_agent"], {
+            "agent": r["to_agent"], "why": "čeká na volný limit spuštění, hub to zkouší dál", "tasks": []})
+        item["tasks"].append(r["task_id"])
+    return list(items.values())
 
 
 # --- waking a Claude role --------------------------------------------------------
@@ -655,7 +682,7 @@ def status() -> dict:
         seen = conn.execute("SELECT value_json FROM settings WHERE key=?", (SEEN_KEY,)).fetchone()
         rows = conn.execute(
             """SELECT t.id, t.to_agent, t.state, t.created_at, t.lease_until, d.attempts, d.phase, d.last_result,
-                      d.last_attempt_at,
+                      d.last_attempt_at, d.last_detail,
                       (SELECT role FROM messages m WHERE m.task_id=t.id ORDER BY seq DESC LIMIT 1) AS last_role
                  FROM tasks t LEFT JOIN dispatch_deliveries d ON d.task_id=t.id
                 WHERE t.state IN (?,?) AND t.gate IS NULL AND NOT (COALESCE(t.skill,'')='chat-link' AND t.from_agent='hub')""",
@@ -676,6 +703,7 @@ def status() -> dict:
     for r in rows:
         a = agents.setdefault(r["to_agent"], {"agent": r["to_agent"], "kind": kind_of(r["to_agent"]), "pending": 0,
                                                "routed": 0, "working": 0, "leaseExpired": 0, "deadLetter": [],
+                                               "heldByCap": 0,
                                                "oldestPendingAt": None, "lastResult": None})
         if r["state"] == store.WORKING:
             if r["lease_until"] and r["lease_until"] < ts:
@@ -689,6 +717,8 @@ def status() -> dict:
             a["routed"] += 1
         else:
             a["pending"] += 1
+            if r["last_detail"] in (BUDGET, BUDGET_TOLD):
+                a["heldByCap"] += 1
             if a["oldestPendingAt"] is None or r["created_at"] < a["oldestPendingAt"]:
                 a["oldestPendingAt"] = r["created_at"]
         if r["last_result"]:
@@ -1009,8 +1039,9 @@ def tick(now: datetime | None = None) -> dict:
     failures = [{"agent": d["agent"], "why": "buzení selhalo", "tasks": next(
         e["tasks"] for e in plan["agents"] if e["agent"] == d["agent"])} for d in done if d["result"] == "failed"]
     escalation = None
-    if plan["deadLettered"] or failures:
-        now_dt = now or datetime.now(timezone.utc)
+    with store.connect() as conn:
+        capped = _overdue_at_cap(conn, plan["pace"], now_dt)
+    if plan["deadLettered"] or failures or capped:
         with store.tx() as conn:
             dead_items = []
             for task_id in plan["deadLettered"]:
@@ -1019,7 +1050,12 @@ def tick(now: datetime | None = None) -> dict:
                     _set_health(conn, row["to_agent"], False, "dead_letter", [task_id], _ts(now_dt))
                     dead_items.append({"agent": row["to_agent"], "why": "nikdo nepřevzal (dead-letter)",
                                        "tasks": [task_id]})
-            escalation = _escalate(conn, plan["pace"], failures + dead_items, _ts(now_dt), now_dt)
+            items = (failures + dead_items + capped)[:20]  # _escalate reports at most 20
+            escalation = _escalate(conn, plan["pace"], items, _ts(now_dt), now_dt)
+            if escalation:
+                for task_id in [t for i in capped if i in items for t in i["tasks"]]:
+                    conn.execute("UPDATE dispatch_deliveries SET last_detail=? WHERE task_id=? AND last_detail=?",
+                                 (BUDGET_TOLD, task_id, BUDGET))
     if done or plan["deadLettered"]:
         summary = " ".join(f"{d['agent']}:{d['result']}x{d['tasks']}" for d in done) or "-"
         log.info(json.dumps({"message": f"dispatch.tick dryRun={dry_run()} pace={plan['pace']} "
