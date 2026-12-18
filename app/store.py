@@ -724,6 +724,24 @@ def lease_stale_seconds() -> int:
     return _env_int("HUB_LEASE_STALE_SECONDS", 900)
 
 
+def _hold_exempt(conn: sqlite3.Connection, policy: dict, t: sqlite3.Row) -> bool:
+    """At STOP / STAND BY: a task from Marek, or a handover / speed order from the hub for the officer in charge.
+
+    Only the recorded sender counts, not text an agent can set. Helm messages and card wakes have their own path."""
+    from . import card_wake, dispatch, handover, helm_wake
+    if pace.base_name(policy) not in dispatch.HOLD_LEVELS:
+        return False
+    if t["from_agent"] in dispatch.OWNER_SENDERS:
+        return t["skill"] not in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL)
+    return (t["from_agent"] == "hub" and t["skill"] in dispatch.HOLD_SKILLS
+            and t["to_agent"] in handover.officers_in_charge(conn))
+
+
+def hold_exempt(task_id: str) -> bool:
+    with connect() as conn:
+        return _hold_exempt(conn, _read_pace(conn), _load(conn, task_id))
+
+
 def reserve_spawn(
     role: str,
     task_id: str,
@@ -771,7 +789,8 @@ def reserve_spawn(
                 return None, "budget"
             max_per_hour = min(max_per_hour, levers.get("maxHour", max_per_hour))
             max_per_day = min(max_per_day, levers.get("maxDay", max_per_day))
-        if levers.get("spawn") is False:
+        if levers.get("spawn") is False and (
+                helm_wake or pace.base_name(policy) != "stop" or not _hold_exempt(conn, policy, _load(conn, task_id))):
             return None, "disabled"
         if _agent_dispatch_blocked(policy, role):
             return None, "paused"

@@ -322,7 +322,8 @@ def hold_wakeable(policy: dict, agent: str) -> bool:
     kind = kind_of(agent)
     if kind in ("spawner", "cursor"):
         lv = policy["levers"]
-        return lv.get("spawn") is not False and lv.get("maxHour", 1) > 0 and lv.get("maxDay", 1) > 0
+        runs = lv.get("spawn") is not False or pace.base_name(policy) == "stop"     # STOP: only store.hold_exempt tasks
+        return runs and lv.get("maxHour", 1) > 0 and lv.get("maxDay", 1) > 0
     return kind == "gateway"
 
 

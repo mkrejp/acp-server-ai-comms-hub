@@ -586,7 +586,8 @@ def test_limits_follow_own_caps_above_dev_slow_and_pace_below_it(monkeypatch):
     monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "6")
     assert coord.limits({"maxHour": 10, "maxDay": 25}) == (6, 30)      # Dev Slow / Slow
     assert coord.limits({"maxHour": 50, "maxDay": 200}) == (6, 30)     # Full: own caps still the ceiling
-    assert coord.limits({"maxHour": 1, "maxDay": 4}) == (1, 4)        # Stand By stays tight
+    assert coord.limits({"maxHour": 8, "maxDay": 20}) == (6, 20)      # Stand By still bounds it
+    assert coord.limits({"maxHour": 1, "maxDay": 4}) == (1, 4)
     assert coord.limits({"maxHour": 0, "maxDay": 0}) == (0, 0)        # Stop
     monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "999")
     assert coord.hour_cap() == coord.HARD_HOUR_CAP
@@ -611,7 +612,7 @@ def test_hourly_cap_is_independent_of_the_pace_hour_lever(coord_client, monkeypa
 def test_stand_by_and_stop_still_bound_the_coordinator(coord_client, monkeypatch):
     c = coord_client
     monkeypatch.setenv("HUB_BOARDING_HOUR_CAP", "6")
-    assert c.post("/admin/pace", json={"pace": "standby"}, headers=H(ADMIN)).status_code == 200  # 1 per hour
+    assert c.post("/admin/pace", json={"pace": "standby", "levers": {"maxHour": 1}}, headers=H(ADMIN)).status_code == 200
     assert ask(c)["metadata"]["hub"]["boarding"] == "reserved"
     assert ask(c)["metadata"]["hub"]["boarding"] == "budget"
     assert c.post("/admin/pace", json={"pace": "stop"}, headers=H(ADMIN)).status_code == 200

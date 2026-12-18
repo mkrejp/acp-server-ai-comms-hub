@@ -103,8 +103,7 @@ def test_spawner_prefers_pace_then_env(env):
     assert spawner.max_per_hour() == 6            # from env
     store.set_pace(pace.validate({"pace": "stop"}, by="marek"), "marek")
     assert spawner.enabled() is False             # pace may tighten
-    assert spawner.max_per_hour() == 0
-    assert spawner.max_per_day() == 0
+    assert spawner.max_per_hour() == 5 and spawner.max_per_day() == 10   # for hold-exempt tasks only
     store.set_pace(pace.validate({"levers": {"maxHour": 3}}, by="marek"), "marek")
     assert spawner.max_per_hour() == 3            # tighter than env 6
     assert spawner.enabled() is True              # this doc has no spawn:false (validated without `previous`)
@@ -381,7 +380,7 @@ def test_roster_shows_when_an_agent_was_seen_worked_and_was_paused(c):
 def test_run_caps_per_speed():
     from app import pace
     assert {n: (p["maxHour"], p["maxDay"]) for n, p in pace.PRESETS.items()} == {
-        "stop": (0, 0), "standby": (1, 4), "dev_slow": (20, 50), "slow": (10, 25), "half": (25, 100), "full": (50, 200)}
+        "stop": (5, 10), "standby": (8, 20), "dev_slow": (20, 50), "slow": (10, 25), "half": (25, 100), "full": (50, 200)}
 
 
 def _store_raw(store, levers):
@@ -391,7 +390,7 @@ def _store_raw(store, levers):
         conn.execute("DELETE FROM settings WHERE key=?", (store.CAPS_KEY,))
 
 
-@pytest.mark.parametrize("name,old", [("slow", (2, 10)), ("dev_slow", (2, 10)), ("half", (6, 30)), ("full", (12, 80))])
+@pytest.mark.parametrize("name,old", [("stop", (0, 0)), ("standby", (1, 4)), ("slow", (2, 10)), ("dev_slow", (2, 10)), ("half", (6, 30)), ("full", (12, 80))])
 def test_a_speed_stored_with_the_old_caps_gets_the_new_ones_once(env, name, old):
     from app import pace, store
     store.init()

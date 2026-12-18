@@ -59,7 +59,7 @@ DEFAULT_DAY_CAP, HARD_DAY_CAP = 10, 30
 DEFAULT_HOUR_CAP, HARD_HOUR_CAP = 6, 30
 # At or above Dev Slow's levers the coordinator's own caps govern; below them (Stand By) the pace's tighter
 # limits still apply, and at Stop (0) nothing runs.
-PACE_FLOOR_HOUR, PACE_FLOOR_DAY = 2, 10
+PACE_FLOOR_HOUR, PACE_FLOOR_DAY = 10, 25
 PLAN_TTL_SECONDS = 24 * 3600
 LEASE_SECONDS = 300
 MAX_STEPS = 20

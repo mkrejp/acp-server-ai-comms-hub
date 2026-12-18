@@ -513,10 +513,12 @@ def test_nobody_confirmed_at_stop_tries_one_agent_at_a_time_then_escalates_once(
 
 def test_a_claude_role_whose_spawner_is_blocked_at_stop_is_skipped_in_the_chain(c, env):
     env.setenv("HUB_STANDINS", "grokkapitan=fleetclaude,cursorofficer")
+    from app import pace
+    env.setitem(pace.PRESETS["stop"], "maxHour", 0)
     order(c, "stop")
     seen("fleetclaude", 1), seen("cursorofficer", 1)
     sync(6)
-    assert ho()["inCharge"] == "cursorofficer"                                     # fleetclaude: spawn lever is off at STOP
+    assert ho()["inCharge"] == "cursorofficer"                                     # fleetclaude: no run may start at all
     order(c, "standby")                                                            # at STAND BY the levers allow runs
     seen("fleetclaude", 20), seen("cursorofficer", 20)
     from app import store
