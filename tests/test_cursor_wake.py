@@ -158,3 +158,54 @@ def test_direct_send_to_cursor_does_not_retarget_to_claude(
     task = send(c, "grokkapitan", "curcoderalpha", "write vault runbook v3.2")
     assert task["metadata"]["hub"]["to"] == "curcoderalpha"
     assert cursor_posts and cursor_posts[0]["path"] == "/agents"
+
+
+def test_prompt_uses_display_name_not_hardcoded_coder_alpha(
+    c: TestClient, cursor_posts: list[dict[str, Any]]
+) -> None:
+    """Each Cursor identity gets its own wake prompt (displayName, own as_role)."""
+    send(c, "grokkapitan", "curcoderalpha", "write vault runbook v3.2")
+    text = cursor_posts[0]["body"]["prompt"]["text"]
+    assert "as_role=curcoderalpha" in text
+    assert "You are curcoderalpha" in text
+    assert "do not claim work for other Cursor ids" in text
+
+
+def test_officer_inbox_wakes_via_cursor_api(
+    c: TestClient, cursor_posts: list[dict[str, Any]], env: pytest.MonkeyPatch
+) -> None:
+    """A Cursor officer (kind=agen, not in the developer pool) still gets a hub wake."""
+    env.setenv(
+        "HUB_KNOWN_AGENTS",
+        "fleetclaude:claude, claude-hook:claude, claude-dev:claude, "
+        "curcoderalpha:cursor, cursorofficer:agen, grokkapitan:grok, grokragloader:grok",
+    )
+    from app import store
+    store.ensure_agent("cursorofficer", "agen")
+    task = send(c, "grokkapitan", "cursorofficer", "coordinate the F2 runbook")
+    assert task["metadata"]["hub"]["to"] == "cursorofficer"
+    assert task["metadata"]["hub"]["spawn"] == "spawned"
+    assert cursor_posts and cursor_posts[0]["path"] == "/agents"
+    text = cursor_posts[0]["body"]["prompt"]["text"]
+    assert "as_role=cursorofficer" in text
+    assert "curcoderalpha" not in text.split("\n")[0]
+
+
+def test_last_seen_stamps_the_role_not_the_mcp_token(
+    c: TestClient, env: pytest.MonkeyPatch
+) -> None:
+    """Inbox polls and claims update the acted-as role, not the gateway token id."""
+    from app import store
+    env.setenv("HUB_AGENT_DELEGATES", "fleetclaude=claude-*")
+    store.ensure_agent("claude-dev", "claude")
+    assert store.get_agent("fleetclaude")["lastSeenAt"] is None
+    assert store.get_agent("claude-dev")["lastSeenAt"] is None
+    c.get("/mailbox", headers=G("fleetclaude", "claude-dev"))
+    assert store.get_agent("fleetclaude")["lastSeenAt"] is None
+    seen = store.get_agent("claude-dev")["lastSeenAt"]
+    assert seen
+    task = send(c, "grokkapitan", "claude-dev", "Who owns the vault PR?", skill="status")
+    c.post(f"/tasks/{task['id']}/claim", headers=G("fleetclaude", "claude-dev"))
+    after = store.get_agent("claude-dev")["lastSeenAt"]
+    assert after and after >= seen
+    assert store.get_agent("fleetclaude")["lastSeenAt"] is None

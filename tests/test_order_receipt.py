@@ -20,7 +20,8 @@ def env(tmp_path, monkeypatch):
                  "HUB_DECKS_ENABLED": "true", "HUB_DECK_HANDOVER": "true", "HUB_ORDER_RECEIPT": "on",
                  "HUB_STANDINS": "grokkapitan=gptagent,cursorofficer", "PUBLIC_BASE_URL": "https://hub.example",
                  "HUB_DISPATCH_ENABLED": "true", "HUB_DISPATCH_LOOP": "false", "HUB_DISPATCH_DRY_RUN": "false",
-                 "HUB_DISPATCH_WAKE_TARGETS": "claude-*=spawner; fleetclaude=spawner; *=gateway"}.items():
+                 "HUB_DISPATCH_WAKE_TARGETS": "claude-*=spawner; fleetclaude=spawner; *=gateway",
+                 "HUB_CHARGE_RETURN_MINUTES": "0"}.items():
         monkeypatch.setenv(k, v)
     for k in ("HUB_ORDER_RECEIPT_MINUTES", "HUB_ORDER_WAKE_GRACE_MINUTES", "HUB_DECK_HANDOVER_SWIFT",
               "HUB_DECK_HANDOVER_SLOW_MINUTES", "HUB_ESCALATE_TO"):

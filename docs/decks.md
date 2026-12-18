@@ -143,7 +143,7 @@ agent in its `HUB_STANDINS` list.
 - `HUB_DECK_MATE_COVER=true` (needs `HUB_RANKS_ENABLED=true`): the deck's mate may take the charge too, always **after**
   everybody in `HUB_STANDINS`, which is explicit configuration. It holds for a pause and for a missing order receipt. Only
   the charge moves: tasks are still handed over by `HUB_STANDINS` alone, and nobody stands in for RAGloader as RAG writer.
-- `HUB_CHARGE_RETURN_MINUTES` (default 0 = return at once; an invalid value is 0; at most 1440) stops the charge from
+- `HUB_CHARGE_RETURN_MINUTES` (default **120** = two hours; unset uses 120; empty or invalid is 0 = return at once; at most 1440) stops the charge from
   flapping when an agent is paused and resumed again and again. While a stand-in holds the charge, it returns only when
   the original agent has been un-paused for that many minutes without a break. The clock is stored in the handover record
   (`originFreeSince`), so it survives a restart; a new pause resets it. The dispatch tick evaluates it, so it needs

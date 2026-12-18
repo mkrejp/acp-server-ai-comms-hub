@@ -196,13 +196,40 @@ def classify(skill: str | None, text: str = "") -> str:
     return "worker"
 
 
-def wake_kind(agent_id: str) -> str:
-    """How the hub starts this developer: ``cursor`` or ``spawner``."""
-    spec = developer_spec(agent_id)
+_NOT_CURSOR_KINDS = frozenset({"grok", "claude", "chatgpt", "codex", "gemini", "service"})
+
+
+def extra_cursor_agents() -> set[str]:
+    """Ids in ``HUB_CURSOR_AGENTS`` (comma/space), always treated as Cursor regardless of kind."""
+    raw = os.environ.get("HUB_CURSOR_AGENTS", "")
+    return {p.strip().lower() for p in re.split(r"[,;\s]+", raw) if p.strip() and _AGENT_ID.match(p.strip().lower())}
+
+
+def is_cursor_agent(agent_id: str) -> bool:
+    """True for an onboarded Cursor identity that the hub should launch via the Cursor API.
+
+    ``kind=cursor`` always qualifies. Ids that start with ``cursor`` also qualify unless the
+    registry already gave them a non-Cursor kind (tests seed ``cursorofficer:grok``). Truncated
+    kinds such as ``agen`` still match. Extra ids: ``HUB_CURSOR_AGENTS``.
+    """
+    ident = (agent_id or "").strip().lower()
+    if not ident or not _AGENT_ID.match(ident):
+        return False
+    if ident in extra_cursor_agents():
+        return True
+    spec = developer_spec(ident)
     if spec and spec.kind == "cursor":
-        return "cursor"
-    agent = store.get_agent(agent_id)
-    if agent and (agent.get("kind") or "") == "cursor":
+        return True
+    agent = store.get_agent(ident)
+    kind = (agent.get("kind") or "") if agent else ""
+    if kind == "cursor":
+        return True
+    return ident.startswith("cursor") and kind not in _NOT_CURSOR_KINDS
+
+
+def wake_kind(agent_id: str) -> str:
+    """How the hub starts this agent: ``cursor`` or ``spawner``."""
+    if is_cursor_agent(agent_id):
         return "cursor"
     return "spawner"
 

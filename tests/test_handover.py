@@ -19,7 +19,8 @@ def H(key):
 def env(tmp_path, monkeypatch):
     for k, v in {"HUB_DB_PATH": str(tmp_path / "hub.sqlite3"), "HUB_ADMIN_KEY": ADMIN, "HUB_KNOWN_AGENTS": AGENTS,
                  "HUB_DECKS_ENABLED": "true", "HUB_DECK_HANDOVER": "true", "PUBLIC_BASE_URL": "https://hub.example",
-                 "HUB_STANDINS": "grokkapitan=gptagent,grokdocs; grokcontrolapps=grokrailway"}.items():
+                 "HUB_STANDINS": "grokkapitan=gptagent,grokdocs; grokcontrolapps=grokrailway",
+                 "HUB_CHARGE_RETURN_MINUTES": "0"}.items():
         monkeypatch.setenv(k, v)
     for k in ("HUB_DECK_HANDOVER_SWIFT", "HUB_DECK_HANDOVER_SLOW_MINUTES"):
         monkeypatch.delenv(k, raising=False)

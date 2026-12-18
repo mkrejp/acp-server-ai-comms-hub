@@ -574,16 +574,42 @@ def upsert_agent(
 
 
 def ensure_agent(agent_id: str, kind: str = "agent") -> None:
-    """Register an agent named by the trusted MCP gateway on first use (no key issued)."""
+    """Register an agent named by the trusted MCP gateway on first use (no key issued).
+
+    Does not stamp ``last_seen_at``: inbox polls are not work. Claim and worker
+    updates call :func:`note_activity` for the role that acted.
+    """
     with connect() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO agents(id, display_name, kind, created_at) VALUES (?,?,?,?)",
             (agent_id, agent_id, kind, now()),
         )
         created = conn.execute("SELECT changes()").fetchone()[0]
-        conn.execute("UPDATE agents SET last_seen_at=? WHERE id=?", (now(), agent_id))
+        _repair_truncated_kind(conn, agent_id, kind)
     if created:
         _chat_link()
+
+
+def _repair_truncated_kind(conn: sqlite3.Connection, agent_id: str, kind: str) -> None:
+    """Fix ``agen`` (truncated ``agent``) when the gateway now sends a real kind."""
+    if not kind or kind == "agent" or len(kind) > 16:
+        return
+    row = conn.execute("SELECT kind FROM agents WHERE id=?", (agent_id,)).fetchone()
+    if row and row["kind"] in ("agen",) and kind != row["kind"]:
+        conn.execute("UPDATE agents SET kind=? WHERE id=?", (kind, agent_id))
+
+
+def note_activity(conn: sqlite3.Connection, agent_id: str) -> None:
+    """Stamp ``last_seen_at`` on the identity that actually acted (role, not MCP token)."""
+    if not agent_id or agent_id in ("admin", "hub"):
+        return
+    conn.execute("UPDATE agents SET last_seen_at=? WHERE id=?", (now(), agent_id))
+
+
+def touch_last_seen(agent_id: str) -> None:
+    """Stamp ``last_seen_at`` outside an existing transaction (gateway caller)."""
+    with connect() as conn:
+        note_activity(conn, agent_id)
 
 
 def register_secretario_worker(agent_id: str, display_name: str) -> None:
@@ -1264,6 +1290,7 @@ def claim(task_id: str, caller: str, lease_seconds: int) -> dict:
         if session_url:
             payload["sessionUrl"] = session_url
         _event(conn, task_id, caller, "claimed", payload)
+        note_activity(conn, caller)
         meta = json.loads(_load(conn, task_id)["metadata_json"])
         _merge_delivery(meta, claimedBy=caller, claimedAt=ts, sessionUrl=session_url)
         conn.execute("UPDATE tasks SET metadata_json=? WHERE id=?", (json.dumps(meta), task_id))
@@ -1455,6 +1482,8 @@ def post_event(
             "update",
             {"state": new_state, "gate": new_gate, "message": bool(message), "artifact": bool(artifact)},
         )
+        if caller == t["to_agent"]:
+            note_activity(conn, caller)
         _handover("sync", conn)
         return _task_dict(conn, _load(conn, task_id))
 

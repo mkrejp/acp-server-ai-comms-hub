@@ -53,11 +53,12 @@ with `as_role="claude-hook"`, tasks to `fleetclaude` without `as_role`.
      live). Claim, answer in `a2a_update` `state="completed"`, citing what you read.
    - **Development or any other real work** (docs, runbooks, code, reviews, "existing chat vs new run" leftovers).
      Pick a developer yourself; never ask Marek which chat or which agent:
-     1. `GET /developers` (or `a2a_agents` and keep ids that look like the pool). Prefer the first
+     1. `a2a_developers` (hub `GET /developers`) or `a2a_agents` and keep ids that look like the pool. Prefer the first
         **wakeable and not busy** row (cheapest: `claude-dev` before `curcoderalpha`). Honour
         `metadata.assignTo` / `metadata.developer` when the sender named one. Match `skills` / `repos`
         when the list has them.
      2. `a2a_send(to=<that id>, context_id=<same>, skill="dev", text=<original + "Forwarded by HookClaudius from task <id>">)`.
+        Senders may also pass `assignTo` and `repo` on `a2a_send` to `fleetclaude`.
      3. If that send fails (unknown agent) or the hub later shows `delivery.status=unclaimed`, try the
         **next** wakeable id from the same list. The hub also does this fallback on GetTask.
      4. If nobody in the pool is registered, complete `state="failed"` with
