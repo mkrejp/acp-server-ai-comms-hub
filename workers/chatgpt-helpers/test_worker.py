@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -69,6 +70,37 @@ class Tests(unittest.TestCase):
         self.assertIsNotNone(w.select_task(agent, TASK, {"paused":False,"inbox":[t]}))
         t["history"][0]["parts"][0]["text"] = "Client record or invoice"
         self.assertIsNone(w.source_text(t, "admin"))
+
+    def test_casebook_loads_only_requested_current_notes_for_securitywatch(self):
+        records = [
+            {"id":"revision-one","state":"fixed","review_by":"2099-01-01","approved_summary":"Approved fix summary."},
+            {"id":"unrelated","state":"open","review_by":"2099-01-01","approved_summary":"Excluded other note."},
+            {"id":"expired","state":"exception","review_by":"2000-01-01","approved_summary":"No longer approved."},
+        ]
+        src = "casebook: revision-one\nPublic current evidence."
+        with patch.dict(os.environ, {"SECURITY_CASEBOOK_JSON":json.dumps(records)}):
+            result = w.security_context(B,src)
+            self.assertIn("Approved fix summary.",result)
+            self.assertIn("Public current evidence.",result)
+            self.assertNotIn("Excluded other note.",result)
+            self.assertNotIn("No longer approved.",result)
+            self.assertEqual(w.security_context(A,src),src)
+            self.assertEqual(w.security_context(B,"Public current evidence."),"Public current evidence.")
+            for selector in ("expired","missing","revision-one,revision-one","revision-one,unrelated,expired","../../private"):
+                self.assertIsNone(w.security_context(B, "casebook: "+selector+"\nPublic current evidence."))
+        with patch.dict(os.environ, {"SECURITY_CASEBOOK_JSON":"not json"}):
+            self.assertIsNone(w.security_context(B,src))
+
+    def test_casebook_missing_or_private_task_spends_no_model_call(self):
+        fixture = item(skill="defensive-review", to=B)
+        for tag in ("[public-source]\n", ""):
+            fixture["history"][0]["parts"][0]["text"] = tag + "casebook: missing\nCurrent evidence."
+            with patch.dict(os.environ, {"SECURITY_CASEBOOK_JSON":"[]"}):
+                with patch.object(w,"mcp",side_effect=[{"paused":False,"inbox":[fixture]},{"level":"HALF"}]) as mcp, patch.object(w,"reserve") as reserve, patch.object(w,"run_model") as model:
+                    self.assertEqual(w.process(B,TASK),"held")
+                    reserve.assert_not_called()
+                    model.assert_not_called()
+                    self.assertEqual([x.args[1] for x in mcp.call_args_list], ["a2a_inbox","fleet_speed_get"])
 
     def test_wake_payloads(self):
         self.assertEqual(w.event_ids({"taskId":TASK}),[TASK])
