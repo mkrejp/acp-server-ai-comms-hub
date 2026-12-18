@@ -6,6 +6,7 @@ Configuration (all optional; nothing happens unless a role has a route and a tok
     HUB_SPAWN_ROUTES=claude-ragw=https://api.anthropic.com/v1/claude_code/routines/trig_.../fire
     HUB_SPAWN_TOKEN_CLAUDE_RAGW=<bearer token from the scheduled task's API trigger>
     HUB_SPAWN_AGENTS=claude-ragw=grokkapitan,grokragloader,grokcontent
+    HUB_SPAWN_OFFICERS=grokkapitan,claude-firstofficer,cursorofficer,claude-keysmate,groksecwatch
     HUB_SPAWN_MAX_PER_HOUR=6        HUB_SPAWN_MAX_PER_DAY=30
     HUB_SPAWN_ACTIVE_WINDOW_SECONDS=600
     HUB_SPAWN_UNCLAIMED_SECONDS=180
@@ -130,8 +131,19 @@ def _own_senders(role: str) -> set[str]:
     return {a.strip().lower() for a in raw.replace(" ", ",").split(",") if a.strip()}
 
 
+def officers() -> set[str]:
+    """Senders who may wake every Claude and Cursor role, also one added later (Marek, 18 Dec 2026)."""
+    raw = os.environ.get("HUB_SPAWN_OFFICERS", "")
+    return {a.strip().lower() for a in re.split(r"[,;\s]+", raw) if a.strip()}
+
+
 def allowed_senders(role: str) -> set[str]:
-    """Who may cause a spawn for ``role``. An unset worker inherits the intake role's senders."""
+    """Who may cause a spawn for ``role``: the role's own list plus the officers."""
+    return _role_senders(role) | officers()
+
+
+def _role_senders(role: str) -> set[str]:
+    """The role's own list. An unset worker inherits the intake role's senders."""
     own = _own_senders(role)
     if own:
         return own
@@ -152,6 +164,7 @@ def config_summary() -> dict:
     r = routes()
     return {
         "enabled": enabled(),
+        "officers": sorted(officers()),
         "roles": {role: {"token": bool(os.environ.get(token_env_name(role))), "senders": sorted(allowed_senders(role))} for role in r},
         "aliases": aliases(),
         "workers": routing.workers(),
