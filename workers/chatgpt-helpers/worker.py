@@ -14,6 +14,10 @@ AGENTS = {
         "Advise on the least expensive suitable model for the role, concise handoffs, and duplicate communication. "
         "Flag evidence gaps and label free credit and eligibility unverified unless supplied sources prove them. "
         "No context edits, privilege changes, provider account actions, or external messages."),
+    "chatgptmarketer": ("gpt-6.2-sol", "medium", "marketing-plan",
+        "Draft marketing costs, tier pricing assumptions, client pipeline and revenue scenarios using approved public aggregates only. "
+        "Separate booked actuals from forecasts. Mark unknown costs or demand assumptions. "
+        "No final price quotes, billing, campaign spend, CRM updates, or client contact."),
     "chatgptcoder": ("gpt-6.2-sol", "medium", "code-draft",
         "Draft a small benign code change and regression tests from supplied excerpts. No execution, repository access, security exploit code, merge, or deployment. Surface missing context."),
     "chatgptallpurpose": ("gpt-6-luna", "low", "general-help",
@@ -84,7 +88,7 @@ def allowed_pace(doc, agent=None):
     if not isinstance(doc, dict) or not isinstance(doc.get("level"), str):
         return False
     level = doc["level"].upper().replace("_", " ")
-    return level in ALLOWED_PACES and not (level == "DEV SLOW" and agent == "chatgptallpurpose")
+    return level in ALLOWED_PACES and not (level == "DEV SLOW" and agent in {"chatgptallpurpose","chatgptmarketer"})
 
 def enabled_agents():
     if os.environ.get("RUNNER_ENABLED") != "1":
