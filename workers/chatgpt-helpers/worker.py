@@ -128,12 +128,14 @@ def take():
 
 def reserve(agent, task):
     now = int(time.time())
-    cap = min(max(int(os.environ.get("DAILY_MODEL_CALLS_PER_HELPER", "1")), 0), 5)
+    fleet_cap = min(max(int(os.environ.get("FLEET_DAILY_MODEL_CALLS", "25")), 0), 25)
+    helper_cap = min(max(int(os.environ.get("DAILY_MODEL_CALLS_PER_HELPER", str(fleet_cap))), 0), fleet_cap)
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
-        count = c.execute("SELECT COUNT(*) FROM jobs WHERE agent=? AND reserved>=?",
-                          (agent,now-86400)).fetchone()[0]
-        if count >= cap:
+        fleet_count, helper_count = c.execute(
+            "SELECT COUNT(*), COUNT(CASE WHEN agent=? THEN 1 END) FROM jobs WHERE reserved>?",
+            (agent,now-86400)).fetchone()
+        if fleet_count >= fleet_cap or helper_count >= helper_cap:
             return False
         return c.execute("UPDATE jobs SET reserved=? WHERE agent=? AND task=? AND reserved IS NULL",
                          (now,agent,task)).rowcount == 1
