@@ -19,7 +19,7 @@ class Tests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         p = patch.dict(os.environ, {"STATE_FILE":self.temp.name+"/state.sqlite",
-             "DAILY_MODEL_CALLS_PER_HELPER":"1","ALLOWED_TASK_SENDERS":"admin"})
+             "FLEET_DAILY_MODEL_CALLS":"25","DAILY_MODEL_CALLS_PER_HELPER":"1","ALLOWED_TASK_SENDERS":"admin"})
         p.start()
         self.addCleanup(p.stop)
         w.init()
@@ -90,6 +90,33 @@ class Tests(unittest.TestCase):
         self.assertTrue(w.reserve(A,TASK)); self.assertFalse(w.reserve(A,t2))
         w.init()
         self.assertFalse(w.reserve(A,t2)); self.assertTrue(w.reserve(B,TASK))
+
+    def test_fleet_cap_is_shared_and_26th_call_waits_for_window(self):
+        names = list(w.AGENTS)
+        with patch.dict(os.environ, {"FLEET_DAILY_MODEL_CALLS":"25","DAILY_MODEL_CALLS_PER_HELPER":"25"}):
+            with patch.object(w.time, "time", return_value=200000):
+                for i in range(25):
+                    task = str(uuid4())
+                    agent = names[i % len(names)]
+                    self.assertTrue(w.enqueue(agent,[task]))
+                    self.assertTrue(w.reserve(agent,task))
+                    self.assertFalse(w.reserve(agent,task))
+                    self.assertEqual(w.take(),(agent, task))
+                w.init()  # A restart does not reset reservations.
+                extra = str(uuid4())
+                self.assertTrue(w.enqueue(A,[extra]))
+                self.assertFalse(w.reserve(A,extra))
+            with patch.object(w.time, "time", return_value=286400):
+                self.assertTrue(w.reserve(A,extra))
+
+    def test_fleet_cap_bounds_configuration(self):
+        with patch.dict(os.environ, {"FLEET_DAILY_MODEL_CALLS":"100","DAILY_MODEL_CALLS_PER_HELPER":"100"}):
+            with w.db() as c:
+                c.executemany("INSERT INTO jobs VALUES (?, ?, 'done', ?, ?)",
+                              [(B,str(uuid4()),int(w.time.time()),int(w.time.time())) for _ in range(25)])
+            extra = str(uuid4())
+            self.assertTrue(w.enqueue(A,[extra]))
+            self.assertFalse(w.reserve(A,extra))
 
     def test_negative_authz_and_possible_replay(self):
         for t in (item(to=B),item(gate="secret"),item(sender="other")):
