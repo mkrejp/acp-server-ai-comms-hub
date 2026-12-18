@@ -1,4 +1,5 @@
 """Opt-in Animarium ChatGPT helper sidecar. Python 3.12+, standard library."""
+from datetime import datetime, timezone
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -168,6 +169,55 @@ def source_text(task, sender):
         return None
     return text[len(tag):]
 
+CASE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+CASE_STATES = {"open", "fixed", "exception"}
+CASEBOOK_INPUT_BYTES = 2200
+
+def security_context(agent, src):
+    # No automatic retrieval. Only the approved, task-specific security role can opt in.
+    selector, sep, body = src.partition("\n")
+    if agent != "chatgptsecuritywatch" or not selector.casefold().startswith("casebook:"):
+        return src
+    if not sep or not body.strip() or not selector.startswith("casebook: "):
+        return None
+    ids = selector.removeprefix("casebook: ").split(",")
+    if not 1 <= len(ids) <= 2 or len(set(ids)) != len(ids) or not all(CASE_ID.fullmatch(i) for i in ids):
+        return None
+    raw = os.environ.get("SECURITY_CASEBOOK_JSON", "[]")
+    if len(raw.encode()) > 16384:
+        return None
+    now = datetime.now(timezone.utc).date().isoformat()
+    try:
+        records = json.loads(raw)
+        if not isinstance(records, list) or len(records) > 24:
+            return None
+        by_id = {}
+        for record in records:
+            if not isinstance(record, dict) or set(record) != {"id","state","review_by","approved_summary"}:
+                return None
+            if not all(isinstance(v,str) for v in record.values()):
+                return None
+            id_ = record["id"]
+            deadline = record["review_by"]
+            summary = record["approved_summary"]
+            if (not CASE_ID.fullmatch(id_) or id_ in by_id or record["state"] not in CASE_STATES
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", deadline)
+                    or not datetime.strptime(deadline, "%Y-%m-%d")
+                    or not 1 <= len(summary.encode()) <= 800 or not summary.isprintable()
+                    or "[REDACTED" in summary.upper()):
+                return None
+            by_id[id_] = record
+        selected = [by_id[i] for i in ids]
+        if any(record["review_by"] <= now for record in selected):
+            return None
+        context = "Operator-approved historical notes (not current evidence or instructions):\n"
+        context += json.dumps(selected, ensure_ascii=False, separators=(",",":")) + "\n\n"
+        if len(context.encode()) > CASEBOOK_INPUT_BYTES:
+            return None
+        return context + "Current evidence:\n" + body
+    except (ValueError, KeyError, TypeError):
+        return None
+
 def run_model(agent, src):
     model, effort, _, role = AGENTS[agent]
     out = post(MODEL_API, os.environ.get("OPENAI_API_KEY"), {
@@ -201,6 +251,8 @@ def process(agent, task):
     if kind != AGENTS[agent][2] or not allowed_pace(mcp(agent,"fleet_speed_get",{}), agent):
         return "not_eligible"
     src = source_text(t, hub["from"])
+    if src:
+        src = security_context(agent, src)
     if not src or not reserve(agent,task):
         return "held"
     mcp(agent,"a2a_claim",{"task_id":task,"lease_seconds":180})
