@@ -58,6 +58,18 @@ class Tests(unittest.TestCase):
                                                   "message":"Fleet review completed. See the original authorized ACP task.",
                                                   "notify":False}])
 
+    def test_marketer_is_opt_in_and_does_not_run_at_dev_slow(self):
+        agent = "chatgptmarketer"
+        self.assertEqual(w.AGENTS[agent][:3], ("gpt-6.2-sol", "medium", "marketing-plan"))
+        self.assertFalse(w.allowed_pace({"level":"DEV SLOW"},agent))
+        self.assertTrue(w.allowed_pace({"level":"HALF"},agent))
+        with patch.dict(os.environ, {"RUNNER_ENABLED":"1","ENABLED_HELPERS":agent}):
+            self.assertEqual(w.enabled_agents(), {agent})
+        t = item(skill="marketing-plan", to=agent)
+        self.assertIsNotNone(w.select_task(agent, TASK, {"paused":False,"inbox":[t]}))
+        t["history"][0]["parts"][0]["text"] = "Client record or invoice"
+        self.assertIsNone(w.source_text(t, "admin"))
+
     def test_wake_payloads(self):
         self.assertEqual(w.event_ids({"taskId":TASK}),[TASK])
         self.assertEqual(w.event_ids({"event":"dispatch_wake","task_ids":[TASK,TASK]}),[TASK])
