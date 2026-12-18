@@ -10,6 +10,10 @@ from urllib.request import (HTTPRedirectHandler, Request, build_opener)
 from uuid import UUID
 
 AGENTS = {
+    "chatgptcoder": ("gpt-6.2-sol", "medium", "code-draft",
+        "Draft a small benign code change and regression tests from supplied excerpts. No execution, repository access, security exploit code, merge, or deployment. Surface missing context."),
+    "chatgptallpurpose": ("gpt-6-luna", "low", "general-help",
+        "Draft a brief, summarize or triage only the supplied material. Explain missing evidence. Do not autonomously delegate or assume approval."),
     "chatgpttesterverifier": ("gpt-6.2-sol", "medium", "qa-review",
         "Review supplied QA evidence against acceptance criteria. Distinguish reported tests from tests you ran (you ran none). Return verdict, evidence gaps and ordinary regression checks."),
     "chatgptsecuritywatch": ("gpt-6.3-astra", "high", "defensive-review",
@@ -72,8 +76,19 @@ def event_ids(body):
         raise ValueError("invalid task id")
     return list(dict.fromkeys(vals))
 
-def allowed_pace(doc):
-    return isinstance(doc, dict) and doc.get("level", "").upper().replace("_", " ") in ALLOWED_PACES
+def allowed_pace(doc, agent=None):
+    if not isinstance(doc, dict) or not isinstance(doc.get("level"), str):
+        return False
+    level = doc["level"].upper().replace("_", " ")
+    return level in ALLOWED_PACES and not (level == "DEV SLOW" and agent == "chatgptallpurpose")
+
+def enabled_agents():
+    if os.environ.get("RUNNER_ENABLED") != "1":
+        return frozenset()
+    ids = frozenset(a.strip() for a in os.environ.get("ENABLED_HELPERS", "").split(",") if a.strip())
+    if not ids or not ids.issubset(AGENTS):
+        raise ValueError("Enabled runner needs exact approved helper IDs")
+    return ids
 
 def db():
     return sqlite3.connect(os.environ.get("STATE_FILE", "/data/fleet.sqlite"), timeout=5)
@@ -173,13 +188,13 @@ def process(agent, task):
         mcp(agent,"a2a_update",{"task_id":task,"state":"completed",
                                "text":f"Inbox checked: {max(0,len(inbox.get('inbox',[]))-1)} other waiting."})
         return "inbox_checked"
-    if kind != AGENTS[agent][2] or not allowed_pace(mcp(agent,"fleet_speed_get",{})):
+    if kind != AGENTS[agent][2] or not allowed_pace(mcp(agent,"fleet_speed_get",{}), agent):
         return "not_eligible"
     src = source_text(t, hub["from"])
     if not src or not reserve(agent,task):
         return "held"
     mcp(agent,"a2a_claim",{"task_id":task,"lease_seconds":180})
-    if not allowed_pace(mcp(agent,"fleet_speed_get",{})) or mcp(agent,"a2a_inbox",{}).get("paused") is not False:
+    if not allowed_pace(mcp(agent,"fleet_speed_get",{}), agent) or mcp(agent,"a2a_inbox",{}).get("paused") is not False:
         mcp(agent,"a2a_update",{"task_id":task,"state":"input_required","text":"Fleet pace changed; review deferred."})
         return "held"
     result, usage = run_model(agent,src)
@@ -201,7 +216,7 @@ def loop():
             continue
         agent, task = job
         try:
-            state = process(agent,task)
+            state = process(agent,task) if agent in enabled_agents() else "disabled"
         except Exception as e:
             # Unknown outcome is never automatically retried; no remote error bodies or secrets in logs.
             state = "uncertain"
@@ -220,7 +235,7 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(200 if self.path == "/healthz" else 404)
     def do_POST(self):
         agent = self.path.removeprefix("/wake/")
-        if os.environ.get("RUNNER_ENABLED") != "1" or not self.path.startswith("/wake/") or agent not in AGENTS:
+        if not self.path.startswith("/wake/") or agent not in enabled_agents():
             self.answer(404)
             return
         token = os.environ.get("WAKE_" + agent.upper(),"")
@@ -241,10 +256,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     from threading import Thread
     init()
-    if os.environ.get("RUNNER_ENABLED") == "1":
+    active = enabled_agents()
+    if active:
         if not approvers() or not os.environ.get("OPENAI_API_KEY"):
             raise ValueError("Enabled runner needs explicit senders and provider key")
-        creds = [os.environ.get(prefix + a.upper(), "") for a in AGENTS for prefix in ("WAKE_", "MCP_")]
+        creds = [os.environ.get(prefix + a.upper(), "") for a in active for prefix in ("WAKE_", "MCP_")]
         if len(set(creds)) != len(creds) or any(len(c) < 32 for c in creds):
             raise ValueError("Each helper requires distinct wake and MCP credentials")
         Thread(target=loop,daemon=True).start()
