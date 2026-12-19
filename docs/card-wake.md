@@ -31,6 +31,28 @@ In the Hub, set HUB_CARD_WAKE_ENABLED=true, and configure HUB_CARD_WAKE_ROUTES w
   Deploy with the settings off until the intended runtime can actually read and reply through its own
   scoped ACP connection. No xAI route should be enabled while its credits are unavailable.
 
+## Operator wake credential (`dobbiedot-wake-op`)
+
+A **separate inbound** bearer may call `POST /admin/agents/{agent_id}/wake` without the admin key.
+This is not DobbieDot's MCP/gateway identity, and it is not `HUB_CARD_WAKE_TOKEN_DOBBIEDOT` (that
+variable is the outbound GitHub/webhook token the hub uses **to wake DobbieDot**).
+
+| Item | Value |
+| --- | --- |
+| Key ID | `dobbiedot-wake-op` |
+| Env var (secret) | `HUB_WAKE_OP_TOKEN_DOBBIEDOT` (32+ chars; Railway only) |
+| Scope | `wake` only — no `admin`, no A2A, no `as_role` / `X-Act-As` / `X-Act-For` |
+| Allow-list | `HUB_HELMDECK_OFFICERS` — comma-separated exact ids, no wildcards |
+
+`HUB_HELMDECK_OFFICERS=claude-firstofficer,grokkapitan,cursorofficer` is the intended form. Surrounding
+spaces are trimmed; `*` and globs such as `claude-*` are ignored, never expanded. Unset or empty (or
+only wildcards) **fails closed**: the operator credential cannot wake anyone. Helm's admin key is
+unchanged and is not limited by this list.
+
+**Revoke independently:** delete or rotate `HUB_WAKE_OP_TOKEN_DOBBIEDOT` on `acp-hub`. Leave
+DobbieDot's MCP token, `HUB_CARD_WAKE_TOKEN_DOBBIEDOT`, `HUB_DISPATCH_WAKE_TARGETS`, and other
+`HUB_CARD_WAKE_*` variables alone. Without the inbound token the allow-list is unused.
+
 ## Following the dispatch wake target (Marek, 10 Dec 2026)
 
 With `HUB_CARD_WAKE_ENABLED=true` **and** `HUB_CARD_WAKE_FOLLOW_DISPATCH=true`, an agent without an explicit

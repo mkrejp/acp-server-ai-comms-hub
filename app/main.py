@@ -180,10 +180,33 @@ def _caller(request: Request) -> dict:
             scopes.add("approvals:decide")
         store.touch_last_seen(agent_id)
         return {"agent_id": agent_id, "scopes": scopes, "via": "gateway"}
+    wake_op = _wake_op_caller(request, key)
+    if wake_op:
+        return wake_op
     who = store.authenticate(key)
     if not who:
         raise HubError("UNAUTHENTICATED", "Invalid or revoked key", 401)
     return who
+
+
+def _wake_op_caller(request: Request, key: str) -> dict | None:
+    """Authenticate the inbound ``dobbiedot-wake-op`` bearer. Wake scope only.
+
+    Distinct from DobbieDot's MCP/gateway identity and from the outbound
+    ``HUB_CARD_WAKE_TOKEN_DOBBIEDOT`` used to wake DobbieDot itself. Impersonation
+    headers are refused so this credential cannot ``as_role`` or ``X-Act-As``.
+    """
+    token = _strong_env_key(card_wake.WAKE_OP_TOKEN_ENV)
+    if not token or not hmac.compare_digest(key, token):
+        return None
+    act_as = (request.headers.get("x-act-as") or "").strip()
+    act_for = (request.headers.get("x-act-for") or "").strip()
+    if act_as or act_for:
+        raise HubError("FORBIDDEN", "Wake operator credential cannot impersonate", 403)
+    path = request.url.path.rstrip("/")
+    if request.method != "POST" or not path.startswith("/admin/agents/") or not path.endswith("/wake"):
+        raise HubError("FORBIDDEN", "Wake operator credential is wake-only", 403)
+    return {"agent_id": card_wake.WAKE_OP_AGENT, "scopes": {card_wake.WAKE_SCOPE}}
 
 
 def _require(who: dict, scope: str) -> None:
@@ -1268,11 +1291,18 @@ async def relay_pause_policy(request: Request):
 @endpoint
 async def admin_card_wake(request: Request):
     who = _caller(request)
-    _require(who, "admin")
-    if who["agent_id"] != "admin":
-        raise HubError("FORBIDDEN", "Wake requires the Helm connection", 403)
     agent = request.path_params["agent_id"]
-    fleet_acl.guard(who, "a2a.send", "resource", f"agent:{agent}")
+    if who["agent_id"] == card_wake.WAKE_OP_AGENT:
+        _require(who, card_wake.WAKE_SCOPE)
+        if not card_wake.helmdeck_officers():
+            raise HubError("FORBIDDEN", "Wake operator allow-list is empty", 403)
+        if not card_wake.operator_may_wake(agent):
+            raise HubError("FORBIDDEN", "Wake operator cannot target this agent", 403)
+    elif who["agent_id"] == "admin":
+        _require(who, "admin")
+        fleet_acl.guard(who, "a2a.send", "resource", f"agent:{agent}")
+    else:
+        raise HubError("FORBIDDEN", "Wake requires the Helm connection", 403)
     body = await _json(request)
     task, wake = await run_in_threadpool(card_wake.prepare, agent, body.get("requestKey"))
     return JSONResponse(task, status_code=202 if wake else 200, headers={"Cache-Control": "no-store"},

@@ -22,6 +22,12 @@ MAX_REPLY = 160
 FLEET_DAILY_CAP = 5
 DOBBIEDOT = "dobbiedot"
 DOBBIEDOT_HOURLY_CAP = 2  # Match the GitHub-triggered worker's existing hourly run limit.
+# Inbound operator credential for POST /admin/agents/{id}/wake. Distinct from DobbieDot's MCP
+# identity and from HUB_CARD_WAKE_TOKEN_DOBBIEDOT (outbound GitHub/webhook token used to wake DobbieDot).
+WAKE_OP_AGENT = "dobbiedot-wake-op"
+WAKE_OP_TOKEN_ENV = "HUB_WAKE_OP_TOKEN_DOBBIEDOT"
+WAKE_SCOPE = "wake"
+HELMDECK_OFFICERS_ENV = "HUB_HELMDECK_OFFICERS"
 ROUTE_KEY = re.compile(r"[a-z][a-z0-9-]{1,63}")
 HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}")
 DEDUP = re.compile(r"[0-9a-f]{64}")
@@ -94,6 +100,34 @@ def init() -> None:
 
 def _token_name(agent: str) -> str:
     return "HUB_CARD_WAKE_TOKEN_" + agent.upper().replace("-", "_")
+
+
+def helmdeck_officers() -> frozenset[str]:
+    """Exact officer ids from ``HUB_HELMDECK_OFFICERS``.
+
+    Comma-separated, case-insensitive, surrounding whitespace ignored. Wildcards
+    (``*`` or a glob such as ``claude-*``) are dropped, never expanded. Unset,
+    empty, or only-wildcard values yield an empty set so the operator credential
+    fails closed.
+    """
+    raw = os.getenv(HELMDECK_OFFICERS_ENV, "")
+    allowed: set[str] = set()
+    for part in raw.split(","):
+        agent = part.strip().lower()
+        if not agent or agent == "admin" or agent == WAKE_OP_AGENT:
+            continue
+        if "*" in agent or not ROUTE_KEY.fullmatch(agent):
+            continue
+        allowed.add(agent)
+    return frozenset(allowed)
+
+
+def operator_may_wake(agent: str) -> bool:
+    """True only when ``agent`` is an exact helm-deck officer id."""
+    officers = helmdeck_officers()
+    if not officers:
+        return False
+    return isinstance(agent, str) and agent.strip().lower() in officers
 
 
 def routes() -> dict[str, Route]:
