@@ -71,6 +71,17 @@ class Tests(unittest.TestCase):
         t["history"][0]["parts"][0]["text"] = "Client record or invoice"
         self.assertIsNone(w.source_text(t, "admin"))
 
+    def test_webcrawler_is_opt_in_paid_role_not_run_at_dev_slow(self):
+        agent = "chatgptwebcrawler"
+        self.assertEqual(w.AGENTS[agent][:3], ("gpt-6.2-sol", "medium", "web-source-review"))
+        self.assertFalse(w.allowed_pace({"level":"DEV SLOW"},agent))
+        self.assertTrue(w.allowed_pace({"level":"HALF"},agent))
+        with patch.dict(os.environ, {"RUNNER_ENABLED":"1","ENABLED_HELPERS":agent}):
+            self.assertEqual(w.enabled_agents(), {agent})
+        t = item(skill="web-source-review", to=agent)
+        self.assertIsNotNone(w.select_task(agent, TASK, {"paused":False,"inbox":[t]}))
+        self.assertIsNone(w.select_task(A, TASK, {"paused":False,"inbox":[t]}))
+
     def test_casebook_loads_only_requested_current_notes_for_securitywatch(self):
         records = [
             {"id":"revision-one","state":"fixed","review_by":"2099-01-01","approved_summary":"Approved fix summary."},

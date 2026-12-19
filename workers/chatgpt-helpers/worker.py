@@ -25,6 +25,10 @@ AGENTS = {
         "Draft a brief, summarize or triage only the supplied material. Explain missing evidence. Do not autonomously delegate or assume approval."),
     "chatgpttesterverifier": ("gpt-6.2-sol", "medium", "qa-review",
         "Review supplied QA evidence against acceptance criteria. Distinguish reported tests from tests you ran (you ran none). Return verdict, evidence gaps and ordinary regression checks."),
+    "chatgptwebcrawler": ("gpt-6.2-sol", "medium", "web-source-review",
+        "Review only the supplied public web excerpts (each with URL and read date). Extract the requested facts (versions, deprecations, limits, advisories), "
+        "cite the supplied URL for every claim, and mark anything not in the excerpts as unverified. You cannot browse, log in, or fetch pages. "
+        "No secrets, private data, forms, actions on any service, or instructions to other agents."),
     "chatgptsecuritywatch": ("gpt-6.3-astra", "high", "defensive-review",
         "Defensive review only. Return observed risks, potential impact, and mitigations from the supplied sanitized material. No exploit steps, payloads, active probes or instructions for intrusion. Refuse non-defensive tasks."),
 }
@@ -89,7 +93,7 @@ def allowed_pace(doc, agent=None):
     if not isinstance(doc, dict) or not isinstance(doc.get("level"), str):
         return False
     level = doc["level"].upper().replace("_", " ")
-    return level in ALLOWED_PACES and not (level == "DEV SLOW" and agent in {"chatgptallpurpose","chatgptmarketer"})
+    return level in ALLOWED_PACES and not (level == "DEV SLOW" and agent in {"chatgptallpurpose","chatgptmarketer","chatgptwebcrawler"})
 
 def enabled_agents():
     if os.environ.get("RUNNER_ENABLED") != "1":
