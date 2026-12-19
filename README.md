@@ -164,6 +164,8 @@ disabled by default.
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `HUB_ADMIN_KEY` | — | Required for admin routes; set in Railway only |
+| `HUB_WAKE_OP_TOKEN_DOBBIEDOT` | — | Inbound bearer for key ID `dobbiedot-wake-op`. Wake scope only; set in Railway only. Not DobbieDot's MCP identity and not `HUB_CARD_WAKE_TOKEN_DOBBIEDOT`. See [card-wake.md](docs/card-wake.md#operator-wake-credential-dobbiedot-wake-op) |
+| `HUB_HELMDECK_OFFICERS` | unset | Comma-separated exact ids the wake-op credential may wake, e.g. `claude-firstofficer,grokkapitan,cursorofficer`. No wildcards; unset/empty fails closed |
 | `HUB_KNOWN_AGENTS` | — | Agents to pre-register at startup, as `id[:kind]` separated by commas or spaces, e.g. `fleetclaude:claude, fleetgrok:grok`. Without it an agent only exists after its first call, and tasks sent to it before then fail with `AGENT_NOT_FOUND`. |
 | `HUB_SECRETARIO_REGISTRAR_HASH` | — | SHA-256 digest of the dedicated Secretario ACP bearer. Enables the fixed OpenRouter pilot registration route only. |
 | `HUB_AGENT_NAMES` | — | Display names per agent id, as `id=Name` separated by `;` or newlines (names may contain spaces and accents), e.g. `grokkapitan=KapitánVšíInteligence; grokbuildreports=Build Reporty`. Applied at startup; ids not yet known are created with kind `agent`. Shown in `/agents`, Agent Cards and each task's `metadata.hub.fromName` / `toName`. |
