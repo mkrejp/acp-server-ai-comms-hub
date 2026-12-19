@@ -103,6 +103,35 @@ def inbox_only():
     # Keep the first authenticated route canary independent of paid model credentials.
     return os.environ.get("RUNNER_INBOX_ONLY", "0") == "1"
 
+STATE_UID = 10001
+STATE_DIRECTORY = "/data/runner-state"
+
+def configure_runtime(active):
+    mounted = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") == "/data" and os.path.ismount("/data")
+    if os.environ.get("RAILWAY_ENVIRONMENT_ID") and active and not mounted:
+        raise RuntimeError("Enablement requires the persistent /data volume")
+    if os.geteuid() == 0:
+        if not mounted:
+            raise RuntimeError("Root bootstrap requires the dedicated /data volume")
+        # Only prepare this runner's private directory, not the mount root or files.
+        try:
+            os.mkdir(STATE_DIRECTORY, 0o700)
+        except FileExistsError:
+            pass
+        fd = os.open(STATE_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o700)
+            os.fchown(fd, STATE_UID, STATE_UID)
+        finally:
+            os.close(fd)
+        os.setgroups([])
+        os.setgid(STATE_UID)
+        os.setuid(STATE_UID)
+        if os.getuid() != STATE_UID or os.geteuid() != STATE_UID or os.getgid() != STATE_UID:
+            raise RuntimeError("Runner failed to drop privileges")
+    if mounted:
+        os.environ["STATE_FILE"] = STATE_DIRECTORY + "/fleet.sqlite"
+
 def db():
     return sqlite3.connect(os.environ.get("STATE_FILE", "/data/fleet.sqlite"), timeout=5)
 
@@ -331,8 +360,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     from threading import Thread
-    init()
     active = enabled_agents()
+    configure_runtime(active)
+    init()
     if active:
         if not approvers() or (not inbox_only() and not os.environ.get("OPENAI_API_KEY")):
             raise ValueError("Enabled runner needs explicit senders and, unless inbox-only, a provider key")
