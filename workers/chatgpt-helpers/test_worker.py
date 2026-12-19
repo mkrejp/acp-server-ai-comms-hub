@@ -121,6 +121,29 @@ class Tests(unittest.TestCase):
                 reserve.assert_not_called()
                 model.assert_not_called()
 
+    def test_active_railway_runner_requires_real_mount(self):
+        for on_disk in (False, True):
+            with self.subTest(on_disk=on_disk), patch.dict(os.environ, {"RAILWAY_ENVIRONMENT_ID":"fixture","RAILWAY_VOLUME_MOUNT_PATH":"/data"}), patch.object(w.os.path,"ismount",return_value=on_disk), patch.object(w.os,"geteuid",return_value=10001):
+                if on_disk:
+                    w.configure_runtime(True)
+                    self.assertEqual(os.environ["STATE_FILE"], "/data/runner-state/fleet.sqlite")
+                else:
+                    with self.assertRaises(RuntimeError): w.configure_runtime(True)
+
+    def test_root_cannot_start_without_volume(self):
+        with patch.object(w.os,"geteuid",return_value=0), patch.object(w.os.path,"ismount",return_value=False):
+            with self.assertRaises(RuntimeError): w.configure_runtime(False)
+
+    def test_root_bootstrap_drops_privileges_before_the_worker(self):
+        simulated_uid = [0]
+        with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT_ID":"fixture","RAILWAY_VOLUME_MOUNT_PATH":"/data"}), patch.object(w.os.path,"ismount",return_value=True), patch.object(w.os,"geteuid",side_effect=lambda:simulated_uid[0]), patch.object(w.os,"getuid",side_effect=lambda:simulated_uid[0]), patch.object(w.os,"getgid",return_value=10001), patch.object(w.os,"mkdir"), patch.object(w.os,"open",return_value=3) as op, patch.object(w.os,"fchmod"), patch.object(w.os,"fchown") as chown, patch.object(w.os,"close"), patch.object(w.os,"setgroups") as groups, patch.object(w.os,"setgid") as gid, patch.object(w.os,"setuid",side_effect=lambda uid:simulated_uid.__setitem__(0,uid)):
+            w.configure_runtime(True)
+            op.assert_called_once_with("/data/runner-state",os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            chown.assert_called_once_with(3,10001,10001)
+            groups.assert_called_once_with([])
+            gid.assert_called_once_with(10001)
+            self.assertEqual(simulated_uid,[10001])
+
     def test_wake_payloads(self):
         self.assertEqual(w.event_ids({"taskId":TASK}),[TASK])
         self.assertEqual(w.event_ids({"event":"dispatch_wake","task_ids":[TASK,TASK]}),[TASK])
