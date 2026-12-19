@@ -478,7 +478,7 @@ def test_a_custom_speed_without_runs_rests_the_queue():
 
 
 def test_a_deck_named_batches_and_a_word_ending_in_sk(c, keys):
-    assert c.post("/admin/decks", json={"name": "Batches"}, headers=H()).status_code == 200
+    assert c.post("/admin/decks", json={"name": "Batches"}, headers=H()).status_code == 201
     assert queue(c, deck="batches")["address"] == "deck:batches"
     from app import gates
     assert not gates.redact_message({"parts": [{"text": "see task-0123456789abcdef01234567"}]})[1]
