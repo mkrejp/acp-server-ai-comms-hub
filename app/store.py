@@ -80,6 +80,39 @@ CREATE INDEX IF NOT EXISTS tasks_to_state ON tasks(to_agent, state);
 CREATE INDEX IF NOT EXISTS tasks_from_state ON tasks(from_agent, state);
 CREATE INDEX IF NOT EXISTS tasks_context ON tasks(context_id);
 CREATE INDEX IF NOT EXISTS tasks_updated ON tasks(updated_at);
+-- deck queues (app/deck_queue.py)
+CREATE TABLE IF NOT EXISTS deck_queues (
+    deck_id     TEXT PRIMARY KEY,
+    policy_json TEXT NOT NULL DEFAULT '{}',
+    running     INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL,
+    updated_by  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deck_queue_items (
+    task_id   TEXT PRIMARY KEY,
+    deck_id   TEXT NOT NULL,
+    batch_id  TEXT,
+    priority  INTEGER NOT NULL DEFAULT 0,
+    tried     TEXT NOT NULL DEFAULT '[]',
+    stuck     INTEGER NOT NULL DEFAULT 0,
+    wake      TEXT,
+    queued_at TEXT NOT NULL,
+    fed_at    TEXT,
+    fed_to    TEXT
+);
+CREATE INDEX IF NOT EXISTS deck_queue_items_deck ON deck_queue_items(deck_id);
+CREATE INDEX IF NOT EXISTS deck_queue_items_batch ON deck_queue_items(batch_id);
+CREATE TABLE IF NOT EXISTS deck_batches (
+    id          TEXT PRIMARY KEY,
+    deck_id     TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    from_agent  TEXT NOT NULL,
+    key         TEXT,
+    total       INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE(from_agent, key)
+);
 CREATE TABLE IF NOT EXISTS messages (
     seq           INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id    TEXT NOT NULL,
@@ -1194,27 +1227,36 @@ def create_task(
         raise HubError("INVALID_PARAMS", f"unknown gate {gate}")
     if isinstance(skill, str) and skill.strip().lower() == "chat-link" and caller != "hub":
         raise HubError("FORBIDDEN", "Chat-link tasks are created by the hub itself", 403)
-    ts = now()
-    task_id = str(uuid.uuid4())
-    context_id = context_id or str(uuid.uuid4())
-    state = AUTH_REQUIRED if gate else SUBMITTED
     with tx() as conn:
-        if not conn.execute("SELECT 1 FROM agents WHERE id=?", (to_agent,)).fetchone():
+        # "deck:<id>" is a deck's queue (app/deck_queue.py checked it); no agent can be registered under such an id.
+        if not to_agent.startswith("deck:") and not conn.execute(
+                "SELECT 1 FROM agents WHERE id=?", (to_agent,)).fetchone():
             known = [r[0] for r in conn.execute("SELECT id FROM agents ORDER BY id")]
             raise HubError(
                 "AGENT_NOT_FOUND",
                 f"Unknown agent '{to_agent}'. Known agents: {', '.join(known) or 'none'}",
                 404,
             )
-        conn.execute(
-            """INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
-                                 created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (task_id, context_id, caller, to_agent, skill, state, gate, json.dumps(metadata or {}), ts, ts),
-        )
-        _insert_message(conn, task_id, caller, ROLE_USER, message)
-        _event(conn, task_id, caller, "created", {"to": to_agent, "state": state, "gate": gate})
-        _handover("on_created", conn, task_id, caller, to_agent, skill, context_id, message)
+        task_id = insert_task(conn, caller, to_agent, message, context_id, skill, gate, metadata)
         return _task_dict(conn, _load(conn, task_id))
+
+
+def insert_task(conn: sqlite3.Connection, caller: str, to_agent: str, message: dict, context_id: str | None,
+                skill: str | None, gate: str | None, metadata: dict | None) -> str:
+    """The rows of one new task, in the caller's transaction. Returns its id."""
+    ts = now()
+    task_id = str(uuid.uuid4())
+    context_id = context_id or str(uuid.uuid4())
+    state = AUTH_REQUIRED if gate else SUBMITTED
+    conn.execute(
+        """INSERT INTO tasks(id, context_id, from_agent, to_agent, skill, state, gate, metadata_json,
+                             created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (task_id, context_id, caller, to_agent, skill, state, gate, json.dumps(metadata or {}), ts, ts),
+    )
+    _insert_message(conn, task_id, caller, ROLE_USER, message)
+    _event(conn, task_id, caller, "created", {"to": to_agent, "state": state, "gate": gate})
+    _handover("on_created", conn, task_id, caller, to_agent, skill, context_id, message)
+    return task_id
 
 
 def get_task(task_id: str, caller: str, admin: bool = False, history_length: int | None = None) -> dict:
@@ -1222,7 +1264,10 @@ def get_task(task_id: str, caller: str, admin: bool = False, history_length: int
         t = _load(conn, task_id)
         if not _visible(t, caller, admin):
             raise HubError("TASK_NOT_FOUND", "Task not found", 404)
-        return _task_dict(conn, t, history_length)
+        out = _task_dict(conn, t, history_length)
+        from . import work
+        out["metadata"]["hub"]["work"] = work.of(conn, task_id)
+        return out
 
 
 def list_tasks(
@@ -1418,6 +1463,7 @@ def post_event(
     artifact: dict | None = None,
     gate: str | None = None,
     secret_found: bool = False,
+    usage: dict | None = None,
 ) -> dict:
     """Progress from the worker, or a reply from the requester."""
     with tx() as conn:
@@ -1501,7 +1547,10 @@ def post_event(
                 ),
             )
 
-        if not (state or message or artifact):
+        if usage and not is_worker:
+            raise HubError("FORBIDDEN", "Only the recipient can report token usage", 403)
+
+        if not (state or message or artifact or usage):
             raise HubError("INVALID_PARAMS", "Nothing to post: give state, message or artifact")
 
         conn.execute(
@@ -1521,7 +1570,8 @@ def post_event(
             task_id,
             caller,
             "update",
-            {"state": new_state, "gate": new_gate, "message": bool(message), "artifact": bool(artifact)},
+            {"state": new_state, "gate": new_gate, "message": bool(message), "artifact": bool(artifact),
+             **({"usage": usage} if usage else {})},
         )
         if caller == t["to_agent"]:
             note_activity(conn, caller)

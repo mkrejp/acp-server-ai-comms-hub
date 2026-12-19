@@ -258,6 +258,8 @@ def _snapshot(conn, *, context: bool) -> dict:
     from . import handover
     ho = handover.views(conn, names, notes=context) if handover.enabled() else {}
     service = _service(conn, admin=context)
+    from . import deck_queue
+    queues, policy = deck_queue.enabled(), store._read_pace(conn)
     decks = []
     for deck in conn.execute("SELECT * FROM decks ORDER BY position, name"):
         rows = [_member(r, names, deck, context=context, service=service) for r in members.get(deck["id"], [])]
@@ -273,6 +275,7 @@ def _snapshot(conn, *, context: bool) -> dict:
             "isDefault": deck["id"] == DEFAULT_DECK, "members": rows,
             **team(deck["id"]), **_open_tasks(conn, deck["id"], listing=context),
             **({"handover": ho[deck["id"]]} if deck["id"] in ho else {}),
+            **({"queue": deck_queue.summary(conn, deck["id"], policy)} if queues else {}),
         })
     return {"version": _version(conn), "defaultDeck": default, "decks": decks}
 
@@ -310,6 +313,7 @@ def _handover_of(conn, deck_id: str, names: dict) -> dict:
 
 def mine(agent_id: str, *, record: bool = True) -> dict:
     """The caller's own placement, teammates and briefing. Records that the brief was read."""
+    from . import deck_queue
     with store.tx() as conn:
         names = _names(conn)
         row = conn.execute("SELECT * FROM deck_members WHERE agent_id=?", (agent_id,)).fetchone()
@@ -335,6 +339,8 @@ def mine(agent_id: str, *, record: bool = True) -> dict:
                    if service is not None else {}),
                 **team(deck["id"]), **_open_tasks(conn, deck["id"], listing=True),
                 **_handover_of(conn, deck["id"], names),
+                **({"queue": {**deck_queue.summary(conn, deck["id"]), "policy": deck_queue.policy_of(conn, deck["id"])}}
+                   if deck_queue.enabled() else {}),
             },
             "role": row["role"] if row else "", "context": row["context"] if row else "",
             "isLeader": deck["leader"] == agent_id, "isCommsmate": deck["commsmate"] == agent_id,
@@ -403,6 +409,7 @@ def require_deck(deck_id: Any) -> str:
 
 
 def create_deck(name: Any, charter: Any, actor: str) -> dict:
+    from . import deck_queue
     name = _text(name, "name", MAX_NAME, required=True)
     charter = _no_secret(_text(charter, "charter", MAX_CHARTER, multiline=True), "charter")
     base = slug(name)
@@ -420,6 +427,7 @@ def create_deck(name: Any, charter: Any, actor: str) -> dict:
                 "INSERT INTO decks(id,name,charter,position,created_at,updated_at) VALUES (?,?,?,?,?,?)",
                 (deck_id, name, charter, pos, ts, ts),
             )
+            deck_queue.ensure(conn, deck_id, actor)  # every deck has its queue from the start
             _audit(conn, actor, "deck.create", deck_id, None, name)
             _bump(conn)
     except sqlite3.IntegrityError:
@@ -471,6 +479,7 @@ def update_deck(deck_id: str, data: dict, actor: str) -> dict:
 def delete_deck(deck_id: str, actor: str) -> dict:
     if deck_id == DEFAULT_DECK:
         raise HubError("FORBIDDEN", "The default deck cannot be deleted", 403)
+    from . import deck_queue
     ts = store.now()
     with store.tx() as conn:
         _deck_row(conn, deck_id)
@@ -479,6 +488,7 @@ def delete_deck(deck_id: str, actor: str) -> dict:
             raise HubError("CONFLICT", "No default deck to receive the members", 409)
         moved = conn.execute(
             "UPDATE deck_members SET deck_id=?, updated_at=? WHERE deck_id=?", (default, ts, deck_id)).rowcount
+        deck_queue.retire(conn, deck_id, default)
         conn.execute("DELETE FROM decks WHERE id=?", (deck_id,))
         _audit(conn, actor, "deck.delete", deck_id, None, f"{moved} members moved to {default}")
         _bump(conn)

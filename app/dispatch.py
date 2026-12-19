@@ -232,10 +232,12 @@ def remember_idempotent(from_agent: str, key: str, task_id: str) -> None:
 
 def _candidates(conn, ts: str) -> list:
     return conn.execute(
-        """SELECT t.id, t.to_agent, t.from_agent, t.skill, t.state, t.lease_until, t.created_at,
+        """SELECT t.id, t.to_agent, t.from_agent, t.skill, t.state, t.lease_until,
+                  COALESCE(i.fed_at, t.created_at) AS created_at,  -- time spent in a deck's queue does not count
                   (SELECT role FROM messages m WHERE m.task_id=t.id ORDER BY seq DESC LIMIT 1) AS last_role
-             FROM tasks t
+             FROM tasks t LEFT JOIN deck_queue_items i ON i.task_id=t.id
             WHERE t.gate IS NULL
+              AND t.to_agent NOT LIKE 'deck:%' AND COALESCE(i.wake,'')!='inbox'
               AND (t.state=? OR (t.state=? AND t.lease_until IS NOT NULL AND t.lease_until<?))
               AND t.to_agent NOT IN ('admin')
               AND NOT (COALESCE(t.skill,'')='chat-link' AND t.from_agent='hub')""",
@@ -974,6 +976,16 @@ def tick(now: datetime | None = None) -> dict:
                 handover.sync(conn, now)
     except Exception as e:
         log.error(json.dumps({"message": f"handover.failed {type(e).__name__}", "event": "handover.failed"}))
+    try:  # deck queues: hand waiting orders to the crew, so this very tick wakes them (not in dry run)
+        from . import deck_queue
+        if deck_queue.enabled() and not dry_run():
+            fed = deck_queue.feed(now)
+            stalled = deck_queue.watch(now)
+            if fed or stalled:
+                log.info(json.dumps({"message": f"deck.feed orders={len(fed)} stalled={','.join((stalled or {}).get('decks', [])) or '-'}",
+                                     "event": "deck.feed", "orders": fed[:50], "stalled": stalled}))
+    except Exception as e:
+        log.error(json.dumps({"message": f"deck.feed_failed {type(e).__name__}", "event": "deck.feed_failed"}))
     store._chat_link()  # agents never asked (registered or resumed since the last pass); no-op unless switched on
     plan = due(now)
     if dry_run():
