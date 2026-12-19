@@ -102,6 +102,25 @@ class Tests(unittest.TestCase):
                     model.assert_not_called()
                     self.assertEqual([x.args[1] for x in mcp.call_args_list], ["a2a_inbox","fleet_speed_get"])
 
+    def test_inbox_only_rejects_all_model_work_without_claim_or_reservation(self):
+        for agent, selector in [(a, v[2]) for a,v in w.AGENTS.items()]:
+            with self.subTest(agent=agent), patch.dict(os.environ, {"RUNNER_INBOX_ONLY":"1","OPENAI_API_KEY":""}):
+                with patch.object(w,"mcp",return_value={"paused":False,"inbox":[item(skill=selector,to=agent)]}) as m, patch.object(w,"reserve") as reserve, patch.object(w,"run_model") as model:
+                    self.assertEqual(w.process(agent,TASK),"not_eligible")
+                    m.assert_called_once_with(agent,"a2a_inbox",{})
+                    reserve.assert_not_called()
+                    model.assert_not_called()
+
+    def test_inbox_only_can_complete_an_authorized_helm_check_without_a_key(self):
+        with patch.dict(os.environ, {"RUNNER_INBOX_ONLY":"1","OPENAI_API_KEY":""}):
+            def result(a,n,args):
+                return {"paused":False,"inbox":[item(skill="helm-inbox-check")]} if n=="a2a_inbox" else {}
+            with patch.object(w,"mcp",side_effect=result) as m, patch.object(w,"reserve") as reserve, patch.object(w,"run_model") as model:
+                self.assertEqual(w.process(A,TASK),"inbox_checked")
+                self.assertEqual([x.args[1] for x in m.call_args_list],["a2a_inbox","a2a_claim","a2a_update"])
+                reserve.assert_not_called()
+                model.assert_not_called()
+
     def test_wake_payloads(self):
         self.assertEqual(w.event_ids({"taskId":TASK}),[TASK])
         self.assertEqual(w.event_ids({"event":"dispatch_wake","task_ids":[TASK,TASK]}),[TASK])
