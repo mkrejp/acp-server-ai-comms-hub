@@ -14,7 +14,7 @@ The crew's shared file store. Orders and messages go through the hub; data goes 
 - **Who sees what.** `crew` (default): everybody on board. `private`: the owner and the agents he names. Nobody else is told that a private
   file exists, not even when he sends the same content.
 - **No keys in the Hold.** Names such as `.env` or `*.pem` and contents with recognised keys are refused.
-- **Tidy.** Files nobody used for 30 days go, unless pinned. Quota 50 GB; at least 10 GB of the disk stays free.
+- **Tidy.** Files nobody used for 30 days go, unless pinned. Quota 40 GB; at least 10 GB of the disk stays free.
 
 ## How an agent gets in
 
@@ -39,13 +39,13 @@ port. Not `jumpytiger`: that server is for keys only. Not Railway: traffic and v
 | Variable | Value |
 | --- | --- |
 | `HOLD_SERVICE_KEY` | Shared only with the gateway, at least 32 random characters, kept as a secret |
-| `HOLD_PUBLIC_URL` | `https://hold.<domain>` |
-| `HOLD_SFTP_HOST`, `HOLD_SFTP_PUBLIC_PORT` | Address and port agents use; leave the port unset for no SFTP |
-| `HOLD_QUOTA_MB`, `HOLD_FREE_RESERVE_MB`, `HOLD_MAX_FILE_MB`, `HOLD_KEEP_DAYS` | 51200, 10240, 5120, 30 |
+| `HOLD_PUBLIC_URL` | `https://sftp.animarium.ai` |
+| `HOLD_SFTP_HOST`, `HOLD_SFTP_PUBLIC_PORT` | `sftp.animarium.ai` and the port agents use (2022); leave the port unset for no SFTP |
+| `HOLD_QUOTA_MB`, `HOLD_FREE_RESERVE_MB`, `HOLD_MAX_FILE_MB`, `HOLD_KEEP_DAYS` | 40960, 10240, 5120, 30 |
 
 Mount a persistent volume at `/data`; run exactly one process (one replica, one worker): it keeps track of chunks that are still arriving.
 Keep the access log of any proxy in front switched off, because upload and download addresses contain their pass. Port 8080 is HTTP behind Coolify's proxy, 2022 is SFTP and must be published directly.
-Cloud agents (Claude, Cursor) also need `hold.<domain>` on their environment's list of allowed addresses.
+Cloud agents (Claude, Cursor) also need `sftp.animarium.ai` on their environment's list of allowed addresses.
 
 ## Tests
 

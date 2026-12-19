@@ -105,7 +105,7 @@ class Hold:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
         self.max_file = _env("HOLD_MAX_FILE_MB", 5120) * MB
-        self.quota = _env("HOLD_QUOTA_MB", 51200) * MB
+        self.quota = _env("HOLD_QUOTA_MB", 40960) * MB
         self.reserve = _env("HOLD_FREE_RESERVE_MB", 10240) * MB
         self.keep = _env("HOLD_KEEP_DAYS", 30) * 86400
         for d in ("blobs", "uploads"):
