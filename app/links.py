@@ -24,8 +24,8 @@ from .store import HubError
 
 MAX_FILES = 20
 HOLD_RE = re.compile(r"^hold:[0-9a-f]{64}$")
-SIGNED = re.compile(r"(signature|token|secret|password|passwd|credential|api[-_]?key|^sig$|^key$|^auth$|^access$|^jwt$)", re.I)
-OPAQUE = re.compile(r"^(eyJ[\w-]+\..*|[0-9a-fA-F]{32,})$")  # a value that is an access pass whatever its name is
+SIGNED = re.compile(r"(signature|token(?![a-z])|secret|password|passwd|credential|api[-_]?key|^sig$|^key$|^auth(orization)?$|^access$|^jwt$)", re.I)
+OPAQUE = re.compile(r"^(Bearer |eyJ[\w-]+\.)", re.I)  # a value that is an access pass whatever its name is
 WEBHOOK = re.compile(r"^(hooks\.slack\.com/|(\w+\.)?discord(app)?\.com/api/(v\d+/)?webhooks/|api\.telegram\.org/(file/)?bot)", re.I)
 
 
@@ -42,6 +42,8 @@ def _inside(host: str) -> bool:
     try:
         return not ipaddress.ip_address(host).is_global
     except ValueError:
+        if re.fullmatch(r"\d+|0x[0-9a-f]*", host.rpartition(".")[2]):  # 127.1, 0x7f.1: an IP address written in disguise
+            return True
         return "." not in host or host.endswith((".localhost", ".local", ".internal"))
 
 

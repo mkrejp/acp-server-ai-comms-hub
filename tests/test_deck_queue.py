@@ -441,7 +441,8 @@ def test_off_leaves_files_and_toolkit_of_a_task_alone(c, env, keys):
 @pytest.mark.parametrize("ref", [
     "https://hooks.slack.com/services/T0/B0/abc", "https://discord.com/api/webhooks/1/abc", "https://api.telegram.org/bot1:abc/x",
     "https://x.example/a#access_token=abc", "https://x.example/a?access=" + "a1" * 16, "https://x.example/a?x=eyJhbGci.abc.def",
-    "https://localhost/x", "https://169.254.169.254/latest", "sftp://10.0.0.4/x", "https://hub.internal/x", "https://x.example:99999/a"])
+    "https://localhost/x", "https://169.254.169.254/latest", "sftp://10.0.0.4/x", "https://hub.internal/x", "https://x.example:99999/a",
+    "https://127.1/x", "https://0x7f.1/x", "https://0177.0.0.1/x", "https://x.example/a?Authorization=abc"])
 def test_links_with_access_or_inside_addresses_are_refused(ref):
     from app import links
     from app.store import HubError
@@ -452,7 +453,8 @@ def test_links_with_access_or_inside_addresses_are_refused(ref):
 def test_ordinary_links_pass():
     from app import links
     refs = ["https://docs.google.com/document/d/1AbCdEf/edit?tab=t.0#heading=h.abc", "https://github.com/a/b/blob/" + "a1" * 20 + "/x.py#L3",
-            "sftp://crew@files.example.com:2222/shared/a.csv", "https://153.52.100.24/x"]
+            "sftp://crew@files.example.com:2222/shared/a.csv", "https://153.52.100.24/x",
+            "https://x.example/a?sha=" + "a1" * 20 + "&id=" + "b2" * 16 + "&tokenizer=bpe&page=2"]
     assert [x["ref"] for x in links.clean(refs)] == refs
 
 
