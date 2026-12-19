@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from starlette.background import BackgroundTask
 
-from . import agent_profile, autopause, boarding, boarding_coord, card_wake, chat_link, cursor_wake, decks, dispatch, documentator, fleet_acl, gates, helm_wake, inbox_cadence, orders, pace, ranks, routing, spawner, standins, store
+from . import agent_profile, autopause, boarding, boarding_coord, card_wake, chat_link, cursor_wake, deck_queue, decks, dispatch, documentator, fleet_acl, fleet_config, gates, helm_wake, inbox_cadence, links, orders, pace, ranks, routing, spawner, standins, store, work
 from .store import HubError
 
 VERSION = "0.2.0"
@@ -412,7 +412,8 @@ def _wake_task(task: dict) -> tuple[dict, str]:
 async def _with_spawn(task: dict) -> dict:
     """Start a cloud run for the task's developer when policy allows; report the outcome."""
     if task["metadata"]["hub"]["skill"] in (helm_wake.SKILL, card_wake.SKILL, card_wake.RELAY_SKILL) or (
-            task["metadata"]["hub"]["skill"] == "chat-link" and task["metadata"]["hub"]["from"] == "hub"):
+            task["metadata"]["hub"]["skill"] == "chat-link" and task["metadata"]["hub"]["from"] == "hub") or (
+            deck_queue.is_ref(task["metadata"]["hub"]["to"])):
         return task  # Helm messages never use ordinary auto-spawn, including later updates.
     task = await run_in_threadpool(routing.apply_retarget, task)
     previous = (task.get("metadata") or {}).get("hub", {}).get("spawn")
@@ -466,12 +467,19 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
         if existing:
             _log("task.idempotent", task=existing, by=caller)
             return store.get_task(existing, caller, admin)
+    parts, brought = [], {}
+    if deck_queue.enabled():  # off: files and toolkit stay plain metadata, as before
+        parts, brought = links.extras(links.clean(meta.pop("files", None)), links.toolkit(meta.pop("toolkit", None)))
+    if brought:
+        meta.update(brought)
+        message = {**message, "parts": [*message["parts"], *parts]}
     gate = "secret" if secret else gates.detect_gate(skill, meta)
     assign = meta.get("assignTo") or meta.get("developer")
     assign_s = assign.strip().lower() if isinstance(assign, str) else None
     repo = meta.get("repo")
     repo_s = repo.strip() if isinstance(repo, str) else None
-    dest, kind = routing.resolve_recipient(
+    queued = deck_queue.enabled() and deck_queue.is_ref(target)
+    dest, kind = (target, "deck") if queued else routing.resolve_recipient(
         target, skill, routing.message_text(message), assign_to=assign_s, repo=repo_s,
     )
     if dest != target:
@@ -491,6 +499,14 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
     )
     if idem:
         dispatch.remember_idempotent(caller, idem, task["id"])
+    if queued:  # the deck's rules pick the agent, at once when they allow it
+        _log("task.created", task=task["id"], frm=caller, to=target, gate=gate, route=kind)
+        try:
+            deck_queue.feed(only=target[len(deck_queue.PREFIX):])
+            task = store.get_task(task["id"], caller, admin)
+        except Exception as e:  # the order is safe in the queue; the next tick hands it out
+            _log("deck.feed_failed", task=task["id"], kind=type(e).__name__)
+        return task
     try:  # HUB_STANDINS: the agent is paused, a stand-in takes the task
         covered = standins.cover(task["id"])
     except Exception as e:  # the task exists: failing here would make the sender create it twice
@@ -601,12 +617,16 @@ async def rpc_agent(request: Request):
     agent_id = request.path_params["agent_id"]
     if agent_id.lower().startswith("deck:"):  # virtual recipient: the deck's commsmate, else its leader
         try:
-            agent_id, deck_id = await run_in_threadpool(decks.route_target, agent_id)
+            if deck_queue.enabled():
+                agent_id = await run_in_threadpool(deck_queue.target, agent_id)
+                deck_id = agent_id[len(deck_queue.PREFIX):]
+            else:
+                agent_id, deck_id = await run_in_threadpool(decks.route_target, agent_id)
         except HubError as e:
             return JSONResponse({"error": {"code": e.code, "message": e.message}}, status_code=e.status)
         _log("deck.routed", deck=deck_id, to=agent_id)
         request.state.deck_context = decks.team(deck_id)["taskContext"]
-    if not store.get_agent(agent_id):
+    if not deck_queue.is_ref(agent_id) and not store.get_agent(agent_id):
         known = ", ".join(a["id"] for a in store.list_agents()) or "none"
         return JSONResponse(
             {"error": {"code": "AGENT_NOT_FOUND", "message": f"Unknown agent '{agent_id}'. Known agents: {known}"}},
@@ -676,6 +696,7 @@ async def events(request: Request):
         artifact=artifact,
         gate=data.get("gate"),
         secret_found=s1 or s2,
+        usage=work.usage(data.get("usage")),
     )
     task = await _with_spawn(task)
     _log("task.event", task=task["id"], by=who["agent_id"], state=task["status"]["state"])
@@ -898,6 +919,90 @@ async def admin_deck_officers(request: Request):
     out = await run_in_threadpool(decks.set_officers, data.get("agents"), "admin")
     _log("deck.officers", officers=",".join(out))
     return JSONResponse({"officers": out})
+
+
+# --- deck queues --------------------------------------------------------------------
+
+def _queue_caller(request: Request, scope: str) -> str:
+    deck_queue.require_enabled()
+    who = _caller(request)
+    if who["agent_id"] != "admin":
+        _require(who, scope)
+        fleet_acl.guard(who, "a2a.send" if scope == "tasks:send" else "deck.read")
+    return who["agent_id"]
+
+
+@endpoint
+async def deck_queue_one(request: Request):
+    """GET: the queue with its rules, orders and batches. PATCH: change the rules (the deck's lead, or an officer)."""
+    deck_id = request.path_params["deck_id"]
+    if request.method == "PATCH":
+        who = _queue_caller(request, "tasks:send")
+        deck_queue.require_role(who, deck_id, "officer", "lead")
+        out = await run_in_threadpool(deck_queue.set_policy, deck_id, await _json(request), who)
+        _log("deck.queue_policy", deck=deck_id, by=who)
+        return JSONResponse(out)
+    who = _queue_caller(request, "agents:read")
+    deck_queue.require_role(who, deck_id, "officer", "lead", "member")
+    return JSONResponse(await run_in_threadpool(deck_queue.view, deck_id), headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def deck_queue_bulk(request: Request):
+    who = _queue_caller(request, "tasks:send")
+    out = await run_in_threadpool(deck_queue.bulk, request.path_params["deck_id"], who, await _json(request))
+    _log("deck.batch", deck=out["deck"], batch=out["id"], orders=out["total"], by=who)
+    return JSONResponse(out, status_code=200 if out.get("repeated") else 201)
+
+
+@endpoint
+async def deck_queue_take(request: Request):
+    who = _queue_caller(request, "tasks:receive")
+    data = await _json(request)
+    lease = data.get("leaseSeconds", LEASE_SECONDS)
+    if type(lease) is not int:
+        raise HubError("INVALID_PARAMS", "leaseSeconds must be a whole number")
+    tasks = await run_in_threadpool(deck_queue.take, request.path_params["deck_id"], who, data.get("count", 1),
+                                    max(60, min(lease, 6 * 3600)))
+    _log("deck.taken", deck=request.path_params["deck_id"], by=who, orders=len(tasks))
+    return JSONResponse({"tasks": tasks})
+
+
+@endpoint
+async def deck_queue_dispatch(request: Request):
+    who = _queue_caller(request, "tasks:send")
+    out = await run_in_threadpool(deck_queue.dispatch_orders, request.path_params["deck_id"], who, await _json(request))
+    _log("deck.dispatched", deck=request.path_params["deck_id"], by=who, to=out["to"], orders=len(out["moved"]))
+    return JSONResponse(out)
+
+
+@endpoint
+async def deck_batch(request: Request):
+    who = _queue_caller(request, "tasks:send" if request.method == "DELETE" else "agents:read")
+    run = deck_queue.cancel_batch if request.method == "DELETE" else deck_queue.batch_view
+    return JSONResponse(await run_in_threadpool(run, request.path_params["batch_id"], who), headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def schema_get(request: Request):
+    """The JSON formats of orders, batches, queue rules and the fleet config. No secrets, no key needed."""
+    return JSONResponse(fleet_config.schema(request.path_params["name"]))
+
+
+@endpoint
+async def fleet_export(request: Request):
+    _deck_admin(request)
+    deck_queue.require_enabled()
+    return JSONResponse(await run_in_threadpool(fleet_config.export), headers={"Cache-Control": "no-store"})
+
+
+@endpoint
+async def fleet_import(request: Request):
+    _deck_admin(request)
+    deck_queue.require_enabled()
+    out = await run_in_threadpool(fleet_config.load, await _json(request), "admin")
+    _log("fleet.import", applied=out["applied"], changes=len(out["changes"]))
+    return JSONResponse(out)
 
 
 # --- ranks ------------------------------------------------------------------------
@@ -1404,6 +1509,7 @@ async def lifespan(app):
     chat_link.init()
     fleet_acl.init()
     decks.init()
+    deck_queue.init()
     ranks.init()
     boarding.init()
     dispatch.init()
@@ -1473,6 +1579,14 @@ routes = [
     Route("/agents/me/deck", deck_mine),
     Route("/agents/me/decks", deck_mine),
     Route("/decks", deck_roster),
+    Route("/schemas/{name}", schema_get),
+    Route("/admin/fleet/export", fleet_export),
+    Route("/admin/fleet/import", fleet_import, methods=["POST"]),
+    Route("/decks/{deck_id}/queue", deck_queue_one, methods=["GET", "PATCH"]),
+    Route("/decks/batches/{batch_id}", deck_batch, methods=["GET", "DELETE"]),
+    Route("/decks/{deck_id}/queue/bulk", deck_queue_bulk, methods=["POST"]),
+    Route("/decks/{deck_id}/queue/take", deck_queue_take, methods=["POST"]),
+    Route("/decks/{deck_id}/queue/dispatch", deck_queue_dispatch, methods=["POST"]),
     Route("/decks/{deck_id}/members", deck_member_set, methods=["POST"]),
     Route("/decks/{deck_id}/members/{agent_id}", deck_member_remove, methods=["DELETE"]),
     Route("/ranks", ranks_overview),

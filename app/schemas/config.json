@@ -1,0 +1,208 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "fleet.config/1",
+ "title": "Decks, queues and crew placement",
+ "description": "GET /admin/fleet/export, POST /admin/fleet/import. No keys, tokens or tasks.",
+ "type": "object",
+ "properties": {
+  "schema": {
+   "const": "fleet.config/1"
+  },
+  "exportedAt": {
+   "type": "string"
+  },
+  "officers": {
+   "type": "array",
+   "maxItems": 20,
+   "items": {
+    "type": "string",
+    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+   }
+  },
+  "decks": {
+   "type": "array",
+   "maxItems": 100,
+   "items": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+     },
+     "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 60
+     },
+     "charter": {
+      "type": "string",
+      "maxLength": 2000
+     },
+     "leader": {
+      "anyOf": [
+       {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "commsmate": {
+      "anyOf": [
+       {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "mate": {
+      "anyOf": [
+       {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "queue": {
+      "type": "object",
+      "properties": {
+       "mode": {
+        "enum": [
+         "duty",
+         "spread",
+         "lead",
+         "hold"
+        ],
+        "default": "duty"
+       },
+       "workers": {
+        "type": "array",
+        "maxItems": 50,
+        "items": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        }
+       },
+       "routes": {
+        "type": "object",
+        "maxProperties": 30,
+        "additionalProperties": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        }
+       },
+       "wake": {
+        "enum": [
+         "auto",
+         "inbox"
+        ],
+        "default": "auto"
+       },
+       "minPace": {
+        "enum": [
+         "dev_slow",
+         "slow",
+         "half",
+         "full"
+        ],
+        "default": "dev_slow"
+       },
+       "hours": {
+        "type": "string",
+        "pattern": "^$|^([01]\\d|2[0-3]):([0-5]\\d)-([01]\\d|2[0-3]):([0-5]\\d)$",
+        "default": ""
+       },
+       "maxPerAgent": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 3
+       },
+       "maxInProgress": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "default": 6
+       },
+       "startAt": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 1
+       },
+       "startAfterMinutes": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10080,
+        "default": 0
+       },
+       "returnMinutes": {
+        "type": "integer",
+        "minimum": 10,
+        "maximum": 1440,
+        "default": 60
+       },
+       "stallMinutes": {
+        "type": "integer",
+        "minimum": 30,
+        "maximum": 10080,
+        "default": 120
+       }
+      },
+      "additionalProperties": false
+     },
+     "members": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+       "type": "object",
+       "properties": {
+        "agent": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "role": {
+         "type": "string",
+         "maxLength": 240
+        },
+        "context": {
+         "type": "string",
+         "maxLength": 4000
+        }
+       },
+       "required": [
+        "agent"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    "required": [
+     "id",
+     "name"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "agents": {
+   "type": "array",
+   "description": "For reading only: import never registers an agent or makes a key.",
+   "items": {
+    "type": "object"
+   }
+  }
+ },
+ "required": [
+  "schema",
+  "decks"
+ ],
+ "additionalProperties": false
+}

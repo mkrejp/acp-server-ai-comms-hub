@@ -1,0 +1,249 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "fleet.batch/1",
+ "title": "A batch of orders for one deck",
+ "description": "Body of POST /decks/{deck}/queue/bulk.",
+ "type": "object",
+ "properties": {
+  "title": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 120
+  },
+  "intro": {
+   "type": "string",
+   "maxLength": 4000,
+   "description": "Put before every item."
+  },
+  "skill": {
+   "type": "string",
+   "maxLength": 64
+  },
+  "key": {
+   "type": "string",
+   "maxLength": 128,
+   "description": "The same key from the same sender returns the first batch instead of a second one."
+  },
+  "urgent": {
+   "type": "boolean",
+   "default": false
+  },
+  "files": {
+   "type": "array",
+   "maxItems": 20,
+   "description": "Where the data is. Never the data itself, never a link that carries its own access.",
+   "items": {
+    "anyOf": [
+     {
+      "$ref": "#/$defs/ref"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "ref": {
+        "$ref": "#/$defs/ref"
+       },
+       "name": {
+        "type": "string",
+        "maxLength": 200
+       },
+       "note": {
+        "type": "string",
+        "maxLength": 300
+       }
+      },
+      "required": [
+       "ref"
+      ],
+      "additionalProperties": false
+     }
+    ]
+   }
+  },
+  "toolkit": {
+   "type": "object",
+   "description": "Optional, usually absent: what a special task needs beyond the agent's normal tools.",
+   "properties": {
+    "tools": {
+     "type": "array",
+     "maxItems": 20,
+     "items": {
+      "type": "string",
+      "pattern": "^[\\w][\\w .:@/+-]{0,79}$"
+     }
+    },
+    "plugins": {
+     "type": "array",
+     "maxItems": 20,
+     "items": {
+      "type": "string",
+      "pattern": "^[\\w][\\w .:@/+-]{0,79}$"
+     }
+    },
+    "connect": {
+     "type": "array",
+     "maxItems": 10,
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "enum": [
+         "mcp",
+         "acp",
+         "a2a",
+         "api"
+        ]
+       },
+       "name": {
+        "type": "string",
+        "pattern": "^[\\w][\\w .:@/+-]{0,79}$"
+       },
+       "url": {
+        "type": "string",
+        "pattern": "^https://"
+       },
+       "note": {
+        "type": "string",
+        "maxLength": 300
+       }
+      },
+      "required": [
+       "kind",
+       "name"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "additionalProperties": false
+  },
+  "items": {
+   "type": "array",
+   "minItems": 1,
+   "maxItems": 200,
+   "items": {
+    "anyOf": [
+     {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+     },
+     {
+      "type": "object",
+      "properties": {
+       "text": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4000
+       },
+       "files": {
+        "type": "array",
+        "maxItems": 20,
+        "description": "Where the data is. Never the data itself, never a link that carries its own access.",
+        "items": {
+         "anyOf": [
+          {
+           "$ref": "#/$defs/ref"
+          },
+          {
+           "type": "object",
+           "properties": {
+            "ref": {
+             "$ref": "#/$defs/ref"
+            },
+            "name": {
+             "type": "string",
+             "maxLength": 200
+            },
+            "note": {
+             "type": "string",
+             "maxLength": 300
+            }
+           },
+           "required": [
+            "ref"
+           ],
+           "additionalProperties": false
+          }
+         ]
+        }
+       },
+       "toolkit": {
+        "type": "object",
+        "description": "Optional, usually absent: what a special task needs beyond the agent's normal tools.",
+        "properties": {
+         "tools": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+           "type": "string",
+           "pattern": "^[\\w][\\w .:@/+-]{0,79}$"
+          }
+         },
+         "plugins": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+           "type": "string",
+           "pattern": "^[\\w][\\w .:@/+-]{0,79}$"
+          }
+         },
+         "connect": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+           "type": "object",
+           "properties": {
+            "kind": {
+             "enum": [
+              "mcp",
+              "acp",
+              "a2a",
+              "api"
+             ]
+            },
+            "name": {
+             "type": "string",
+             "pattern": "^[\\w][\\w .:@/+-]{0,79}$"
+            },
+            "url": {
+             "type": "string",
+             "pattern": "^https://"
+            },
+            "note": {
+             "type": "string",
+             "maxLength": 300
+            }
+           },
+           "required": [
+            "kind",
+            "name"
+           ],
+           "additionalProperties": false
+          }
+         }
+        },
+        "additionalProperties": false
+       }
+      },
+      "required": [
+       "text"
+      ],
+      "additionalProperties": false
+     }
+    ]
+   }
+  }
+ },
+ "required": [
+  "title",
+  "items"
+ ],
+ "$defs": {
+  "ref": {
+   "type": "string",
+   "maxLength": 2000,
+   "pattern": "^(hold:[0-9a-f]{64}|https://\\S+|sftp://\\S+)$"
+  }
+ }
+}

@@ -37,7 +37,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from . import store
+from . import deck_queue, store
 
 log = logging.getLogger("acp-hub")
 
@@ -231,7 +231,7 @@ def maybe_spawn(task: dict) -> tuple[dict, str]:
             return task, "no_route"
         if (task.get("status") or {}).get("state") != store.SUBMITTED:
             return task, "not_ready"
-        if sender not in allowed_senders(role) and not exempt:
+        if sender not in allowed_senders(role) and not exempt and not deck_queue.vouched(task):
             return _noted(task, "sender_not_allowed")
         if role in paused_roles() or target in paused_roles():
             return _noted(task, "paused")
