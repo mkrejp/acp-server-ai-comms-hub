@@ -80,7 +80,7 @@ async def files(request: Request):
     who, p = caller(request), request.query_params
     limit = p.get("limit", "50")
     rows = await run_in_threadpool(lambda: hold(request).search(
-        who, p.get("q", ""), owner=p.get("owner", ""), tag=p.get("tag", ""), limit=int(limit) if limit.isdigit() else 50))
+        who, p.get("q", ""), owner=p.get("owner", ""), tag=p.get("tag", ""), limit=int(limit) if re.fullmatch("[0-9]{1,4}", limit) else 50))
     return ok({"files": rows})
 
 
@@ -154,11 +154,17 @@ async def up_state(request: Request):
 async def up_chunk(request: Request):
     h, n = hold(request), request.path_params["n"]
     p = await run_in_threadpool(h.check, "up", request.path_params["token"])
-    start, size = await run_in_threadpool(h.chunk_span, p["target"], n)
+    with h.chunk(p["target"], n) as (start, size):
+        await _receive(request, h, p["target"], n, start, size)
+        state = await run_in_threadpool(h.chunk_done, p["target"], n)
+    return ok({k: v for k, v in state.items() if k != "upload"})
+
+
+async def _receive(request: Request, h: Hold, uid: str, n: int, start: int, size: int) -> None:
     length = request.headers.get("content-length")
     if length is not None and length != str(size):
         raise HoldError(400, f"Chunk {n} must have {size} bytes")
-    path, got, digest = h.root / "uploads" / p["target"], 0, hashlib.sha256()
+    path, got, digest = h.root / "uploads" / uid, 0, hashlib.sha256()
     with open(path, "r+b") as f:
         f.seek(start)
         async for part in request.stream():
@@ -172,8 +178,6 @@ async def up_chunk(request: Request):
     want = request.headers.get("x-chunk-sha256")
     if want and want.lower() != digest.hexdigest():
         raise HoldError(422, f"Chunk {n} arrived damaged; send it again")
-    state = await run_in_threadpool(h.chunk_done, p["target"], n)
-    return ok({k: v for k, v in state.items() if k != "upload"})
 
 
 @api
@@ -208,12 +212,16 @@ async def down(request: Request):
     head["Content-Length"] = str(max(0, end - start + 1))
     if request.method == "HEAD":
         return Response(status_code=status, headers=head)
+    try:  # opened before the answer starts: the housekeeping may take the file away meanwhile
+        src = open(h.blob(sha), "rb")
+    except FileNotFoundError:
+        raise HoldError(404, "No such file here") from None
     if start == 0:
-        await run_in_threadpool(h.used, p["agent"], sha, f["name"], size)
+        await run_in_threadpool(h.used, p["agent"], f)
 
     async def stream():
         left = end - start + 1
-        with open(h.blob(sha), "rb") as src:
+        with src:
             src.seek(start)
             while left > 0 and (block := await run_in_threadpool(src.read, min(MB, left))):
                 left -= len(block)

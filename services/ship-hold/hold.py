@@ -36,11 +36,12 @@ SECRETS = re.compile(
     rb"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{20,}|xai-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|hvs\.[A-Za-z0-9_\-]{20,}")
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS blobs (sha TEXT PRIMARY KEY, size INTEGER NOT NULL, added REAL NOT NULL, used REAL NOT NULL,
+CREATE TABLE IF NOT EXISTS blobs (sha TEXT PRIMARY KEY, size INTEGER NOT NULL, added REAL NOT NULL,
     downloads INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, sha TEXT NOT NULL REFERENCES blobs(sha), name TEXT NOT NULL,
     owner TEXT NOT NULL, access TEXT NOT NULL, readers TEXT NOT NULL, tags TEXT NOT NULL, note TEXT NOT NULL,
-    added REAL NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, UNIQUE(owner, sha, name));
+    added REAL NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, used REAL NOT NULL, downloads INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(owner, sha, name));
 CREATE INDEX IF NOT EXISTS entries_sha ON entries(sha);
 CREATE INDEX IF NOT EXISTS entries_added ON entries(added);
 CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, owner TEXT NOT NULL, spec TEXT NOT NULL, size INTEGER NOT NULL,
@@ -110,6 +111,9 @@ class Hold:
         for d in ("blobs", "uploads"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        # One process runs the Hold, so this is enough to keep a chunk from changing a file that was already checked.
+        self.writing: dict[str, int] = {}
+        self.finishing: set[str] = set()
         self.db = sqlite3.connect(self.root / "hold.sqlite3", check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("PRAGMA journal_mode=WAL;" + SCHEMA)
@@ -141,7 +145,7 @@ class Hold:
         b = self.db.execute("SELECT * FROM blobs WHERE sha=?", (e["sha"],)).fetchone()
         return {"ref": f"hold:{e['sha']}", "id": e["id"], "name": e["name"], "size": b["size"], "owner": e["owner"],
                 "access": e["access"], "readers": json.loads(e["readers"]), "tags": json.loads(e["tags"]), "note": e["note"],
-                "added": int(e["added"]), "lastUsed": int(b["used"]), "downloads": b["downloads"], "pinned": bool(e["pinned"])}
+                "added": int(e["added"]), "lastUsed": int(e["used"]), "downloads": e["downloads"], "pinned": bool(e["pinned"])}
 
     def search(self, agent: str, q: str = "", *, owner: str = "", tag: str = "", limit: int = 50) -> list[dict]:
         """Newest first. ``q`` matches part of the name, note or tag, or a wildcard (``*.csv``), or the start of a hash."""
@@ -182,11 +186,11 @@ class Hold:
         """Add or renew the caller's catalogue entry (inside a transaction)."""
         now = time.time()
         self.db.execute(
-            "INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner, sha, name) DO UPDATE SET access=excluded.access, "
-            "readers=excluded.readers, tags=excluded.tags, note=excluded.note, added=excluded.added, pinned=excluded.pinned",
+            "INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT(owner, sha, name) DO UPDATE SET access=excluded.access, "
+            "readers=excluded.readers, tags=excluded.tags, note=excluded.note, added=excluded.added, pinned=excluded.pinned, "
+            "used=excluded.used",
             (secrets.token_hex(6), sha, spec["name"], agent, spec["access"], json.dumps(spec["readers"]), json.dumps(spec["tags"]),
-             spec["note"], now, int(spec["pinned"])))
-        self.db.execute("UPDATE blobs SET used=? WHERE sha=?", (now, sha))
+             spec["note"], now, int(spec["pinned"]), now))
         return self._show(self.db.execute("SELECT * FROM entries WHERE owner=? AND sha=? AND name=?",
                                           (agent, sha, spec["name"])).fetchone())
 
@@ -266,13 +270,27 @@ class Hold:
         with self.lock:
             return self._progress(uid)
 
-    def chunk_span(self, uid: str, n: int) -> tuple[int, int]:
-        with self.lock:
+    @contextmanager
+    def chunk(self, uid: str, n: int):
+        """Where chunk ``n`` goes, as (start, size), for as long as it is being written. The file cannot be finished
+        meanwhile, and a chunk that is sent again counts as missing until it is complete."""
+        with self.tx() as db:
             u = self._upload(uid)
-        start = (n - 1) * u["chunk"]
-        if n < 1 or start >= u["size"]:
-            raise HoldError(400, "No such chunk")
-        return start, min(u["chunk"], u["size"] - start)
+            start = (n - 1) * u["chunk"]
+            if n < 1 or start >= u["size"]:
+                raise HoldError(400, "No such chunk")
+            if uid in self.finishing:
+                raise HoldError(409, "This upload is being finished")
+            have = [x for x in json.loads(u["have"]) if x != n]
+            db.execute("UPDATE uploads SET have=? WHERE id=?", (json.dumps(have), uid))
+            self.writing[uid] = self.writing.get(uid, 0) + 1
+        try:
+            yield start, min(u["chunk"], u["size"] - start)
+        finally:
+            with self.lock:
+                self.writing[uid] -= 1
+                if not self.writing[uid]:
+                    del self.writing[uid]
 
     def chunk_done(self, uid: str, n: int) -> dict:
         with self.tx() as db:
@@ -282,12 +300,22 @@ class Hold:
 
     def finish(self, uid: str) -> dict:
         """Check the whole file and enter it. Slow for big files: run it in a thread."""
-        state = self.progress(uid)
-        if state["missing"]:
-            raise HoldError(409, "Chunks are missing: " + ", ".join(map(str, state["missing"][:20])))
-        path = self.root / "uploads" / uid
         with self.lock:
+            missing = self._progress(uid)["missing"]
+            if uid in self.finishing or uid in self.writing:
+                raise HoldError(409, "Chunks are still arriving or the upload is being finished; ask again in a moment")
+            if missing:
+                raise HoldError(409, "Chunks are missing: " + ", ".join(map(str, missing[:20])))
             u = dict(self._upload(uid))
+            self.finishing.add(uid)
+        try:
+            return self._finish(uid, u)
+        finally:
+            with self.lock:
+                self.finishing.discard(uid)
+
+    def _finish(self, uid: str, u: dict) -> dict:
+        path = self.root / "uploads" / uid
         spec = json.loads(u["spec"])
         try:
             sha = self.inspect(path)
@@ -327,16 +355,19 @@ class Hold:
                 os.chmod(path, 0o440)
                 os.replace(path, self.blob(sha))
                 now = time.time()
-                db.execute("INSERT INTO blobs(sha, size, added, used) VALUES (?,?,?,?)", (sha, size, now, now))
+                db.execute("INSERT INTO blobs(sha, size, added) VALUES (?,?,?)", (sha, size, now))
             self._log(agent, "uploaded", sha, spec["name"], size)
             return {"status": "stored", "file": self._enter(agent, sha, spec)}
 
     # --- downloads and passes ---------------------------------------------------------------------
 
-    def used(self, agent: str, sha: str, name: str, size: int) -> None:
+    def used(self, agent: str, file: dict) -> None:
+        """Counted on the entry the agent came through, so that another's entry of the same content tells nothing about it."""
+        sha = file["ref"].removeprefix("hold:")
         with self.tx() as db:
-            db.execute("UPDATE blobs SET used=?, downloads=downloads+1 WHERE sha=?", (time.time(), sha))
-            self._log(agent, "downloaded", sha, name, size)
+            db.execute("UPDATE entries SET used=?, downloads=downloads+1 WHERE id=?", (time.time(), file["id"]))
+            db.execute("UPDATE blobs SET downloads=downloads+1 WHERE sha=?", (sha,))
+            self._log(agent, "downloaded", sha, file["name"], file["size"])
 
     def issue(self, kind: str, agent: str, target: str, seconds: int) -> tuple[str, int]:
         """A short-lived pass. Only its hash is kept."""
@@ -360,8 +391,7 @@ class Hold:
         """Remove files nobody used for a long time, uploads left for two days, and the old log."""
         now = time.time()
         with self.tx() as db:
-            old = db.execute("SELECT e.* FROM entries e JOIN blobs b ON b.sha=e.sha WHERE b.used<? AND NOT EXISTS "
-                             "(SELECT 1 FROM entries p WHERE p.sha=e.sha AND p.pinned=1)", (now - self.keep,)).fetchall()
+            old = db.execute("SELECT * FROM entries WHERE used<? AND pinned=0", (now - self.keep,)).fetchall()
             for e in old:
                 db.execute("DELETE FROM entries WHERE id=?", (e["id"],))
                 self._log("hold", "expired", e["sha"], e["name"])

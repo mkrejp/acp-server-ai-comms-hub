@@ -173,7 +173,7 @@ def test_remove_quota_and_expiry(c):
     h.max_file = 10 ** 9
     send(c, b"old", name="old.txt"), send(c, b"kept", name="kept.txt", pinned=True)
     with h.tx() as db:
-        db.execute("UPDATE blobs SET used=1")
+        db.execute("UPDATE entries SET used=1")
     assert h.sweep()["expired"] == 1 and find(c) == ["kept.txt"]
 
 
@@ -254,3 +254,83 @@ def test_a_broken_sftp_upload_is_not_kept(tmp_path, monkeypatch, how):
         srv.close()
     asyncio.run(run())
     assert h.search("grokdocs") == [] and [p for p in (tmp_path / "uploads").iterdir()] == []
+
+
+# --- found by the independent test of 19 Dec ---
+
+def test_a_late_chunk_cannot_change_a_checked_file(c):
+    h, data = c.app.state.hold, os.urandom(12 * H.MB)
+    r = begin(c, data).json()
+    c.put(f"{r['url']}/1", content=data[:10 * H.MB]), c.put(f"{r['url']}/2", content=data[10 * H.MB:])
+    uid = h.db.execute("SELECT id FROM uploads").fetchone()["id"]
+    with h.chunk(uid, 1):                                                                # somebody sends chunk 1 again, slowly
+        assert c.post(f"{r['url']}/done").status_code == 409
+    assert c.get(r["url"]).json()["missing"] == [1]                                      # he gave up: it is missing again
+    assert c.put(f"{r['url']}/1", content=b"x").status_code == 400
+    c.put(f"{r['url']}/1", content=data[:10 * H.MB])
+    h.finishing.add(uid)
+    assert c.put(f"{r['url']}/1", content=data[:10 * H.MB]).status_code == 409
+    assert c.post(f"{r['url']}/done").status_code == 409
+    h.finishing.clear()
+    f = c.post(f"{r['url']}/done").json()["file"]
+    assert c.put(f"{r['url']}/1", content=data[:10 * H.MB]).status_code == 404 and not h.writing and not h.finishing
+    assert sha(h.blob(f["ref"][5:]).read_bytes()) == sha(data)
+
+
+def test_the_race_over_a_real_connection(tmp_path, monkeypatch):
+    import http.client
+    import socket
+    import threading
+
+    import uvicorn
+    for k, v in {"HOLD_DATA": str(tmp_path), "HOLD_SERVICE_KEY": KEY, "HOLD_FREE_RESERVE_MB": "0"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("HOLD_SFTP_PUBLIC_PORT", raising=False)
+    import server
+    srv = uvicorn.Server(uvicorn.Config(server.app, port=0, log_level="error"))
+    thread = threading.Thread(target=srv.run)
+    thread.start()
+    while not srv.started:
+        time.sleep(0.02)
+    port = srv.servers[0].sockets[0].getsockname()[1]
+
+    def call(method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        conn.request(method, path, body, headers or {})
+        r = conn.getresponse()
+        return r.status, r.read()
+    try:
+        import json
+        data = os.urandom(12 * H.MB)
+        _, raw = call("POST", "/api/uploads", json.dumps({"name": "a.bin", "size": len(data), "sha256": sha(data)}), A())
+        path = "/u/" + json.loads(raw)["url"].rsplit("/", 1)[1]
+        assert call("PUT", f"{path}/1", data[:10 * H.MB])[0] == 200 and call("PUT", f"{path}/2", data[10 * H.MB:])[0] == 200
+        with socket.create_connection(("127.0.0.1", port)) as s:
+            s.sendall(f"PUT {path}/1 HTTP/1.1\r\nHost: x\r\nContent-Length: {10 * H.MB}\r\n\r\n".encode() + b"e" * 1024)
+            time.sleep(0.5)
+            assert call("POST", f"{path}/done")[0] == 409
+        time.sleep(0.5)
+        assert call("POST", f"{path}/done")[0] == 409                                    # chunk 1 is missing again
+        assert call("PUT", f"{path}/1", data[:10 * H.MB])[0] == 200 and call("POST", f"{path}/done")[0] == 200
+        assert sha((tmp_path / "blobs" / sha(data)[:2] / sha(data)).read_bytes()) == sha(data)
+    finally:
+        srv.should_exit = True
+        thread.join()
+
+
+def test_anothers_private_use_shows_nowhere(c):
+    data = os.urandom(1000)
+    mine = send(c, data, "claude-dev", access="private")
+    other = send(c, data, "grokdocs")
+    c.get(c.post(f"/api/files/{mine['id']}/link", headers=A()).json()["url"])
+    seen = lambda who, f: c.get(f"/api/files/{f['id']}", headers=A(who)).json()  # noqa: E731
+    assert seen("claude-dev", mine)["downloads"] == 1 and seen("grokdocs", other)["downloads"] == 0
+    h = c.app.state.hold
+    h.db.execute("UPDATE entries SET used=1 WHERE id=?", (other["id"],))
+    assert h.sweep() == {"expired": 1, "freedBytes": 0, "staleUploads": 0}               # the private one is still in use
+    assert h.blob(sha(data)).exists()
+
+
+def test_odd_limits(c):
+    for limit in ("²", "-1", "9" * 30, "x", "0"):
+        assert c.get("/api/files", headers=A(), params={"limit": limit}).status_code == 200

@@ -108,8 +108,12 @@ class Crew(asyncssh.SFTPServer):
                 raise asyncssh.SFTPNoSuchFile("No such file")
             f = self._find(parts[1])
             sha = f["ref"].removeprefix("hold:")
-            self.hold.used(self.agent, sha, f["name"], f["size"])
-            return open(self.hold.blob(sha), "rb")
+            try:
+                file = open(self.hold.blob(sha), "rb")
+            except FileNotFoundError:
+                raise asyncssh.SFTPNoSuchFile("No such file") from None
+            self.hold.used(self.agent, f)
+            return file
         if parts[0] != "upload" or pflags & asyncssh.FXF_APPEND:
             raise asyncssh.SFTPPermissionDenied("New files go to /upload")
         try:
