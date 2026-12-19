@@ -99,6 +99,10 @@ def enabled_agents():
         raise ValueError("Enabled runner needs exact approved helper IDs")
     return ids
 
+def inbox_only():
+    # Keep the first authenticated route canary independent of paid model credentials.
+    return os.environ.get("RUNNER_INBOX_ONLY", "0") == "1"
+
 def db():
     return sqlite3.connect(os.environ.get("STATE_FILE", "/data/fleet.sqlite"), timeout=5)
 
@@ -248,7 +252,7 @@ def process(agent, task):
         mcp(agent,"a2a_update",{"task_id":task,"state":"completed",
                                "text":f"Inbox checked: {max(0,len(inbox.get('inbox',[]))-1)} other waiting."})
         return "inbox_checked"
-    if kind != AGENTS[agent][2] or not allowed_pace(mcp(agent,"fleet_speed_get",{}), agent):
+    if inbox_only() or kind != AGENTS[agent][2] or not allowed_pace(mcp(agent,"fleet_speed_get",{}), agent):
         return "not_eligible"
     src = source_text(t, hub["from"])
     if src:
@@ -330,8 +334,8 @@ def main():
     init()
     active = enabled_agents()
     if active:
-        if not approvers() or not os.environ.get("OPENAI_API_KEY"):
-            raise ValueError("Enabled runner needs explicit senders and provider key")
+        if not approvers() or (not inbox_only() and not os.environ.get("OPENAI_API_KEY")):
+            raise ValueError("Enabled runner needs explicit senders and, unless inbox-only, a provider key")
         creds = [os.environ.get(prefix + a.upper(), "") for a in active for prefix in ("WAKE_", "MCP_")]
         if len(set(creds)) != len(creds) or any(len(c) < 32 for c in creds):
             raise ValueError("Each helper requires distinct wake and MCP credentials")
