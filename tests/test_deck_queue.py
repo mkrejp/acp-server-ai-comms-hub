@@ -408,3 +408,78 @@ def test_bad_toolkits_are_refused(c, keys):
                 {"connect": [{"kind": "mcp", "name": "x", "url": "https://a.example/?api_key=1"}]},
                 {"connect": [{"kind": "mcp", "name": "x", "token": "y"}]}, {"connect": [{"kind": "mcp", "name": "x"}] * 11}):
         assert bulk(c, 1, toolkit=bad).status_code == 400, bad
+
+
+# --- found by the independent test of 19 Dec ---
+
+def deal(c, ids, key=ADMIN, **to):
+    return c.post(f"/decks/{D}/queue/dispatch", json={"tasks": ids, **to}, headers=H(key))
+
+
+def test_dealing_out_respects_the_rests(c, keys):
+    assert c.put("/admin/decks/officers", json={"agents": ["grokkapitan"]}, headers=H()).status_code == 200
+    rules(c, mode="hold")
+    ids = [x["id"] for x in (bulk(c, 4), queue(c))[1]["orders"]]
+    lead, officer = keys["grokbuilder"], keys["grokkapitan"]
+    r = deal(c, ids[:1], lead, agent="grokrepos")
+    assert r.status_code == 409 and "on hold" in r.text
+    assert deal(c, ids[:1], officer, agent="grokrepos").json()["moved"] == ids[:1]
+    pace(c, "stop")
+    for who in (lead, officer):
+        assert deal(c, ids[1:2], who, agent="grokrepos").status_code == 409
+    assert deal(c, ids[1:2], officer, deck="commsbridge").json()["moved"] == ids[1:2]     # only another queue, wakes nobody
+    assert deal(c, ids[2:3], agent="grokrepos").json()["moved"] == ids[2:3]               # Marek may
+
+
+def test_off_leaves_files_and_toolkit_of_a_task_alone(c, env, keys):
+    env.setenv("HUB_DECK_QUEUES", "false")
+    r = c.post("/agents/grokrepos/a2a", headers=H(), json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {
+        "message": {"parts": [{"text": "x"}]}, "metadata": {"files": "as before", "toolkit": "zz"}}})
+    assert "error" not in r.json() and "as before" in r.text and "Soubory a data" not in r.text
+
+
+@pytest.mark.parametrize("ref", [
+    "https://hooks.slack.com/services/T0/B0/abc", "https://discord.com/api/webhooks/1/abc", "https://api.telegram.org/bot1:abc/x",
+    "https://x.example/a#access_token=abc", "https://x.example/a?access=" + "a1" * 16, "https://x.example/a?x=eyJhbGci.abc.def",
+    "https://localhost/x", "https://169.254.169.254/latest", "sftp://10.0.0.4/x", "https://hub.internal/x", "https://x.example:99999/a"])
+def test_links_with_access_or_inside_addresses_are_refused(ref):
+    from app import links
+    from app.store import HubError
+    with pytest.raises(HubError):
+        links.clean([ref])
+
+
+def test_ordinary_links_pass():
+    from app import links
+    refs = ["https://docs.google.com/document/d/1AbCdEf/edit?tab=t.0#heading=h.abc", "https://github.com/a/b/blob/" + "a1" * 20 + "/x.py#L3",
+            "sftp://crew@files.example.com:2222/shared/a.csv", "https://153.52.100.24/x"]
+    assert [x["ref"] for x in links.clean(refs)] == refs
+
+
+def test_capitals_do_not_pass_the_merge_gate(c, keys):
+    assert bulk(c, 1, skill="MERGE").status_code == 400
+    from app import gates
+    assert gates.detect_gate(" Deploy ", None) == "deploy" and gates.detect_gate(None, {"intent": "MERGE"}) == "merge"
+
+
+def test_rag_writes_can_move_to_another_deck_but_only_to_the_loader(c, keys):
+    rules(c, mode="hold")
+    bulk(c, 1, skill="rag-write")
+    ids = [o["id"] for o in queue(c)["orders"]]
+    assert deal(c, ids, agent="grokrepos").json()["skipped"] == ids
+    assert deal(c, ids, deck="ragcontentingest").json()["moved"] == ids
+
+
+def test_a_custom_speed_without_runs_rests_the_queue():
+    from app import deck_queue
+    p = deck_queue.default_policy(D)
+    for zero in ("maxHour", "maxDay"):
+        assert deck_queue._closed({"pace": "custom", "levers": {"spawn": True, zero: 0}}, p, T()) == "runs are switched off"
+
+
+def test_a_deck_named_batches_and_a_word_ending_in_sk(c, keys):
+    assert c.post("/admin/decks", json={"name": "Batches"}, headers=H()).status_code == 200
+    assert queue(c, deck="batches")["address"] == "deck:batches"
+    from app import gates
+    assert not gates.redact_message({"parts": [{"text": "see task-0123456789abcdef01234567"}]})[1]
+    assert gates.redact_message({"parts": [{"text": "key=" + "sk-" + "a1" * 12}]})[1]

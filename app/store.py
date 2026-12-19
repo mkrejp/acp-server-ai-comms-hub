@@ -16,6 +16,7 @@ import secrets
 import sqlite3
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -249,8 +250,27 @@ def connect() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+_joined: ContextVar[sqlite3.Connection | None] = ContextVar("hub_joined_tx", default=None)
+
+
+@contextmanager
+def joined() -> Iterator[sqlite3.Connection]:
+    """One transaction around several writers: every ``tx()`` inside joins it, so all of them happen or none.
+    Reads through ``connect()`` inside still see the state from before."""
+    with tx() as conn:
+        token = _joined.set(conn)
+        try:
+            yield conn
+        finally:
+            _joined.reset(token)
+
+
 @contextmanager
 def tx() -> Iterator[sqlite3.Connection]:
+    outer = _joined.get()
+    if outer is not None:
+        yield outer
+        return
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:

@@ -19,7 +19,7 @@ SECRET_PATTERNS = [
         r"acph_[A-Za-z0-9_\-]{20,}",  # this hub's own keys
         r"gh[pousr]_[A-Za-z0-9]{30,}",  # GitHub tokens
         r"github_pat_[A-Za-z0-9_]{30,}",
-        r"sk-[A-Za-z0-9_\-]{20,}",  # OpenAI / Anthropic style
+        r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{20,}",  # OpenAI / Anthropic style
         r"xai-[A-Za-z0-9]{20,}",  # xAI
         r"AKIA[0-9A-Z]{16}",  # AWS access key id
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
@@ -74,9 +74,10 @@ def redact_message(message: dict | None) -> tuple[dict | None, bool]:
 
 
 def detect_gate(skill: str | None, metadata: dict | None) -> str | None:
-    intent = (metadata or {}).get("intent")
-    if (skill or "") in MERGE_SKILLS or intent == "merge":
+    intent = str((metadata or {}).get("intent") or "").strip().lower()
+    skill = (skill or "").strip().lower()  # MERGE needs the same approval as merge
+    if skill in MERGE_SKILLS or intent == "merge":
         return "merge"
-    if (skill or "") in DEPLOY_SKILLS or intent == "deploy":
+    if skill in DEPLOY_SKILLS or intent == "deploy":
         return "deploy"
     return None

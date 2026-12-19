@@ -13,17 +13,36 @@ to an unknown server by itself. Access keys never travel in a task.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urlsplit
 
 from . import gates
 from .store import HubError
 
 MAX_FILES = 20
 HOLD_RE = re.compile(r"^hold:[0-9a-f]{64}$")
-SIGNED = re.compile(r"(signature|token|secret|password|passwd|credential|api[-_]?key|^sig$|^key$|^auth$)", re.I)
+SIGNED = re.compile(r"(signature|token|secret|password|passwd|credential|api[-_]?key|^sig$|^key$|^auth$|^access$|^jwt$)", re.I)
+OPAQUE = re.compile(r"^(eyJ[\w-]+\..*|[0-9a-fA-F]{32,})$")  # a value that is an access pass whatever its name is
+WEBHOOK = re.compile(r"^(hooks\.slack\.com/|(\w+\.)?discord(app)?\.com/api/(v\d+/)?webhooks/|api\.telegram\.org/(file/)?bot)", re.I)
+
+
+def _carries_access(url: SplitResult) -> bool:
+    if url.password is not None or (url.scheme == "https" and url.username) or WEBHOOK.match(f"{url.hostname}{url.path}"):
+        return True
+    pairs = parse_qsl(url.query, keep_blank_values=True) + parse_qsl(url.fragment, keep_blank_values=True)
+    return any(SIGNED.search(k) or OPAQUE.match(v) for k, v in pairs)
+
+
+def _inside(host: str) -> bool:
+    """Addresses that mean something else on every machine, or a server's own inside."""
+    host = host.lower().rstrip(".")
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." not in host or host.endswith((".localhost", ".local", ".internal"))
 
 
 def _bad(n: int, why: str) -> HubError:
@@ -52,13 +71,14 @@ def clean(value: Any) -> list[dict]:
         if not HOLD_RE.match(ref):
             try:
                 url = urlsplit(ref)
-                host, secret = url.hostname, url.password
+                host, _ = url.hostname, url.port
             except ValueError:
                 raise _bad(n, "not a valid address") from None
             if url.scheme not in ("https", "sftp") or not host or any(c.isspace() for c in ref):
                 raise _bad(n, "ref must be hold:<sha256>, https://... or sftp://...")
-            if secret is not None or (url.scheme == "https" and url.username) or any(
-                    SIGNED.search(k) for k, _ in parse_qsl(url.query, keep_blank_values=True)):
+            if _inside(host):
+                raise _bad(n, "that address only works inside one machine or network")
+            if _carries_access(url):
                 raise _bad(n, "the link carries its own access; put the file in the Ship's Hold and link that")
         row = {"ref": ref, "name": _text(item.get("name"), n, "name", 200), "note": _text(item.get("note"), n, "note", 300)}
         if gates.redact_message({"parts": [{"text": " ".join(row.values())}]})[1]:

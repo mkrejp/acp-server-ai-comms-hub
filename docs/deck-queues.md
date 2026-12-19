@@ -42,6 +42,9 @@ Only `grokragloader` ever gets a `rag-write` order.
 
 An order from Marek may start a Claude or Cursor run whoever the deck picks. Orders from agents keep the sender lists of each role.
 
+Dealing out respects the rests: a lead only while his queue is open, an officer also on hold or outside the hours, but below the deck's
+lowest speed only Marek can start work. Moving orders to another deck's queue is always possible and wakes nobody by itself.
+
 ## Deck watch
 
 The hub checks for stalls itself, with no model call: orders waiting longer than `stallMinutes` while nothing moves, stuck
@@ -52,7 +55,7 @@ differently, move them to another deck, or change that deck's rules. A queue tha
 ## What an order can bring
 
 - `files`: up to 20 links, `hold:<sha256>` or `https://` / `sftp://`. The queue carries orders and links, never data. Links with a
-  password or signature are refused.
+  password, signature or webhook address, and addresses inside one machine or network, are refused.
 - `toolkit`: optional, usually absent. `tools`, `plugins` and `connect` (`mcp`, `acp`, `a2a`, `api`). A connection is cleared only when
   its host is in `HUB_CONNECT_ALLOWED_HOSTS`; any other is marked "ask Marek first".
 
@@ -68,7 +71,7 @@ Batches and the last 24 hours of a deck have totals.
 `GET /schemas/{order|batch|queue|config}` returns the JSON Schemas. `GET /admin/fleet/export` gives decks, queue rules, placement and
 officers as one `fleet.config/1` document, without keys or tasks. `POST /admin/fleet/import` with `{"config": ...}` returns the list of
 changes and a `plan` hash and writes nothing; sending the same body with `"plan"` applies it. Import never registers agents, makes keys,
-deletes decks or wakes anyone.
+deletes decks or wakes anyone, and applies everything or nothing. From the next tick on each queue goes on by its new rules.
 
 ## Routes
 
@@ -84,3 +87,6 @@ deletes decks or wakes anyone.
 
 Merge with the flag unset: nothing changes. Set the rules of each deck (they can be prepared by import once the flag is on and a deck is on
 `hold`), then set `HUB_DECK_QUEUES=true`. To go back, unset it: orders still addressed to a deck stay in the database and wait.
+
+**Before rolling back the code itself** to a version without deck queues, deal out or cancel every waiting order: the old version takes
+`deck:<id>` for an agent, tries to wake it and gives the order up.

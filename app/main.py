@@ -467,7 +467,9 @@ def _send_message(who: dict, params: dict, target: str | None) -> dict:
         if existing:
             _log("task.idempotent", task=existing, by=caller)
             return store.get_task(existing, caller, admin)
-    parts, brought = links.extras(links.clean(meta.pop("files", None)), links.toolkit(meta.pop("toolkit", None)))
+    parts, brought = [], {}
+    if deck_queue.enabled():  # off: files and toolkit stay plain metadata, as before
+        parts, brought = links.extras(links.clean(meta.pop("files", None)), links.toolkit(meta.pop("toolkit", None)))
     if brought:
         meta.update(brought)
         message = {**message, "parts": [*message["parts"], *parts]}
@@ -1580,8 +1582,8 @@ routes = [
     Route("/schemas/{name}", schema_get),
     Route("/admin/fleet/export", fleet_export),
     Route("/admin/fleet/import", fleet_import, methods=["POST"]),
-    Route("/decks/batches/{batch_id}", deck_batch, methods=["GET", "DELETE"]),
     Route("/decks/{deck_id}/queue", deck_queue_one, methods=["GET", "PATCH"]),
+    Route("/decks/batches/{batch_id}", deck_batch, methods=["GET", "DELETE"]),
     Route("/decks/{deck_id}/queue/bulk", deck_queue_bulk, methods=["POST"]),
     Route("/decks/{deck_id}/queue/take", deck_queue_take, methods=["POST"]),
     Route("/decks/{deck_id}/queue/dispatch", deck_queue_dispatch, methods=["POST"]),

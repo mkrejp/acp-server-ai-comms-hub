@@ -3,7 +3,8 @@
 Never contains keys, tokens, webhook addresses or tasks. Import is careful by design:
 it first returns the list of changes and their ``plan`` hash, and applies them only when that hash is sent back;
 it never registers an agent, makes a key, deletes a deck or removes a member; what the file leaves out stays as it is;
-and placing agents queues no welcome task, so an import wakes nobody.
+and placing agents queues no welcome task. The import itself hands nothing out and wakes nobody; from the next tick on
+each queue goes on by its new rules.
 """
 
 from __future__ import annotations
@@ -131,6 +132,11 @@ def _plan(config: dict) -> tuple[list[dict], list[str]]:
                 if rules:
                     deck_queue.clean(conn, d["id"], rules, members={a for a, dk in after.items() if dk == d["id"]})
                     changes.append({"do": "queue rules", "deck": d["id"], "set": rules, "was": {k: now.get(k) for k in rules}})
+        names = {r["name"].lower(): i for i, r in have.items()}
+        for d in config["decks"]:
+            name = d["name"].strip().lower()
+            if names.setdefault(name, d["id"]) != d["id"]:
+                raise _bad(f"The name {d['name']} belongs to deck {names[name]}; rename that one first, in an import of its own")
         listed = {d["id"] for d in config["decks"]}
         notes += [f"{i} is not in the file: left as it is" for i in have if i not in listed]
     if config.get("officers") is not None:
@@ -147,12 +153,20 @@ def load(data: Any, actor: str) -> dict:
     """Preview, or with the preview's ``plan`` hash the import itself."""
     if not isinstance(data, dict) or set(data) - {"config", "plan"}:
         raise _bad("Provide config, and plan to apply it")
-    changes, notes = _plan(_read(data.get("config")))
+    config = _read(data.get("config"))
+    if data.get("plan") is None:
+        return _load(config, None, actor)
+    with store.joined():  # nobody changes the fleet between the check and the last write; all of it or nothing
+        return _load(config, data["plan"], actor)
+
+
+def _load(config: dict, wanted: Any, actor: str) -> dict:
+    changes, notes = _plan(config)
     plan = hashlib.sha256(json.dumps(changes, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     out = {"changes": changes, "notes": notes, "plan": plan, "applied": False}
-    if data.get("plan") is None:
+    if wanted is None:
         return out
-    if data["plan"] != plan:
+    if wanted != plan:
         raise HubError("CONFLICT", "The fleet changed since the preview; look at the new preview first", 409)
     for x in changes:
         if x["do"] == "create deck":
@@ -162,7 +176,7 @@ def load(data: Any, actor: str) -> dict:
         elif x["do"] == "update deck":
             decks.update_deck(x["deck"], x["set"], actor)
         elif x["do"] == "queue rules":
-            deck_queue.set_policy(x["deck"], x["set"], actor)
+            deck_queue.write_policy(x["deck"], x["set"], actor)
         else:
             decks.set_officers(x["set"], actor)
     return {**out, "applied": True}

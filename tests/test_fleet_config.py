@@ -89,3 +89,39 @@ def test_schemas_agree_with_the_code(c, keys):  # noqa: F811
     assert all((s[k]["minimum"], s[k]["maximum"], s[k]["default"]) == (*q.RANGES[k], q.DEFAULTS[k]) for k in q.RANGES)
     jsonschema.validate(export(c), fleet_config.schema("config"))
     jsonschema.validate({"title": "T", "items": ["a", {"text": "b", "files": ["hold:" + "0" * 64]}]}, fleet_config.schema("batch"))
+
+
+def test_a_taken_name_is_refused_in_the_preview(c, keys):  # noqa: F811
+    conf = export(c)
+    a, b = conf["decks"][0], conf["decks"][1]
+    a["name"] = b["name"].upper()
+    b["name"] = "Something Else"
+    assert load(c, conf).status_code == 400
+
+
+def test_an_import_that_fails_half_way_changes_nothing(c, env, keys):  # noqa: F811
+    from app import decks
+    from app.store import HubError
+    conf = export(c)
+    conf["decks"].append({"id": "night-watch", "name": "Night Watch", "members": [{"agent": "outsider"}]})
+    conf["officers"] = ["grokkapitan"]
+    plan = load(c, conf).json()["plan"]
+
+    def boom(*_):
+        raise HubError("CONFLICT", "boom", 409)
+    env.setattr(decks, "set_officers", boom)
+    before = {k: v for k, v in export(c).items() if k != "exportedAt"}
+    assert load(c, conf, plan).status_code == 409
+    assert {k: v for k, v in export(c).items() if k != "exportedAt"} == before
+
+
+def test_an_import_hands_nothing_out_by_itself(c, env, keys):  # noqa: F811
+    from test_deck_queue import bulk
+    rules(c, mode="hold")
+    bulk(c, 2)
+    conf = export(c)
+    next(d for d in conf["decks"] if d["id"] == D)["queue"]["mode"] = "spread"
+    assert load(c, conf, load(c, conf).json()["plan"]).status_code == 200
+    from app import store
+    with store.connect() as conn:
+        assert {r[0] for r in conn.execute("SELECT to_agent FROM tasks WHERE skill IS NULL OR skill!='deck-welcome'")} >= {f"deck:{D}"}

@@ -152,6 +152,12 @@ def clean(conn, deck_id: str, data: Any, members: set[str] | None = None) -> dic
 
 
 def set_policy(deck_id: str, data: Any, actor: str) -> dict:
+    write_policy(deck_id, data, actor)
+    feed()
+    return view(deck_id)
+
+
+def write_policy(deck_id: str, data: Any, actor: str) -> None:
     require_enabled()
     with store.tx() as conn:
         decks._deck_row(conn, deck_id)
@@ -161,8 +167,6 @@ def set_policy(deck_id: str, data: Any, actor: str) -> dict:
                      (json.dumps({**policy_of(conn, deck_id), **changes}), store.now(), actor, deck_id))
         decks._audit(conn, actor, "queue.policy", deck_id, None, json.dumps(changes, ensure_ascii=False))
         decks._bump(conn)
-    feed()
-    return view(deck_id)
 
 
 # --- who may do what ----------------------------------------------------------------
@@ -404,7 +408,8 @@ def _closed(policy: dict, p: dict, now: datetime) -> str | None:
         return "on hold"
     speed = pace.base_name(policy)
     if speed == "custom":
-        if (policy.get("levers") or {}).get("spawn") is False:
+        levers = policy.get("levers") or {}
+        if levers.get("spawn") is False or 0 in (levers.get("maxHour"), levers.get("maxDay")):
             return "runs are switched off"
     elif PACES.index(speed) < PACES.index(p["minPace"]):
         return f"waits for speed {p['minPace'].replace('_', ' ').upper()}"
@@ -603,7 +608,8 @@ def _fits(p: dict, skill: str | None, agent: str) -> bool:
 def dispatch_orders(deck_id: str, who: str, data: Any) -> dict:
     """Give waiting, stuck or untaken orders to an agent, or move them to another deck's queue.
 
-    The deck's lead: to members of his deck. An officer: to any agent or deck. Never touches a claimed order."""
+    The deck's lead: to members of his deck, while its queue is open. An officer: to any agent or deck, also on a resting
+    queue, but not below the deck's lowest speed: only Marek can start work then. Never touches a claimed order."""
     role = require_role(who, deck_id, "officer", "lead")
     data = data if isinstance(data, dict) else {}
     ids, agent, to_deck = data.get("tasks"), data.get("agent"), data.get("deck")
@@ -621,6 +627,10 @@ def dispatch_orders(deck_id: str, who: str, data: Any) -> dict:
                 raise HubError("AGENT_NOT_FOUND", f"Agent '{agent}' is not registered", 404)
             if store._agent_dispatch_blocked(policy, agent):
                 raise HubError("AGENT_PAUSED", "That agent is paused", 409)
+            rules = p if role == "lead" else {**p, "mode": "duty", "hours": ""}
+            closed = None if who == "admin" else _closed(policy, rules, datetime.now(timezone.utc))
+            if closed:
+                raise HubError("QUEUE_CLOSED", f"The queue rests: {closed}", 409)
         else:
             if role != "officer":
                 raise HubError("FORBIDDEN", "Only the officer in charge may move orders to another deck", 403)
@@ -629,7 +639,7 @@ def dispatch_orders(deck_id: str, who: str, data: Any) -> dict:
             t = conn.execute("SELECT t.*, q.deck_id AS q FROM tasks t JOIN deck_queue_items q ON q.task_id=t.id WHERE t.id=?",
                              (i,)).fetchone()
             ok = t is not None and t["q"] == deck_id and t["state"] == store.SUBMITTED and t["gate"] is None
-            if ok and (t["skill"] or "").strip().lower() == RAG_WRITE and (agent or "") != RAG_WRITER:
+            if ok and (t["skill"] or "").strip().lower() == RAG_WRITE and agent and agent != RAG_WRITER:
                 ok = False  # RAGloader is the only writer
             if ok and agent:
                 ok = _give(conn, i, deck_id, agent, ts, p["wake"], who)
